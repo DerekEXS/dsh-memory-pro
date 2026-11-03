@@ -33,14 +33,22 @@ export interface RecordHitOptions {
 /**
  * Record one injection, tool or manual hit.
  *
- * The memory row is updated first; an unknown id is a no-op and writes no hit
- * row. `hit_count` always advances, `last_hit_at` becomes `now`, and
+ * The dedupe check, the counter update and the hit insert run inside one
+ * `BEGIN IMMEDIATE` transaction, so a failure while writing the hit row rolls
+ * the counters back instead of leaving a counted hit with no evidence. The
+ * memory row is updated first; an unknown id is a no-op and writes no hit row.
+ * `hit_count` always advances, `last_hit_at` becomes `now`, and
  * `last_injected_at` only moves for `kind === 'inject'`.
+ *
+ * Call this only when no other transaction is open on `db`: it starts its own
+ * immediate transaction and SQLite does not nest them. Every current caller
+ * (`memory_search` and the future injection path) records hits standalone.
  *
  * @param db Open database.
  * @param id Memory id.
  * @param kind Hit source.
  * @param opts Event time and dedupe window.
+ * @throws {Error} whatever SQLite reports after rolling the transaction back.
  */
 export function recordHit(
   db: DatabaseSync,
@@ -51,27 +59,42 @@ export function recordHit(
   const now = opts.now ?? nowMs()
   const window = opts.dedupeWindowMs ?? 0
 
-  if (window > 0) {
-    const recent = db
+  // An immediate transaction serialises the dedupe check with the write, which
+  // is what makes "one deduped hit" hold when two connections race.
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    if (window > 0) {
+      const recent = db
+        .prepare(
+          'SELECT 1 AS hit FROM memory_hits WHERE memory_id = ? AND kind = ? AND at >= ? LIMIT 1',
+        )
+        .get(id, kind, now - window)
+      if (recent !== undefined) {
+        db.exec('COMMIT')
+        return
+      }
+    }
+
+    const updated = db
       .prepare(
-        'SELECT 1 AS hit FROM memory_hits WHERE memory_id = ? AND kind = ? AND at >= ? LIMIT 1',
+        `UPDATE memories
+            SET hit_count = hit_count + 1,
+                last_hit_at = ?,
+                last_injected_at = CASE WHEN ? = 'inject' THEN ? ELSE last_injected_at END
+          WHERE id = ?`,
       )
-      .get(id, kind, now - window)
-    if (recent !== undefined) return
+      .run(now, kind, now, id)
+    if (Number(updated.changes) === 0) {
+      db.exec('COMMIT')
+      return
+    }
+
+    db.prepare('INSERT INTO memory_hits (memory_id, at, kind) VALUES (?, ?, ?)').run(id, now, kind)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
   }
-
-  const updated = db
-    .prepare(
-      `UPDATE memories
-          SET hit_count = hit_count + 1,
-              last_hit_at = ?,
-              last_injected_at = CASE WHEN ? = 'inject' THEN ? ELSE last_injected_at END
-        WHERE id = ?`,
-    )
-    .run(now, kind, now, id)
-  if (Number(updated.changes) === 0) return
-
-  db.prepare('INSERT INTO memory_hits (memory_id, at, kind) VALUES (?, ?, ?)').run(id, now, kind)
 }
 
 /**

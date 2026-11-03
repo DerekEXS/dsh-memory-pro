@@ -15,7 +15,9 @@
  *
  * The stage only reorders the row objects it is given; scores are never
  * changed. Equal selection values break by id ascending so the result does not
- * depend on the order the candidate pools happened to produce.
+ * depend on the order the candidate pools happened to produce. Every candidate
+ * is returned: cutting the list is the caller's decision, after the relevance
+ * threshold has been applied on the un-decayed score.
  */
 
 /** One candidate entering MMR; only id and score are read. */
@@ -75,22 +77,19 @@ function similarityOf(left: Float32Array, right: Float32Array): number {
  * @param rows Candidates in current relevance order.
  * @param vectors Embeddings addressed by memory id; missing ids are allowed.
  * @param lambda Relevance/diversity trade-off, clamped onto `[0, 1]`.
- * @param limit Optional selection cap; non-positive or non-finite means all.
- * @returns The selected rows as the original objects, in MMR pick order.
+ * @returns The selected rows as the original objects, in MMR pick order; every
+ *   input row is returned.
  */
 export function applyMmr(
   rows: { id: string; score: number }[],
   vectors: Map<string, Float32Array>,
   lambda: number,
-  limit?: number,
 ): { id: string; score: number }[] {
   const tradeoff = clampLambda(lambda)
-  const cap =
-    limit !== undefined && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : undefined
   const remaining = rows.slice()
   const selected: MmrRow[] = []
 
-  while (remaining.length > 0 && (cap === undefined || selected.length < cap)) {
+  while (remaining.length > 0) {
     let bestIndex = -1
     let bestValue = Number.NEGATIVE_INFINITY
     let bestId = ''

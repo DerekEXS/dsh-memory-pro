@@ -137,7 +137,7 @@ test('applyMmr keeps the original row objects and stable id ordering', () => {
   )
 })
 
-test('applyMmr clamps lambda and honours the limit', () => {
+test('applyMmr clamps lambda and returns every candidate', () => {
   assert.deepEqual(
     applyMmr(makeRows(), makeVectors(), 5).map((row) => row.id),
     ['a', 'b', 'c'],
@@ -149,9 +149,9 @@ test('applyMmr clamps lambda and honours the limit', () => {
     'lambda below 0 behaves like 0',
   )
   assert.deepEqual(
-    applyMmr(makeRows(), makeVectors(), 0.7, 2).map((row) => row.id),
-    ['a', 'c'],
-    'the limit cuts the diverse selection, not the input',
+    applyMmr(makeRows(), makeVectors(), 0.7).map((row) => row.id),
+    ['a', 'c', 'b'],
+    'the caller cuts the ranking, MMR never drops a candidate on its own',
   )
   assert.deepEqual(applyMmr([], new Map(), 0.7), [], 'no rows select nothing')
 })

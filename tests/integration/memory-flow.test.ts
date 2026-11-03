@@ -85,6 +85,10 @@ interface SearchResult {
     reasons: string[]
     l3Fallback: boolean
     hasRelevantSignal: boolean
+    maxVectorScore: number
+    l3Consulted: boolean
+    l3HasRelevantSignal: boolean
+    l3MaxVectorScore: number
     revivedFromL3: string[]
   }
 }
@@ -94,6 +98,7 @@ interface StatsResult {
   byTier: Record<string, number>
   byScope: Record<string, number>
   dbBytes: number
+  degraded: boolean
   embeddingConfigured: boolean
   rerankConfigured: boolean
 }
@@ -168,6 +173,14 @@ test('save three memories, search one, record hits and report stats', async () =
     )
     assert.ok(found.diagnostics.reasons.length > 0)
     assert.match(found.diagnostics.reasons.join(' '), /embedding/i)
+    assert.equal(typeof found.diagnostics.maxVectorScore, 'number')
+    assert.equal(
+      found.diagnostics.maxVectorScore,
+      0,
+      'the R8 evidence is visible even when the vector path is degraded',
+    )
+    assert.equal(found.diagnostics.l3Consulted, false)
+    assert.equal(found.diagnostics.l3HasRelevantSignal, false)
 
     const db = openDb(dataDir)
     try {
@@ -193,6 +206,7 @@ test('save three memories, search one, record hits and report stats', async () =
     assert.deepEqual(snapshot.byTier, { '1': 0, '2': 3, '3': 0 })
     assert.deepEqual(snapshot.byScope, { global: 1, user: 1, project: 1 })
     assert.ok(snapshot.dbBytes > 0, 'the database reports a positive size')
+    assert.equal(snapshot.degraded, true, 'disabled providers mean degraded capability')
     assert.equal(snapshot.embeddingConfigured, false)
     assert.equal(snapshot.rerankConfigured, false)
   } finally {

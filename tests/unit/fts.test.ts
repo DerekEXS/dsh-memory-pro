@@ -169,6 +169,37 @@ test('searchFts filters by scope, projectKey, tier and limit', () => {
   }
 })
 
+test('searchFts filters by one kind or a list of kinds in SQL', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const fact = saveMemory(db, { scope: 'global', kind: 'fact', l0: 'shared marker', l1: 'a' })
+    const decision = saveMemory(db, {
+      scope: 'global',
+      kind: 'decision',
+      l0: 'shared marker',
+      l1: 'b',
+    })
+    const preference = saveMemory(db, {
+      scope: 'global',
+      kind: 'preference',
+      l0: 'shared marker',
+      l1: 'c',
+    })
+
+    const ids = (kind: string | string[]): string[] =>
+      searchFts(db, 'shared marker', { kind })
+        .map((hit) => hit.id)
+        .sort()
+
+    assert.deepEqual(ids('decision'), [decision])
+    assert.deepEqual(ids(['fact', 'preference']), [fact, preference].sort())
+    assert.deepEqual(ids([]), [fact, decision, preference].sort(), 'an empty list means every kind')
+    assert.deepEqual(ids('project_index'), [])
+  } finally {
+    db.close()
+  }
+})
+
 test('searchFts breaks equal BM25 scores by id ascending', () => {
   const db = openDb(makeTempDir())
   try {

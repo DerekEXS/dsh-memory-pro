@@ -8,10 +8,10 @@
  * numbers that live in different vector spaces.
  *
  * Scanning is brute force on purpose. The candidate set is filtered in SQL
- * (scope, project, tier, status), ordered newest first, and read page by page
- * until `maxScan` rows have been examined or the candidates run out. Only the
- * id, the vector blob and the signature are read — never the text columns — so
- * a capped scan touches a bounded amount of memory. Scores are cosine
+ * (scope, project, kind, tier, status), ordered newest first, and read page by
+ * page until `maxScan` rows have been examined or the candidates run out. Only
+ * the id, the vector blob and the signature are read — never the text columns —
+ * so a capped scan touches a bounded amount of memory. Scores are cosine
  * similarity in [-1, 1]; the whole result set is sorted in memory and then cut
  * to the requested limit.
  */
@@ -27,6 +27,8 @@ export interface VectorFilter {
   scopes?: string[]
   /** Restrict to one project key; `null`/`undefined` means every project. */
   projectKey?: string | null
+  /** Allowed memory kinds; an empty list means every kind. */
+  kind?: string | string[]
   /** Allowed memory tiers; an empty or omitted list means every tier. */
   tiers?: number[]
   /** Status to consider; defaults to `'active'`, `'all'` disables the check. */
@@ -236,6 +238,18 @@ function asBuffer(value: SQLOutputValue): Buffer | undefined {
 }
 
 /**
+ * Normalize a kind filter to the list a SQL `IN` clause needs.
+ *
+ * @param kind One kind, a list of kinds, or nothing.
+ * @returns The kinds to match, or `undefined` when every kind is allowed.
+ */
+function normalizeKinds(kind: string | string[] | undefined): string[] | undefined {
+  if (kind === undefined) return undefined
+  const kinds = Array.isArray(kind) ? kind : [kind]
+  return kinds.length > 0 ? kinds : undefined
+}
+
+/**
  * Build the `WHERE` fragment for one filter.
  *
  * `vector IS NOT NULL` is always applied: a row without bytes cannot be
@@ -270,6 +284,12 @@ function buildWhereClause(
   if (projectKey !== undefined && projectKey !== null) {
     conditions.push('project_key = ?')
     params.push(projectKey)
+  }
+
+  const kinds = normalizeKinds(filter?.kind)
+  if (kinds !== undefined) {
+    conditions.push(`kind IN (${kinds.map(() => '?').join(', ')})`)
+    params.push(...kinds)
   }
 
   const tiers = filter?.tiers

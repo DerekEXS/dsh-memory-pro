@@ -16,6 +16,8 @@ export interface SearchFtsOptions {
   scopes?: readonly string[]
   /** Restrict to one project key; `null`/`undefined` means every project. */
   projectKey?: string | null
+  /** Allowed memory kinds; an empty list means every kind. */
+  kind?: string | string[]
   /** Allowed memory tiers; an empty or omitted list means every tier. */
   tiers?: readonly number[]
   /** Status to consider; defaults to `'active'`, `'all'` disables the check. */
@@ -75,15 +77,27 @@ function normalizeLimit(limit: number | undefined): number {
 }
 
 /**
+ * Normalize a kind filter to the list a SQL `IN` clause needs.
+ *
+ * @param kind One kind, a list of kinds, or nothing.
+ * @returns The kinds to match, or `undefined` when every kind is allowed.
+ */
+function normalizeKinds(kind: string | string[] | undefined): string[] | undefined {
+  if (kind === undefined) return undefined
+  const kinds = Array.isArray(kind) ? kind : [kind]
+  return kinds.length > 0 ? kinds : undefined
+}
+
+/**
  * Search the `memories_fts` index and rank hits by BM25.
  *
  * The query receives the same tokenization as `search_text`, so Chinese
- * substrings, English words and mixed queries all work. Scope, project, tier and
- * status filtering happen in SQL so the limit applies after filtering.
+ * substrings, English words and mixed queries all work. Scope, project, kind,
+ * tier and status filtering happen in SQL so the limit applies after filtering.
  *
  * @param db Open database.
  * @param query Raw user query.
- * @param options Optional scope/project/tier/status filters and result limit.
+ * @param options Optional scope/project/kind/tier/status filters and result limit.
  * @returns Hits ordered best first, ties by id ascending, or `[]` for an empty,
  *   illegal or unmatched query.
  */
@@ -105,6 +119,11 @@ export function searchFts(
   if (options.projectKey !== undefined && options.projectKey !== null) {
     conditions.push('m.project_key = ?')
     parameters.push(options.projectKey)
+  }
+  const kinds = normalizeKinds(options.kind)
+  if (kinds !== undefined) {
+    conditions.push(`m.kind IN (${kinds.map(() => '?').join(', ')})`)
+    parameters.push(...kinds)
   }
   if (options.tiers !== undefined && options.tiers.length > 0) {
     conditions.push(`m.tier IN (${options.tiers.map(() => '?').join(', ')})`)

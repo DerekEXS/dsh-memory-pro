@@ -14,6 +14,7 @@ test('Config resolves the design defaults for every group', () => {
   assert.equal(config.tiers.l1IdleDays, 7)
   assert.equal(config.tiers.l2IdleDays, 30)
   assert.equal(config.tiers.promoteHits, 3)
+  assert.equal(config.tiers.hitDedupWindowMinutes, 30)
   assert.equal(config.tiers.forgetAfterDays, 90)
   assert.equal(config.embedding.enabled, true)
   assert.equal(config.embedding.protocol, 'openai-compatible')

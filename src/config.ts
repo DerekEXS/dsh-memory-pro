@@ -78,7 +78,7 @@ export const Config = z.object({
 
   retrieval: z
     .object({
-      /** Recency half-life in days for the retrieval score decay. */
+      /** Recency half-life in days for the retrieval score decay; 0 disables it. */
       decayHalfLifeDays: z.natural().default(30),
       /** 0 = ignore importance, 1 = importance alone decides the factor. */
       importanceWeight: z.percent().default(0.2),

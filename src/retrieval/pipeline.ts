@@ -1,5 +1,5 @@
 /**
- * The memory retrieval pipeline (design §9, R8): the one path every search
+ * The memory retrieval pipeline (design §9, R8, R10): the one path every search
  * takes, from query to ranked, hit-recorded memories.
  *
  * Order is fixed and each stage owns one decision:
@@ -7,28 +7,40 @@
  *     hybrid FTS+vector → RRF → rerank (optional) → decay → MMR → threshold → top-k
  *
  * 1. `createHybridRetriever` fuses the FTS and vector candidate pools by
- *    reciprocal rank and normalizes the fused scores. Provider and vector
- *    failures degrade to FTS there, never throw.
+ *    reciprocal rank and normalizes the fused scores. Scope, project, kind,
+ *    tier and status filters are applied inside both pools, so the absolute
+ *    signal below is measured on the candidates the caller actually asked for.
  * 2. Reranking is optional and every failure falls back to the normalized
  *    fusion rows (the pipeline also guards the call itself, because a custom
  *    `Reranker` may fail outside the fallback contract).
- * 3. Decay rescales by recency and importance.
- * 4. MMR selects a relevant but non-redundant subset of the candidate limit
- *    (the final ordering is by decayed score again, so MMR chooses *which*
- *    candidates survive rather than their final order).
- * 5. The relevance threshold cuts the remainder, then score/id ordering and
- *    the caller limit (or `retrieval.topK`) produce the answer.
+ * 3. Decay rescales L2 scores by recency and importance — it only changes the
+ *    ranking order, never whether a memory is relevant.
+ * 4. MMR ranks the *full* candidate set (later stages decide what is cut), so a
+ *    relevant but similar candidate is never dropped before the threshold.
+ * 5. The relevance threshold compares the **pre-decay** score (the normalized
+ *    fusion or rerank-blended score); survivors keep the MMR ranking (or plain
+ *    score ordering when no vector was available) and the caller limit (or
+ *    `retrieval.topK`) cuts the tail. A genuinely relevant but old memory
+ *    therefore survives; only its reported score is decayed and its rank moves.
  *
  * L2 → L3 fallback is gated by an **absolute** signal, not by the normalized
  * fused score (R8): the normalized best candidate is always 1, so a threshold
- * on it can never recognise "nothing matched". A search falls back to L3 when
- * L2 produced no result *or* when neither the FTS pool had any hit nor the best
- * raw vector cosine reached `retrieval.minVectorSimilarity`. L3 hits are
- * reported in `diagnostics.revivedFromL3` so the tier state machine can promote
- * them later.
+ * on it can never recognise "nothing matched". A search consults L3 when L2
+ * produced no result *or* when neither the FTS pool had any hit nor the best
+ * raw vector cosine reached `retrieval.minVectorSimilarity`.
  *
- * Every returned memory is recorded as a single `tool` hit with the 30 minute
- * dedupe window, including L3 revivals.
+ * L3 is a cold pool with different semantics (R10): cold memories are neither
+ * decayed nor judged by the normalized threshold. They are candidates when an
+ * absolute signal exists — an FTS hit or a raw cosine at/above
+ * `minVectorSimilarity` — then reranked/blended, MMR-ranked and cut by `limit`.
+ * If L3 carries no such signal, the search returns **empty items** with
+ * `reason: 'no-relevant-signal'`; weak L2 results are never returned and
+ * neither hits nor revivals are recorded. When a fallback L3 answer is
+ * signalled, its ids are reported in `diagnostics.revivedFromL3`.
+ *
+ * Every returned memory is recorded as a single `tool` hit inside the
+ * configured dedupe window (`tiers.hitDedupWindowMinutes`), including L3
+ * revivals.
  */
 import type { DatabaseSync } from 'node:sqlite'
 import type { Embedder } from '../model/embedding.ts'
@@ -41,18 +53,18 @@ import { applyDecay } from './decay.ts'
 import { createHybridRetriever } from './hybrid.ts'
 import { applyMmr } from './mmr.ts'
 import { rerankWithFallback } from './rerank.ts'
-import { isRelevant, normalizeScores } from './rrf.ts'
+import { isRelevant } from './rrf.ts'
 import { decodeVector, type VectorIndex } from './vectors.ts'
 
 /** Resolved tuning for one pipeline instance. */
 export interface PipelineConfig {
-  /** Minimum normalized (decayed/blended) score treated as relevant. */
+  /** Minimum pre-decay normalized/blended score treated as relevant (L2 only). */
   threshold: number
   /** Default result cap when the caller gives no limit. */
   topK: number
   /** Candidates requested from each pool before decay/MMR cut them down. */
   candidateLimit: number
-  /** Recency half-life in days. */
+  /** Recency half-life in days; `0` (or any non-positive value) disables decay. */
   decayHalfLifeDays: number
   /** Importance share of the decay factor, in `[0, 1]`. */
   importanceWeight: number
@@ -62,6 +74,11 @@ export interface PipelineConfig {
   minVectorSimilarity: number
   /** Rerank share of the blended score, in `[0, 1]`. */
   blendWeight: number
+  /**
+   * Minutes inside which a repeat hit of the same memory and kind counts once
+   * (`tiers.hitDedupWindowMinutes`); `0` disables deduplication.
+   */
+  hitDedupWindowMinutes?: number
 }
 
 /** Everything one pipeline instance reads. */
@@ -72,6 +89,12 @@ export interface PipelineDeps {
   embedder?: Embedder | null
   /** Vector index, normally `createBruteForceIndex({ signature })`. */
   vectorIndex: VectorIndex
+  /**
+   * Embedding signature MMR accepts; defaults to {@link VectorIndex.signature}.
+   * Stored vectors with another signature are ignored for diversity, because
+   * similarities across models are meaningless. `undefined` accepts every row.
+   */
+  signature?: string
   /** Rerank provider; `null`/`undefined` skips reranking (not a degradation). */
   reranker?: Reranker | null
   /** FTS search, normally `searchFts` itself. */
@@ -86,8 +109,8 @@ export interface SearchFilter {
   scopes?: string[]
   /** Restrict to one project key; `null`/`undefined` means every project. */
   projectKey?: string | null
-  /** Restrict to one memory kind. */
-  kind?: string
+  /** Restrict to one kind or a list of kinds, filtered inside both pools. */
+  kind?: string | string[]
   /** Status to consider; defaults to active. */
   status?: 'active' | 'archived' | 'all'
 }
@@ -121,7 +144,7 @@ export interface SearchItem {
   l1: string
   /** Tier the memory was read from (2 or 3; L1 is never searched). */
   tier: number
-  /** Decayed (and possibly reranked) score. */
+  /** Ranking score: decayed for L2, the normalized/blended score for L3. */
   score: number
   /** Source pointer, when the memory records one. */
   provenance: unknown
@@ -129,17 +152,28 @@ export interface SearchItem {
 
 /** How one search behaved. */
 export interface SearchDiagnostics {
-  /** Tier that produced the returned items. */
+  /** Pool the answer came from; L3 also when L3 was consulted and had no signal. */
   tier: 'L2' | 'L3'
   /** `true` when any pool degraded (embedding/vector) or rerank fell back. */
   degraded: boolean
-  /** Credential-free degradation reasons. */
+  /** Credential-free degradation reasons, plus `no-relevant-signal` when empty. */
   reasons: string[]
   /** `true` when the L2 answer was missing or weak and L3 was searched. */
   l3Fallback: boolean
-  /** `true` when L2 (or the explicit pool) carried an absolute relevance signal. */
+  /**
+   * Absolute relevance signal of the L2 pool, or of the L3 pool when L2 was not
+   * searched (explicit `tier: 'L3'`).
+   */
   hasRelevantSignal: boolean
-  /** L3 ids the fallback matched; candidates for promotion back to L2. */
+  /** Best raw cosine observed by the L2 pool (L3's when L2 was not searched). */
+  maxVectorScore: number
+  /** `true` when the L3 pool was searched. */
+  l3Consulted: boolean
+  /** `true` when L3 itself carried an absolute signal (false when not searched). */
+  l3HasRelevantSignal: boolean
+  /** Best raw cosine observed by the L3 pool; `0` when L3 was not searched. */
+  l3MaxVectorScore: number
+  /** Returned L3 ids of a signalled fallback; candidates for promotion back to L2. */
   revivedFromL3: string[]
 }
 
@@ -180,8 +214,14 @@ const DEFAULT_MIN_VECTOR_SIMILARITY = 0.2
 /** Default rerank blend weight when the caller configures no usable value. */
 const DEFAULT_BLEND_WEIGHT = 0.6
 
-/** Hits of the same memory and kind inside this window are one hit. */
-const HIT_DEDUPE_WINDOW_MS = 30 * 60 * 1000
+/** Default hit dedupe window when the caller configures no usable value. */
+const DEFAULT_HIT_DEDUPE_MINUTES = 30
+
+/** Milliseconds in one minute; the configuration unit is minutes. */
+const MINUTE_MS = 60_000
+
+/** Diagnostic reason used when L3 was consulted and carried no absolute signal. */
+const NO_RELEVANT_SIGNAL = 'no-relevant-signal'
 
 /**
  * Clamp a configured count to a positive integer.
@@ -193,6 +233,21 @@ const HIT_DEDUPE_WINDOW_MS = 30 * 60 * 1000
 function positiveInteger(value: number | undefined, fallback: number): number {
   if (value === undefined || !Number.isFinite(value) || value < 1) return fallback
   return Math.floor(value)
+}
+
+/**
+ * Clamp a configured value to a non-negative number.
+ *
+ * `0` stays `0` here: it is the documented "disabled" value for both the decay
+ * half-life and the hit dedupe window.
+ *
+ * @param value Caller value, possibly missing or invalid.
+ * @param fallback Value to use when `value` is not finite or is negative.
+ * @returns A finite non-negative number.
+ */
+function nonNegative(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value) || value < 0) return fallback
+  return value
 }
 
 /**
@@ -222,6 +277,21 @@ function compareIds(left: string, right: string): number {
 }
 
 /**
+ * Order rows by score descending, ties by id ascending.
+ *
+ * Used when the pool has no vector to diversify; MMR itself owns the order
+ * whenever it runs.
+ *
+ * @param rows Rows to order; the input is not mutated.
+ * @returns A new array in deterministic relevance order.
+ */
+function sortByScore<T extends { id: string; score: number }>(rows: T[]): T[] {
+  return rows
+    .slice()
+    .sort((left, right) => right.score - left.score || compareIds(left.id, right.id))
+}
+
+/**
  * Describe an arbitrary thrown value without assuming it is an `Error`.
  *
  * @param error Thrown value.
@@ -239,7 +309,7 @@ function messageOf(error: unknown): string {
  * Provider failures never propagate; they surface as `diagnostics.degraded` and
  * the search continues with whatever pool still works.
  *
- * @param deps Database, FTS search, vector index, embedder, reranker and clock.
+ * @param deps Database, FTS search, vector index, providers and clock.
  * @param config Resolved retrieval/rerank thresholds and tuning.
  * @returns An object whose `search` runs the complete pipeline.
  */
@@ -250,13 +320,19 @@ export function createPipeline(
   const topK = positiveInteger(config.topK, DEFAULT_TOP_K)
   const candidateLimit = positiveInteger(config.candidateLimit, DEFAULT_CANDIDATE_LIMIT)
   const threshold = Number.isFinite(config.threshold) ? config.threshold : 0
-  const decayHalfLifeDays = positiveInteger(config.decayHalfLifeDays, DEFAULT_HALF_LIFE_DAYS)
+  // A configured 0 is "no decay", not "use the default"; only missing,
+  // negative or non-finite values fall back to the documented half-life.
+  const decayHalfLifeDays = nonNegative(config.decayHalfLifeDays, DEFAULT_HALF_LIFE_DAYS)
   const importanceWeight = clampUnit(config.importanceWeight, DEFAULT_IMPORTANCE_WEIGHT)
   const mmrLambda = clampUnit(config.mmrLambda, DEFAULT_MMR_LAMBDA)
   const minVectorSimilarity = clampUnit(config.minVectorSimilarity, DEFAULT_MIN_VECTOR_SIMILARITY)
   const blendWeight = clampUnit(config.blendWeight, DEFAULT_BLEND_WEIGHT)
+  const dedupeWindowMs = Math.floor(
+    nonNegative(config.hitDedupWindowMinutes, DEFAULT_HIT_DEDUPE_MINUTES) * MINUTE_MS,
+  )
   const reranker = deps.reranker ?? null
   const clock = deps.now ?? nowMs
+  const expectedSignature = deps.signature ?? deps.vectorIndex.signature
 
   // The pipeline owns the relevance decision: hybrid must hand over every
   // candidate (threshold 0) so rerank/decay/MMR run before the configured
@@ -273,9 +349,10 @@ export function createPipeline(
   /**
    * Decode the stored embeddings of the candidates that have one.
    *
-   * A missing or unreadable vector simply leaves the id out of the map; MMR
-   * treats such a candidate as similarity 0 (and the stage is skipped entirely
-   * when no candidate has a vector at all).
+   * A missing, unreadable or stale-model vector simply leaves the id out of the
+   * map; MMR treats such a candidate as similarity 0 (and the stage is skipped
+   * entirely when no candidate has a usable vector). The signature check is
+   * what keeps MMR from measuring distances between different vector spaces.
    *
    * @param rows Candidates with ids.
    * @param rowsById Loaded memory metadata.
@@ -287,7 +364,12 @@ export function createPipeline(
   ): Map<string, Float32Array> {
     const vectors = new Map<string, Float32Array>()
     for (const row of rows) {
-      const bytes = rowsById.get(row.id)?.vector
+      const meta = rowsById.get(row.id)
+      if (meta === undefined) continue
+      if (expectedSignature !== undefined && meta.embeddingSignature !== expectedSignature) {
+        continue
+      }
+      const bytes = meta.vector
       if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) continue
       try {
         vectors.set(
@@ -302,19 +384,29 @@ export function createPipeline(
   }
 
   /**
-   * Run one candidate pool through fusion, rerank, decay, MMR and threshold.
+   * Run one candidate pool through fusion, rerank and MMR, then apply the
+   * pool's own relevance rule.
+   *
+   * L2: decay for ordering, then the pre-decay threshold, then the limit.
+   * L3: no decay and no normalized threshold (the caller gates on the absolute
+   * signal), only ranking and the limit.
    *
    * @param tier Tier number to search (2 or 3).
    * @param input Caller search input.
    * @param limit Resolved result cap.
    * @returns The pool's items plus the signals the fallback gate needs.
    */
-  async function runPool(tier: number, input: SearchInput, limit: number): Promise<PoolResult> {
+  async function runPool(
+    tier: 2 | 3,
+    input: SearchInput,
+    limit: number,
+  ): Promise<PoolResult> {
     const retrieval = await hybrid.retrieve(
       input.query,
       {
         scopes: input.filter?.scopes,
         projectKey: input.filter?.projectKey,
+        kind: input.filter?.kind,
         tiers: [tier],
         status: input.filter?.status,
       },
@@ -334,16 +426,6 @@ export function createPipeline(
       scored.map((entry) => entry.id),
     )) {
       rowsById.set(row.id, row)
-    }
-
-    const kind = input.filter?.kind
-    if (kind !== undefined) {
-      scored = scored.filter((entry) => rowsById.get(entry.id)?.kind === kind)
-      // Kind is not a pool filter (FTS/vector know scope/project/tier/status),
-      // so the subset was normalized together with candidates that are now
-      // gone. Renormalize it so the threshold sees this subset's own scale —
-      // a lone survivor is the theoretical best, exactly as in hybrid search.
-      scored = normalizeScores(scored)
     }
 
     if (reranker !== null && scored.length > 0) {
@@ -373,31 +455,45 @@ export function createPipeline(
       }
     }
 
-    const now = clock()
-    const decayed = applyDecay(
-      scored.map((entry) => {
-        const meta = rowsById.get(entry.id)
-        return {
-          id: entry.id,
-          score: entry.score,
-          importance: meta?.importance ?? 0.5,
-          updatedAt: meta?.updatedAt ?? now,
-        }
-      }),
-      now,
-      { halfLifeDays: decayHalfLifeDays, importanceWeight },
-    )
+    // The threshold is defined on this pre-decay scale (normalized fusion or
+    // rerank blend); decay below must not turn a relevant memory irrelevant.
+    const preDecay = new Map(scored.map((entry) => [entry.id, entry.score]))
 
-    const vectors = readVectors(decayed, rowsById)
-    const diverse = vectors.size === 0 ? decayed : applyMmr(decayed, vectors, mmrLambda, limit)
+    let ranked: { id: string; score: number }[]
+    if (tier === 2) {
+      const now = clock()
+      const decayed = applyDecay(
+        scored.map((entry) => {
+          const meta = rowsById.get(entry.id)
+          return {
+            id: entry.id,
+            score: entry.score,
+            importance: meta?.importance ?? 0.5,
+            updatedAt: meta?.updatedAt ?? now,
+          }
+        }),
+        now,
+        { halfLifeDays: decayHalfLifeDays, importanceWeight },
+      )
+      const vectors = readVectors(decayed, rowsById)
+      ranked = vectors.size === 0 ? sortByScore(decayed) : applyMmr(decayed, vectors, mmrLambda)
+    } else {
+      // Cold memories are not decayed: they are judged by the absolute signal
+      // in `search`, and their ranking is the normalized/blended match score.
+      const vectors = readVectors(scored, rowsById)
+      ranked = vectors.size === 0 ? sortByScore(scored) : applyMmr(scored, vectors, mmrLambda)
+    }
+
     const rerankEnabled = reranker !== null
+    const relevant =
+      tier === 2
+        ? ranked.filter((entry) =>
+            isRelevant(preDecay.get(entry.id) ?? 0, threshold, rerankEnabled),
+          )
+        : ranked
 
     const items: SearchItem[] = []
-    const ranked = diverse
-      .filter((entry) => isRelevant(entry.score, threshold, rerankEnabled))
-      .sort((left, right) => right.score - left.score || compareIds(left.id, right.id))
-      .slice(0, limit)
-    for (const entry of ranked) {
+    for (const entry of relevant.slice(0, limit)) {
       const meta = rowsById.get(entry.id)
       if (meta === undefined) continue
       items.push({
@@ -439,17 +535,6 @@ export function createPipeline(
         (l2 === undefined || l2.items.length === 0 || !l2.hasRelevantSignal))
     const l3 = needsL3 ? await runPool(3, input, limit) : undefined
 
-    const useL3 = l3 !== undefined && l3.items.length > 0
-    const empty: PoolResult = {
-      items: [],
-      ftsCount: 0,
-      maxVectorScore: 0,
-      hasRelevantSignal: false,
-      degraded: false,
-      reasons: [],
-    }
-    const chosen = useL3 ? l3! : (l2 ?? empty)
-
     const degraded = (l2?.degraded ?? false) || (l3?.degraded ?? false)
     const reasons: string[] = []
     for (const result of [l2, l3]) {
@@ -459,24 +544,44 @@ export function createPipeline(
       }
     }
 
-    const hitNow = clock()
-    for (const item of chosen.items) {
-      recordHit(deps.db, item.id, 'tool', {
-        now: hitNow,
-        dedupeWindowMs: HIT_DEDUPE_WINDOW_MS,
-      })
+    // The absolute-signal gate is the only relevance judgment L3 receives
+    // (R10): without it the search answers nothing rather than returning weak
+    // L2 candidates, and no hit or revival is recorded.
+    let items: SearchItem[] = []
+    let revivedFromL3: string[] = []
+    if (l3 !== undefined) {
+      if (l3.hasRelevantSignal) {
+        items = l3.items
+        if (pool !== 'L3') revivedFromL3 = l3.items.map((item) => item.id)
+      } else {
+        reasons.push(NO_RELEVANT_SIGNAL)
+      }
+    } else {
+      items = l2?.items ?? []
     }
 
+    const hitNow = clock()
+    for (const item of items) {
+      recordHit(deps.db, item.id, 'tool', { now: hitNow, dedupeWindowMs })
+    }
+
+    // `l2 ?? l3`: when L2 was searched its signal is the R8 evidence, even if
+    // L3 ended up answering; an explicit L3 search reports L3's own signal.
+    const primary = l2 ?? l3
+
     return {
-      items: chosen.items,
+      items,
       diagnostics: {
-        tier: useL3 || l2 === undefined ? 'L3' : 'L2',
+        tier: l3 !== undefined ? 'L3' : 'L2',
         degraded,
         reasons,
         l3Fallback: pool !== 'L3' && needsL3,
-        hasRelevantSignal: l2?.hasRelevantSignal ?? l3?.hasRelevantSignal ?? false,
-        revivedFromL3:
-          pool !== 'L3' && l3 !== undefined ? l3.items.map((item) => item.id) : [],
+        hasRelevantSignal: primary?.hasRelevantSignal ?? false,
+        maxVectorScore: primary?.maxVectorScore ?? 0,
+        l3Consulted: l3 !== undefined,
+        l3HasRelevantSignal: l3?.hasRelevantSignal ?? false,
+        l3MaxVectorScore: l3?.maxVectorScore ?? 0,
+        revivedFromL3,
       },
     }
   }

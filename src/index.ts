@@ -1,8 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { DatabaseSync } from 'node:sqlite'
 import type { PluginConfig } from './config.ts'
-import { createEmbedder, type Embedder } from './model/embedding.ts'
-import { createReranker, type Reranker } from './model/rerank.ts'
+import { createEmbedder } from './model/embedding.ts'
+import { createReranker } from './model/rerank.ts'
 import {
   createPipeline,
   type PipelineConfig,
@@ -70,6 +70,7 @@ function pipelineConfigOf(config: PluginConfig): PipelineConfig {
     mmrLambda: config.retrieval.mmrLambda,
     minVectorSimilarity: config.retrieval.minVectorSimilarity,
     blendWeight: config.rerank.blendWeight,
+    hitDedupWindowMinutes: config.tiers.hitDedupWindowMinutes,
   }
 }
 
@@ -107,31 +108,26 @@ function isRerankConfigured(config: PluginConfig): boolean {
   )
 }
 
-/** Retrieval components shared by every search of one plugin instance. */
-interface RetrievalRuntime {
-  pipeline: ReturnType<typeof createPipeline>
-  embedder: Embedder | null
-  reranker: Reranker | null
-}
-
 /**
- * Create the retrieval stack on first use.
+ * Create the retrieval pipeline on first use.
  *
  * Client construction never performs I/O or fails on missing configuration:
  * provider problems surface from the first search as a degradation. The vector
  * index is created for the embedder's signature when one exists, so vectors
- * produced by a different model are skipped instead of compared.
+ * produced by a different model are skipped instead of compared; the same
+ * signature reaches the pipeline so MMR never measures distances across vector
+ * spaces either.
  *
  * @param db Open memory database.
  * @param config Validated plugin configuration.
  * @param ctx Plugin context used to resolve credentials lazily.
- * @returns The pipeline plus the clients it was built with.
+ * @returns The pipeline every search of this plugin instance shares.
  */
-function createRetrievalRuntime(
+function createRetrievalPipeline(
   db: DatabaseSync,
   config: PluginConfig,
   ctx: Context,
-): RetrievalRuntime {
+): ReturnType<typeof createPipeline> {
   const getApiKey = createKeyResolver(ctx)
   const embedder = config.embedding.enabled
     ? createEmbedder(config.embedding, { getApiKey })
@@ -144,11 +140,17 @@ function createRetrievalRuntime(
       ? createBruteForceIndex()
       : createBruteForceIndex({ signature: embedder.signature })
 
-  const pipeline = createPipeline(
-    { db, embedder, vectorIndex, reranker, searchFts },
+  return createPipeline(
+    {
+      db,
+      embedder,
+      vectorIndex,
+      reranker,
+      searchFts,
+      signature: embedder?.signature,
+    },
     pipelineConfigOf(config),
   )
-  return { pipeline, embedder, reranker }
 }
 
 /**
@@ -165,16 +167,13 @@ function createRetrievalRuntime(
 export function apply(ctx: Context, config: PluginConfig): void {
   const db = openDb(resolveDataDir(config.dataDir))
 
-  let runtime: RetrievalRuntime | null = null
-  const retrieval = (): RetrievalRuntime => {
-    runtime ??= createRetrievalRuntime(db, config, ctx)
-    return runtime
-  }
-  const search = (input: SearchInput): Promise<SearchOutput> =>
-    retrieval().pipeline.search(input)
+  let pipeline: ReturnType<typeof createPipeline> | null = null
+  const retrieval = (): ReturnType<typeof createPipeline> =>
+    (pipeline ??= createRetrievalPipeline(db, config, ctx))
+  const search = (input: SearchInput): Promise<SearchOutput> => retrieval().search(input)
 
   ctx.effect(() => () => {
-    runtime = null
+    pipeline = null
     db.close()
   }, 'dsh-memory-pro: close memory database')
 

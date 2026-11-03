@@ -28,6 +28,8 @@ export interface HybridFilter {
   scopes?: string[]
   /** Restrict to one project key; `null`/`undefined` means every project. */
   projectKey?: string | null
+  /** Allowed memory kinds; an empty or omitted list means every kind. */
+  kind?: string | string[]
   /** Allowed memory tiers; an empty or omitted list means every tier. */
   tiers?: number[]
   /** Status to consider; defaults to `'active'`, `'all'` disables the check. */
@@ -57,6 +59,7 @@ export interface HybridDeps {
     opts: {
       scopes?: string[]
       projectKey?: string | null
+      kind?: string | string[]
       tiers?: number[]
       status?: 'active' | 'archived' | 'all'
       limit?: number
@@ -271,6 +274,7 @@ export function createHybridRetriever(deps: HybridDeps): {
     const ftsHits = deps.searchFts(deps.db, query, {
       scopes: filter.scopes,
       projectKey: filter.projectKey,
+      kind: filter.kind,
       tiers: filter.tiers,
       status: filter.status ?? 'active',
       limit: ftsLimit,

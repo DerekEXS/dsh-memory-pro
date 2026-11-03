@@ -163,6 +163,13 @@ const SEARCH_OUTPUT: JsonSchemaNode = {
         reasons: { type: 'array', items: { type: 'string' } },
         l3Fallback: { type: 'boolean' },
         hasRelevantSignal: { type: 'boolean' },
+        maxVectorScore: {
+          type: 'number',
+          description: 'Best raw cosine the primary pool observed (R8 evidence).',
+        },
+        l3Consulted: { type: 'boolean' },
+        l3HasRelevantSignal: { type: 'boolean' },
+        l3MaxVectorScore: { type: 'number' },
         revivedFromL3: { type: 'array', items: { type: 'string' } },
       },
       required: [
@@ -171,6 +178,10 @@ const SEARCH_OUTPUT: JsonSchemaNode = {
         'reasons',
         'l3Fallback',
         'hasRelevantSignal',
+        'maxVectorScore',
+        'l3Consulted',
+        'l3HasRelevantSignal',
+        'l3MaxVectorScore',
         'revivedFromL3',
       ],
       additionalProperties: false,
@@ -194,6 +205,10 @@ const STATS_OUTPUT: JsonSchemaNode = {
     byTier: { type: 'object', description: 'Memory count keyed by tier number.' },
     byScope: { type: 'object', description: 'Memory count keyed by scope name.' },
     dbBytes: { type: 'integer', description: 'Database size in bytes (pages × page size).' },
+    degraded: {
+      type: 'boolean',
+      description: 'True when embedding or rerank is unavailable or not configured.',
+    },
     embeddingConfigured: { type: 'boolean' },
     rerankConfigured: { type: 'boolean' },
   },
@@ -202,6 +217,7 @@ const STATS_OUTPUT: JsonSchemaNode = {
     'byTier',
     'byScope',
     'dbBytes',
+    'degraded',
     'embeddingConfigured',
     'rerankConfigured',
   ],
@@ -218,6 +234,8 @@ export interface MemoryStats {
   byScope: Record<string, number>
   /** Database size in bytes derived from `page_count * page_size`. */
   dbBytes: number
+  /** `true` when embedding or rerank capability is unavailable/not configured. */
+  degraded: boolean
   /** Whether embedding is configured well enough to be attempted. */
   embeddingConfigured: boolean
   /** Whether reranking is configured well enough to be attempted. */
@@ -552,6 +570,10 @@ export function createMemoryTools(
               reasons: ['memory search is unavailable: the retrieval pipeline is not configured'],
               l3Fallback: false,
               hasRelevantSignal: false,
+              maxVectorScore: 0,
+              l3Consulted: false,
+              l3HasRelevantSignal: false,
+              l3MaxVectorScore: 0,
               revivedFromL3: [],
             },
           }
@@ -562,7 +584,7 @@ export function createMemoryTools(
     {
       name: 'memory_stats',
       description:
-        'Report the long-term memory store: total memories, tier and scope distribution, database size, and whether embedding/rerank providers are configured.',
+        'Report the long-term memory store: total memories, tier and scope distribution, database size, overall degraded state, and whether embedding/rerank providers are configured.',
       parameters: STATS_PARAMETERS,
       output: {
         schema: STATS_OUTPUT,
@@ -570,10 +592,13 @@ export function createMemoryTools(
       },
       async execute(): Promise<unknown> {
         const counts = collectCounts(db)
+        const embeddingConfigured = options.providers?.embeddingConfigured ?? false
+        const rerankConfigured = options.providers?.rerankConfigured ?? false
         return {
           ...counts,
-          embeddingConfigured: options.providers?.embeddingConfigured ?? false,
-          rerankConfigured: options.providers?.rerankConfigured ?? false,
+          degraded: !embeddingConfigured || !rerankConfigured,
+          embeddingConfigured,
+          rerankConfigured,
         }
       },
     },

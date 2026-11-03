@@ -152,3 +152,29 @@ test('loadMemoriesByIds follows the input order and skips missing ids', () => {
     db.close()
   }
 })
+
+test('recordHit rolls back the counter when the hit row cannot be written', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = makeMemory(db, 'atomic hit target')
+    db.exec(
+      `CREATE TRIGGER fail_hit_insert BEFORE INSERT ON memory_hits
+       BEGIN SELECT RAISE(ABORT, 'hit insert failed'); END`,
+    )
+
+    assert.throws(() => recordHit(db, id, 'tool', { now: NOW }), /hit insert failed/)
+    assert.equal(
+      getMemory(db, id)!.hitCount,
+      0,
+      'the counter update is rolled back with the hit row',
+    )
+    assert.deepEqual(hitRows(db, id), [])
+
+    db.exec('DROP TRIGGER fail_hit_insert')
+    recordHit(db, id, 'tool', { now: NOW })
+    assert.equal(getMemory(db, id)!.hitCount, 1, 'the failed transaction left no transaction open')
+    assert.deepEqual(hitRows(db, id), [{ at: NOW, kind: 'tool' }])
+  } finally {
+    db.close()
+  }
+})

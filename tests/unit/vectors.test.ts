@@ -93,7 +93,7 @@ test('search and count apply the scope, project, tier and status filters', () =>
   try {
     const index = createBruteForceIndex({ signature: SIGNATURE })
     const global = makeMemory(db, { scope: 'global' })
-    const user = makeMemory(db, { scope: 'user' })
+    const user = makeMemory(db, { scope: 'user', kind: 'decision' })
     const repo = makeMemory(db, { scope: 'project', projectKey: 'E:/repo' })
     const other = makeMemory(db, { scope: 'project', projectKey: 'E:/other' })
     const archived = makeMemory(db, { scope: 'project', projectKey: 'E:/repo' })
@@ -112,6 +112,13 @@ test('search and count apply the scope, project, tier and status filters', () =>
     assert.deepEqual(ids({ status: 'archived' }), [archived])
     assert.deepEqual(ids({ status: 'all' }).sort(), [global, user, repo, other, archived].sort())
     assert.deepEqual(ids({ scopes: ['project'], tiers: [2] }), [other])
+    assert.deepEqual(ids({ kind: 'decision' }), [user])
+    assert.deepEqual(ids({ kind: 'fact' }).sort(), [global, repo, other].sort())
+    assert.deepEqual(
+      ids({ kind: ['fact', 'decision'] }).sort(),
+      [global, user, repo, other].sort(),
+      'a kind list matches every listed kind',
+    )
     assert.equal(ids(undefined, 2).length, 2, 'limit caps the returned hits')
 
     assert.equal(index.count(db), 4)
@@ -119,6 +126,7 @@ test('search and count apply the scope, project, tier and status filters', () =>
     assert.equal(index.count(db, { projectKey: 'E:/repo' }), 1)
     assert.equal(index.count(db, { tiers: [1] }), 1)
     assert.equal(index.count(db, { status: 'archived' }), 1)
+    assert.equal(index.count(db, { kind: 'decision' }), 1)
     assert.equal(index.count(db, { status: 'all' }), 5, 'count ignores rows without a vector')
 
     const all = index.search(db, QUERY, { status: 'all' })
