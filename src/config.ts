@@ -1,0 +1,124 @@
+import z from '@deepseek-ai/schemastery'
+
+const EMBEDDING_PROTOCOLS = ['openai-compatible', 'dashscope', 'custom'] as const
+const RERANK_PROTOCOLS = ['dashscope', 'jina', 'cohere', 'tei', 'generic'] as const
+
+/**
+ * Plugin configuration (design §13). Every field carries a default so a bare
+ * `config: {}` row is valid; unimplemented milestones still expose their
+ * documented defaults so upgrades do not change behaviour silently.
+ */
+export const Config = z.object({
+  /** Memory database directory. Empty means `<DSH_HOME>/memory-pro`. */
+  dataDir: z.string().default(''),
+
+  injection: z
+    .object({
+      enabled: z.boolean().default(true),
+      /** Global token budget for the injected memory block. */
+      injectMaxTokens: z.natural().default(1200),
+      /** Maximum number of L1 memories considered for injection. */
+      l1MaxItems: z.natural().default(12),
+      /** System-prompt section order. */
+      sectionOrder: z.natural().default(100),
+      includeProjectMemories: z.boolean().default(true),
+      includeProjectIndex: z.boolean().default(true),
+      projectIndexMaxEntries: z.natural().default(50),
+      /** Subagents receive global memories only unless this is enabled. */
+      subagentIncludeUser: z.boolean().default(false),
+    })
+    .description('Automatic memory injection into the system prompt.')
+    .default({}),
+
+  tiers: z
+    .object({
+      l1IdleDays: z.natural().default(7),
+      l2IdleDays: z.natural().default(30),
+      promoteHits: z.natural().default(3),
+      promoteWindowDays: z.natural().default(30),
+      l3ReviveWindowDays: z.natural().default(30),
+      forgetAfterDays: z.natural().default(90),
+      /** Normalized blended score below which a search is treated as unmatched. */
+      l3FallbackThreshold: z.percent().default(0.35),
+      hitDedupWindowMinutes: z.natural().default(30),
+    })
+    .description('Three-tier promotion, demotion and forgetting thresholds.')
+    .default({}),
+
+  embedding: z
+    .object({
+      enabled: z.boolean().default(true),
+      protocol: z.union(EMBEDDING_PROTOCOLS.map((protocol) => z.const(protocol))).default('openai-compatible'),
+      baseURL: z.string().default(''),
+      apiKeyRef: z.string().default('bailian'),
+      model: z.string().default(''),
+      dimensions: z.natural().default(1024),
+      batchSize: z.natural().default(16),
+      timeoutMs: z.natural().default(20000),
+      queryPrefix: z.string().default(''),
+      passagePrefix: z.string().default(''),
+    })
+    .description('Embedding provider adapter (openai-compatible, dashscope or custom).')
+    .default({}),
+
+  rerank: z
+    .object({
+      enabled: z.boolean().default(true),
+      protocol: z.union(RERANK_PROTOCOLS.map((protocol) => z.const(protocol))).default('dashscope'),
+      baseURL: z.string().default(''),
+      apiKeyRef: z.string().default('bailian'),
+      model: z.string().default(''),
+      topN: z.natural().default(20),
+      timeoutMs: z.natural().default(5000),
+      /** 0 = fusion score only, 1 = rerank score only. */
+      blendWeight: z.percent().default(0.6),
+    })
+    .description('Rerank provider adapter and score blending.')
+    .default({}),
+
+  extraction: z
+    .object({
+      enabled: z.boolean().default(true),
+      /** "session" falls back to the current conversation model. */
+      model: z.string().default('session'),
+      provider: z.string().default(''),
+      apiKeyRef: z.string().default('bailian'),
+      temperature: z.number().min(0).max(2).default(0),
+      thinking: z.boolean().default(false),
+      maxInputTokens: z.natural().default(6000),
+      minNewMessages: z.natural().default(2),
+      dedupThreshold: z.percent().default(0.7),
+    })
+    .description('Memory extraction model and deduplication thresholds.')
+    .default({}),
+
+  vault: z
+    .object({
+      enabled: z.boolean().default(true),
+      /** Move detected credentials into the vault before extraction sees text. */
+      autoCapture: z.boolean().default(true),
+      /** 0 = ask once per DSH process; >0 = cache the unlocked key for N hours. */
+      passphraseCacheHours: z.natural().default(0),
+      revealRequiresApproval: z.boolean().default(true),
+      useAllowlistRequired: z.boolean().default(true),
+    })
+    .description('Encrypted secret vault.')
+    .default({}),
+
+  dream: z
+    .object({
+      enabled: z.boolean().default(true),
+      /** Local HH:MM of the daily maintenance run. */
+      dailyAt: z.string().default('04:00'),
+      idleMinutes: z.natural().default(15),
+      hitRetentionDays: z.natural().default(180),
+      vacuumDays: z.natural().default(30),
+      llmMaxCalls: z.natural().default(20),
+      llmMaxTokens: z.natural().default(4000),
+    })
+    .description('Scheduled and idle maintenance ("dream") runs.')
+    .default({}),
+})
+
+/** Fully resolved configuration handed to `apply`. */
+export type PluginConfig = Schemastery.TypeT<typeof Config>
