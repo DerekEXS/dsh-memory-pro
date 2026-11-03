@@ -202,6 +202,43 @@ test('rebuildFts recomputes search_text and rebuilds the index for legacy rows',
   }
 })
 
+test('rebuildFts repairs an index whose postings were lost', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const l0 = '我喜欢用中文写代码'
+    const l1 = '用户习惯：写代码时使用中文注释。'
+    const id = saveMemory(db, { scope: 'user', kind: 'fact', l0, l1 })
+
+    // Simulate index drift: drop every posting while the content table keeps its
+    // rows. Recomputing search_text then makes the update trigger issue a delete
+    // for a posting the index no longer has.
+    db.exec("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
+    assert.deepEqual(searchFts(db, '中文'), [], 'the postings are gone')
+
+    rebuildFts(db)
+
+    assert.deepEqual(
+      searchFts(db, '中文').map((hit) => hit.id),
+      [id],
+      'rebuild must restore searchable postings from the content table',
+    )
+    assert.doesNotThrow(
+      () => db.exec("INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')"),
+      'the repaired index must agree with the content table',
+    )
+
+    rebuildFts(db)
+    assert.deepEqual(
+      searchFts(db, '中文').map((hit) => hit.id),
+      [id],
+      'a second rebuild on a healthy index must stay a no-op',
+    )
+    assert.doesNotThrow(() => db.exec("INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')"))
+  } finally {
+    db.close()
+  }
+})
+
 test('rebuildFts succeeds on an empty database', () => {
   const db = openDb(makeTempDir())
   try {

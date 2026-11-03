@@ -142,15 +142,19 @@ function decodeTags(value: unknown): string[] {
 }
 
 /**
- * Recompute `search_text` for every memory from its `l0`, `l1` and `tags`, then
- * rebuild the external-content FTS index from the content table. This upgrades
- * rows written before bigram tokenization and repairs a drifted index.
+ * Rebuild the external-content FTS index from the content table, then recompute
+ * `search_text` for every memory from its `l0`, `l1` and `tags`. The index is
+ * rebuilt first so a drifted index gets repaired: the per-row updates fire
+ * `memories_au`, whose FTS5 `delete` fails unless the posting being replaced is
+ * present. This upgrades rows written before bigram tokenization and repairs an
+ * index whose postings were lost; rebuilding an already healthy index is a no-op.
  *
  * @param db Open database.
  */
 export function rebuildFts(db: DatabaseSync): void {
   db.exec('BEGIN IMMEDIATE')
   try {
+    db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
     const rows = db.prepare('SELECT id, l0, l1, tags FROM memories').all()
     const update = db.prepare('UPDATE memories SET search_text = ? WHERE id = ?')
     for (const row of rows) {
@@ -159,7 +163,6 @@ export function rebuildFts(db: DatabaseSync): void {
       const l1 = typeof row.l1 === 'string' ? row.l1 : ''
       update.run(buildSearchText({ l0, l1, tags: decodeTags(row.tags) }), id)
     }
-    db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
