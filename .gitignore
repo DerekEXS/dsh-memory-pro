@@ -13,3 +13,7 @@ __pycache__/
 # 索引/缓存
 .cache/
 .ignore
+
+# scratch workspace
+.scratch/
+
