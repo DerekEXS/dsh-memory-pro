@@ -214,6 +214,138 @@ test('search stops after maxScan candidates ordered by updated_at descending', (
   }
 })
 
+test('search pages past the candidate page boundary without duplicates or lost rows', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const rowCount = 1005
+    const ids: string[] = []
+    const capped = createBruteForceIndex({ signature: SIGNATURE, maxScan: 1002 })
+    db.exec('BEGIN')
+    try {
+      for (let row = 0; row < rowCount; row += 1) {
+        const id = makeMemory(db, { l0: `row ${row}`, l1: `row ${row} body` })
+        ids.push(id)
+        // Rows 3 and 4 are the oldest candidates still inside the cap; rows
+        // 0..2 are just outside it. Both groups match the query best, so a
+        // wrong offset (or a missing second page) changes the expected hits.
+        capped.upsert(db, id, row <= 4 ? AXIS_X : AXIS_Y)
+        setUpdatedAt(db, id, 10_000 + row)
+      }
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+
+    const limit = 20
+    const result = capped.search(db, QUERY, undefined, limit)
+
+    assert.equal(result.scanned, 1002, 'one full page of 1000 plus a second page of 2')
+    assert.ok(result.scanned <= capped.maxScan, 'the candidate cap is never exceeded')
+    assert.equal(result.hits.length, limit)
+    assert.equal(result.skippedSignature, 0)
+    assert.equal(result.skippedInvalid, 0)
+
+    const hitIds = result.hits.map((hit) => hit.id)
+    assert.equal(new Set(hitIds).size, hitIds.length, 'no candidate may be read twice')
+
+    // The two rows on the second page score 1 and must lead the ranking; every
+    // other row inside the cap scores 0 and is ordered by id ascending.
+    assert.deepEqual(hitIds.slice(0, 2), [ids[3], ids[4]].sort())
+    for (const hit of result.hits.slice(0, 2)) assert.equal(hit.score, 1)
+    for (const hit of result.hits.slice(2)) assert.equal(hit.score, 0)
+    assert.deepEqual(
+      result.hits.slice(2).map((hit) => hit.id),
+      ids.slice(5).sort().slice(0, limit - 2),
+      'ties are broken by id ascending',
+    )
+    for (const id of ids.slice(0, 3)) {
+      assert.ok(!hitIds.includes(id), 'rows older than the cap are never candidates')
+    }
+
+    // With a cap above the row count the loop must end on the short page, not
+    // on the cap: all 1005 rows are scanned and the three oldest become visible.
+    const full = createBruteForceIndex({ signature: SIGNATURE, maxScan: 1500 }).search(
+      db,
+      QUERY,
+      undefined,
+      limit,
+    )
+    assert.equal(full.scanned, 1005, 'a short page is what ends the scan once candidates run out')
+    assert.equal(full.hits.length, limit)
+    assert.equal(new Set(full.hits.map((hit) => hit.id)).size, limit)
+    assert.deepEqual(
+      full.hits.slice(0, 5).map((hit) => hit.id),
+      [ids[0], ids[1], ids[2], ids[3], ids[4]].sort(),
+      'raising the cap reaches the rows the capped search could not see',
+    )
+    for (const hit of full.hits.slice(0, 5)) assert.equal(hit.score, 1)
+    assert.deepEqual(
+      full.hits.slice(5).map((hit) => hit.id),
+      ids.slice(5).sort().slice(0, limit - 5),
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('a zero query vector scores every candidate 0 in id-ascending order', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const index = createBruteForceIndex({ signature: SIGNATURE })
+    const alpha = makeMemory(db, { l0: 'alpha' })
+    const beta = makeMemory(db, { l0: 'beta' })
+    const gamma = makeMemory(db, { l0: 'gamma' })
+    index.upsert(db, alpha, AXIS_X)
+    index.upsert(db, beta, MIXED)
+    index.upsert(db, gamma, AXIS_Y)
+
+    const result = index.search(db, new Float32Array(8))
+
+    assert.deepEqual(
+      result.hits.map((hit) => hit.id),
+      [alpha, beta, gamma].sort(),
+      'an undefined angle is a score of 0, so every tie breaks by id',
+    )
+    for (const hit of result.hits) assert.equal(hit.score, 0)
+    assert.equal(result.scanned, 3)
+    assert.equal(result.skippedSignature, 0)
+    assert.equal(result.skippedInvalid, 0, 'a zero query is valid, not corrupt')
+  } finally {
+    db.close()
+  }
+})
+
+test('a zero stored vector remains a hit scored 0 instead of being skipped', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const index = createBruteForceIndex({ signature: SIGNATURE })
+    const zero = makeMemory(db, { l0: 'zero' })
+    const axis = makeMemory(db, { l0: 'axis' })
+    index.upsert(db, zero, new Float32Array(8))
+    index.upsert(db, axis, AXIS_X)
+    assert.ok(
+      getMemory(db, zero)?.vector instanceof Uint8Array,
+      'the zero vector is stored, not rejected by upsert',
+    )
+
+    const result = index.search(db, QUERY)
+
+    assert.deepEqual(
+      result.hits.map((hit) => hit.id),
+      [axis, zero],
+      'a zero-norm row keeps its place in the result, scored 0',
+    )
+    assert.equal(result.hits[1].score, 0)
+    assert.equal(result.scanned, 2)
+    assert.equal(result.skippedInvalid, 0, 'a zero vector is valid data, not a corrupt blob')
+    assert.equal(result.skippedSignature, 0)
+    assert.equal(index.count(db), 2)
+  } finally {
+    db.close()
+  }
+})
+
 test('remove clears the stored vector so searches and counts drop the row', () => {
   const db = openDb(makeTempDir())
   try {
