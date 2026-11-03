@@ -136,18 +136,36 @@ test('recordHit ignores an unknown memory id', () => {
   }
 })
 
-test('loadMemoriesByIds follows the input order and skips missing ids', () => {
+test('loadMemoriesByIds loads the batch in one query and skips missing ids', () => {
   const db = openDb(makeTempDir())
   try {
     const first = makeMemory(db, 'first memory')
     const second = makeMemory(db, 'second memory')
 
+    const prepared: string[] = []
+    const spied = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property === 'prepare') {
+          return (sql: string, ...rest: unknown[]) => {
+            prepared.push(sql)
+            return (target.prepare as (...args: unknown[]) => unknown)(sql, ...rest)
+          }
+        }
+        return Reflect.get(target, property, receiver)
+      },
+    })
+
+    const rows = loadMemoriesByIds(spied, [second, 'missing-id', first, second])
+
     assert.deepEqual(
-      loadMemoriesByIds(db, [second, 'missing-id', first, second]).map((row) => row.id),
-      [second, first],
-      'order follows the input and duplicated ids appear once',
+      new Set(rows.map((row) => row.id)),
+      new Set([second, first]),
+      'every existing id is returned once, whichever order the database produces',
     )
-    assert.deepEqual(loadMemoriesByIds(db, []), [])
+    assert.equal(rows.length, 2, 'the missing id is skipped and the duplicate id appears once')
+    assert.equal(prepared.length, 1, 'the batch is one SQL statement, not one query per id')
+    assert.match(prepared[0], /WHERE id IN \(/, 'the ids are bound as an IN list')
+    assert.deepEqual(loadMemoriesByIds(db, []), [], 'an empty id list queries nothing')
   } finally {
     db.close()
   }

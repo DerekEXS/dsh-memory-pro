@@ -26,7 +26,7 @@ export interface SaveMemoryInput {
   kind: MemoryKind
   /** One-line summary used by lists and injection. */
   l0: string
-  /** Structured overview used by injection and detail views. */
+  /** Structured overview used by `memory_get` and detail views. */
   l1: string
   /** Optional full text; defaults to NULL (design §8.2). */
   l2?: string | null
@@ -167,7 +167,17 @@ function decodeTags(value: SQLOutputValue): string[] {
   return Array.isArray(parsed) ? parsed.filter((tag): tag is string => typeof tag === 'string') : []
 }
 
-function toMemoryRow(row: Record<string, SQLOutputValue>): MemoryRow {
+/**
+ * Decode one `SELECT * FROM memories` row into the typed shape.
+ *
+ * Exported for batch readers that share one SQL statement across many ids
+ * (the injector and the retrieval pipeline) instead of calling {@link getMemory}
+ * once per id.
+ *
+ * @param row Raw row keyed by column name.
+ * @returns The decoded memory.
+ */
+export function toMemoryRow(row: Record<string, SQLOutputValue>): MemoryRow {
   return {
     id: asText(row.id),
     scope: asText(row.scope),

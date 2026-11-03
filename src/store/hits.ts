@@ -12,9 +12,9 @@
  * `last_injected_at`, which is what the UI and statistics report separately from
  * the general `last_hit_at`.
  */
-import type { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { nowMs } from '../util/time.ts'
-import { getMemory, type MemoryRow } from './memories.ts'
+import { toMemoryRow, type MemoryRow } from './memories.ts'
 
 /** Why a memory was hit. */
 export type HitKind = 'inject' | 'tool' | 'manual'
@@ -98,24 +98,26 @@ export function recordHit(
 }
 
 /**
- * Read several memories by id.
+ * Read several memories by id in one statement.
  *
- * Rows come back in the order of `ids`, unknown ids are skipped and a duplicated
- * id appears once (at its first position), so candidate lists can address the
- * store without a per-id existence check.
+ * The ids are bound as one `IN (...)` list, so a selection that loaded 200
+ * candidates costs one query instead of one query per candidate. Rows come back
+ * in no particular order (the caller indexes them by id), unknown ids are
+ * skipped and a duplicated id appears once. Callers cap their id list: the
+ * injector loads at most 200 tier-1 candidates and the retrieval pipeline at most
+ * `retrieval.candidateLimit` hits, so the list stays far below SQLite's bound
+ * parameter limit.
  *
  * @param db Open database.
- * @param ids Memory ids in candidate order.
- * @returns The decoded rows that exist, in input order.
+ * @param ids Memory ids; an empty list queries nothing.
+ * @returns The decoded rows that exist, in no particular order.
  */
 export function loadMemoriesByIds(db: DatabaseSync, ids: readonly string[]): MemoryRow[] {
-  const seen = new Set<string>()
-  const rows: MemoryRow[] = []
-  for (const id of ids) {
-    if (seen.has(id)) continue
-    seen.add(id)
-    const row = getMemory(db, id)
-    if (row !== undefined) rows.push(row)
-  }
-  return rows
+  const unique = [...new Set(ids)]
+  if (unique.length === 0) return []
+  const placeholders = unique.map(() => '?').join(', ')
+  const rows = db
+    .prepare(`SELECT * FROM memories WHERE id IN (${placeholders})`)
+    .all(...unique) as Record<string, SQLOutputValue>[]
+  return rows.map(toMemoryRow)
 }

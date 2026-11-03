@@ -26,8 +26,14 @@
  * `injection.l1MaxTokens` estimated tokens (`estimateTokens`) — and is trimmed
  * from the tail until the **rendered** block (wrapper, header, dedupe marker
  * included) fits; the number of dropped memories is reported inside the block.
+ * A configured `0` in either limit is an explicit opt-out and injects nothing.
  * Only `l0` is rendered: `l1` stays behind `memory_get`, so the block cannot
- * leak more context than the injected summaries.
+ * leak more context than the injected summaries, and any envelope-breaking
+ * sequence inside a summary is escaped before it reaches the wrapper.
+ *
+ * Selection reads at most {@link L1_CANDIDATE_LIMIT} tier-1 candidate ids and
+ * loads their rows in one query; tier 1 is a curated pool, and the cap exists so
+ * an unexpectedly large one can never turn a user turn into an unbounded read.
  *
  * The content is wrapped in `<memory-context trust="untrusted">`: memories are
  * quotations from the past, never instructions, and the model is told so by the
@@ -84,8 +90,21 @@ const DEFAULT_L1_MAX_TOKENS = 1200
 /** Cache lifetime for one agent's rendered block (R11: 30 minutes). */
 const CACHE_TTL_MS = 30 * 60 * 1000
 
-/** Candidates requested from each pool for L1 ranking; the block keeps far fewer. */
-const L1_CANDIDATE_LIMIT = 50
+/** Most agents whose rendered block the cache keeps; older ones are evicted. */
+const CACHE_MAX_AGENTS = 64
+
+/** Candidates requested from each ranking pool for L1 ranking; the block keeps far fewer. */
+const L1_POOL_LIMIT = 50
+
+/**
+ * Hard cap on the `tier = 1` candidate set loaded for one selection.
+ *
+ * Tier 1 is a curated pool that is expected to stay small, so this is not a
+ * tuning knob but a guard: the whole candidate set is loaded to rank and budget
+ * it, and an unexpectedly large tier 1 must not turn one user turn into an
+ * unbounded read. The cap also keeps the id list inside one SQL statement.
+ */
+const L1_CANDIDATE_LIMIT = 200
 
 /** Longest user text used as a retrieval query; keeps FTS expressions bounded. */
 const QUERY_MAX_CHARS = 1000
@@ -112,12 +131,11 @@ export interface InjectorDeps {
   db: DatabaseSync
   /**
    * Resolve the shared embedding runtime on demand. Omitted (or returning
-   * nothing) selects the static L1 ordering; the resolver may be called once per
-   * selection, so constructing the injector never performs I/O.
+   * nothing, or `embedder: null`) selects the static L1 ordering; the resolver
+   * may be called once per selection, so constructing the injector never
+   * performs I/O.
    */
   vectorRuntime?: () => VectorRuntime | null
-  /** FTS search override; defaults to the store's {@link searchFts}. */
-  searchFts?: typeof searchFts
   /** Clock override for tests; defaults to `Date.now`. */
   now?: () => number
 }
@@ -128,8 +146,6 @@ export interface L1Selection {
   items: MemoryRow[]
   /** How many selected memories the token budget dropped. */
   truncated: number
-  /** `true` when the embedding path was configured but failed (static fallback). */
-  degraded: boolean
 }
 
 /** Options accepted by the renderer. */
@@ -216,14 +232,18 @@ export function isSubagent(agent: unknown): boolean {
 }
 
 /**
- * Clamp a configured count to a positive integer, falling back when unusable.
+ * Resolve the configured item cap of one L1 block.
  *
- * @param value Configured value, possibly missing or invalid.
- * @param fallback Value used when `value` is not a positive finite number.
- * @returns A positive integer.
+ * The cap is a count, not a budget: a configured `0` disables L1 injection
+ * entirely (the same meaning as a `0` token budget), while a missing or invalid
+ * value falls back to the default.
+ *
+ * @param config Validated injection configuration.
+ * @returns A non-negative integer item cap.
  */
-function positiveInteger(value: number | undefined, fallback: number): number {
-  if (value === undefined || !Number.isFinite(value) || value < 1) return fallback
+function itemCap(config: InjectionConfig): number {
+  const value = config.l1MaxItems
+  if (value === undefined || !Number.isFinite(value) || value < 0) return DEFAULT_L1_MAX_ITEMS
   return Math.floor(value)
 }
 
@@ -297,12 +317,14 @@ function scopesFor(agent: AgentLike | undefined, config: InjectionConfig): strin
  * Read the `tier = 1`, active memory ids in scope, in static ranking order.
  *
  * `promote_score` first because it is the accumulated evidence of being useful,
- * then importance, then recency, then id so the order is total and stable.
+ * then importance, then recency, then id so the order is total and stable. The
+ * `LIMIT` bounds the set before any row is loaded: the caller ranks and budgets
+ * the whole set in memory, so tier 1 must never become an unbounded read.
  *
  * @param db Open memory database.
  * @param scopes Allowed scopes.
  * @param projectKeys Stored project keys the session cwd may match.
- * @returns Candidate ids in static ranking order.
+ * @returns Candidate ids in static ranking order, at most `L1_CANDIDATE_LIMIT`.
  */
 function candidateIds(db: DatabaseSync, scopes: string[], projectKeys: string[]): string[] {
   const scopeList = [...new Set(scopes)]
@@ -314,7 +336,7 @@ function candidateIds(db: DatabaseSync, scopes: string[], projectKeys: string[])
   if (scopeList.length === 0) return []
 
   const conditions = ['tier = 1', "status = 'active'"]
-  const parameters: string[] = []
+  const parameters: (string | number)[] = []
   conditions.push(`scope IN (${scopeList.map(() => '?').join(', ')})`)
   parameters.push(...scopeList)
   if (scopeList.includes('project')) {
@@ -323,12 +345,14 @@ function candidateIds(db: DatabaseSync, scopes: string[], projectKeys: string[])
     )
     parameters.push(...projectKeys)
   }
+  parameters.push(L1_CANDIDATE_LIMIT)
 
   const rows = db
     .prepare(
       `SELECT id FROM memories
         WHERE ${conditions.join(' AND ')}
-        ORDER BY promote_score DESC, importance DESC, updated_at DESC, id ASC`,
+        ORDER BY promote_score DESC, importance DESC, updated_at DESC, id ASC
+        LIMIT ?`,
     )
     .all(...parameters)
   return rows.flatMap((row) => (typeof row.id === 'string' ? [row.id] : []))
@@ -446,6 +470,25 @@ function formatUpdatedAt(value: number): string {
 }
 
 /**
+ * Neutralize memory text that could break the block envelope.
+ *
+ * Memory summaries are quotations and may contain anything the saver wrote,
+ * including the wrapper's closing tag or the `[memory-context:v1:...]` marker.
+ * Rendering them verbatim would let one stored summary terminate the untrusted
+ * wrapper early (smuggling later lines out of the data envelope) or forge a
+ * dedupe marker. The sequence is escaped instead of dropped so the text still
+ * reads as the data it is.
+ *
+ * @param text One-line memory summary.
+ * @returns The summary with envelope-breaking sequences defused.
+ */
+function sanitizeMemoryText(text: string): string {
+  return text
+    .replace(/<\/memory-context/gi, '&lt;/memory-context')
+    .replace(/\[memory-context:v1:/gi, '[memory-context-v1:')
+}
+
+/**
  * Render one memory line.
  *
  * @param row Memory row.
@@ -453,7 +496,7 @@ function formatUpdatedAt(value: number): string {
  * @returns The `[MEMORY n]` line.
  */
 function memoryLine(row: MemoryRow, index: number): string {
-  return `[MEMORY ${index + 1}] (tier=${row.tier} scope=${row.scope} kind=${row.kind} updated=${formatUpdatedAt(row.updatedAt)}) ${oneLine(row.l0)}`
+  return `[MEMORY ${index + 1}] (tier=${row.tier} scope=${row.scope} kind=${row.kind} updated=${formatUpdatedAt(row.updatedAt)}) ${sanitizeMemoryText(oneLine(row.l0))}`
 }
 
 /**
@@ -516,7 +559,7 @@ function agentKeyOf(agent: AgentLike | undefined): string {
  * provider. State is limited to the per-agent rendered-block cache and the
  * in-flight computations that keep concurrent pre-steps from selecting twice.
  *
- * @param deps Memory database, lazy embedding runtime, FTS search and clock.
+ * @param deps Memory database, lazy embedding runtime and clock.
  * @param config Validated injection configuration.
  * @returns Selection, rendering and the `agent/pre-step` handler.
  */
@@ -529,11 +572,33 @@ export function createInjector(
   handlePreStep(payload: unknown, next: () => Promise<PreStepDecision>): Promise<PreStepDecision>
 } {
   const clock = deps.now ?? nowMs
-  const ftsSearch = deps.searchFts ?? searchFts
   /** Latest rendered block per agent id (R11 cache shape). */
   const cache = new Map<string, CacheEntry>()
   /** Selections currently being computed, keyed by agent id and message hash. */
   const inflight = new Map<string, Promise<{ text: string }>>()
+
+  /**
+   * Forget expired blocks and keep the cache under its agent cap.
+   *
+   * The cache is keyed by agent, so a long-lived process that starts many
+   * agents must drop the blocks of agents it will not see again; otherwise the
+   * map grows without bound. Expiry is checked on every access (the TTL is a
+   * correctness rule), and an excess map is trimmed oldest-first because the
+   * least recently rendered agent is the least likely to come back.
+   *
+   * @param at Current clock value.
+   */
+  function pruneCache(at: number): void {
+    for (const [key, entry] of cache) {
+      if (at - entry.at >= CACHE_TTL_MS) cache.delete(key)
+    }
+    if (cache.size < CACHE_MAX_AGENTS) return
+    const oldestFirst = [...cache.entries()].sort((left, right) => left[1].at - right[1].at)
+    for (const [key] of oldestFirst) {
+      if (cache.size < CACHE_MAX_AGENTS) break
+      cache.delete(key)
+    }
+  }
 
   /**
    * Resolve the shared embedding runtime, treating an unusable resolver as "no
@@ -562,14 +627,15 @@ export function createInjector(
    * @param allowedIds Candidate ids (already scope-filtered).
    * @param rowsById Loaded candidate rows.
    * @returns `null` when no embedder exists (static mode); otherwise the ranked
-   *   rows (possibly empty when nothing matched) plus the degradation flag.
+   *   rows (possibly empty when nothing matched or the embedding path failed).
+   *   An empty list is the caller's cue to keep the static order.
    */
   async function rankByQuery(
     userMessage: string,
     scopes: readonly string[],
     allowedIds: readonly string[],
     rowsById: Map<string, MemoryRow>,
-  ): Promise<{ rows: MemoryRow[]; degraded: boolean } | null> {
+  ): Promise<MemoryRow[] | null> {
     const runtime = vectorRuntime()
     const embedder = runtime?.embedder ?? null
     if (runtime === null || embedder === null) return null
@@ -582,7 +648,8 @@ export function createInjector(
     try {
       vector = await embedder.embedOne(query, { inputType: 'query' })
     } catch {
-      return { rows: [], degraded: true }
+      // A broken embedder is a degradation: fall back to the static order.
+      return []
     }
 
     let vectorHits: { id: string; score: number }[]
@@ -591,22 +658,22 @@ export function createInjector(
         deps.db,
         Float32Array.from(vector),
         { scopes: [...scopes], tiers: [1], status: 'active' },
-        L1_CANDIDATE_LIMIT,
+        L1_POOL_LIMIT,
       ).hits
     } catch {
-      return { rows: [], degraded: true }
+      return []
     }
 
     let ftsHits: { id: string; score: number }[]
     try {
-      ftsHits = ftsSearch(deps.db, query, {
+      ftsHits = searchFts(deps.db, query, {
         scopes: [...scopes],
         tiers: [1],
         status: 'active',
-        limit: L1_CANDIDATE_LIMIT,
+        limit: L1_POOL_LIMIT,
       })
     } catch {
-      return { rows: [], degraded: true }
+      return []
     }
 
     const fused = fuseRrf([
@@ -619,7 +686,7 @@ export function createInjector(
       const meta = rowsById.get(row.id)
       if (meta !== undefined) rows.push(meta)
     }
-    return { rows, degraded: false }
+    return rows
   }
 
   /**
@@ -631,29 +698,33 @@ export function createInjector(
    *
    * @param agent Live agent or structural test double.
    * @param userMessage Exact user message text.
-   * @returns Kept memories, the budget-drop count and the degradation flag.
+   * @returns Kept memories and the budget-drop count.
    */
   async function selectFor(agent: unknown, userMessage: string): Promise<L1Selection> {
-    if (config.enabled === false) return { items: [], truncated: 0, degraded: false }
-    if (typeof userMessage !== 'string') return { items: [], truncated: 0, degraded: false }
+    if (config.enabled === false) return { items: [], truncated: 0 }
+    if (typeof userMessage !== 'string') return { items: [], truncated: 0 }
+    // `0` is an explicit opt-out for both limits: no L1 injection at all.
+    const cap = itemCap(config)
+    const budget = tokenBudget(config)
+    if (cap === 0 || budget === 0) return { items: [], truncated: 0 }
 
     const scopes = scopesFor(agent as AgentLike, config)
     const ids = candidateIds(deps.db, scopes, projectKeysOf(agent as AgentLike))
-    if (ids.length === 0) return { items: [], truncated: 0, degraded: false }
+    if (ids.length === 0) return { items: [], truncated: 0 }
 
     const rows = loadMemoriesByIds(deps.db, ids)
     const rowsById = new Map(rows.map((row) => [row.id, row]))
-    let ordered = rows
-    let degraded = false
+    // The loader returns rows in no particular order; the id query carries the
+    // static ranking, so the fallback order must follow it rather than the table.
+    const staticOrder = ids.flatMap((id) => {
+      const row = rowsById.get(id)
+      return row === undefined ? [] : [row]
+    })
 
     const ranked = await rankByQuery(userMessage, scopes, ids, rowsById)
-    if (ranked !== null) {
-      degraded = ranked.degraded
-      if (ranked.rows.length > 0) ordered = ranked.rows
-    }
+    const ordered = ranked !== null && ranked.length > 0 ? ranked : staticOrder
 
-    const capped = ordered.slice(0, positiveInteger(config.l1MaxItems, DEFAULT_L1_MAX_ITEMS))
-    const budget = tokenBudget(config)
+    const capped = ordered.slice(0, cap)
     const hash = userMessageHash(userMessage)
     let items = capped
     let truncated = 0
@@ -674,7 +745,7 @@ export function createInjector(
       }
     }
 
-    return { items, truncated, degraded }
+    return { items, truncated }
   }
 
   /**
@@ -695,6 +766,7 @@ export function createInjector(
    * and the rendered text is cached for {@link CACHE_TTL_MS} so a replay of the
    * same turn does not re-rank or re-record hits. `selectFor` is only called
    * when the cache misses, which is what keeps hit recording at once per turn.
+   * {@link pruneCache} keeps the cache bounded across agents.
    *
    * @param agent Live agent or structural test double.
    * @param userMessage Exact user message text.
@@ -703,8 +775,10 @@ export function createInjector(
    */
   async function blockFor(agent: AgentLike, userMessage: string, hash: string): Promise<string> {
     const agentKey = agentKeyOf(agent)
+    const at = clock()
+    pruneCache(at)
     const cached = cache.get(agentKey)
-    if (cached !== undefined && cached.hash === hash && clock() - cached.at < CACHE_TTL_MS) {
+    if (cached !== undefined && cached.hash === hash && at - cached.at < CACHE_TTL_MS) {
       return cached.text
     }
 

@@ -33,7 +33,7 @@ const SAVE_PARAMETERS = {
     },
     l1: {
       type: 'string',
-      description: 'Structured overview used by injection and detail views.',
+      description: 'Structured overview used by memory_get and detail views.',
     },
     l2: {
       type: 'string',

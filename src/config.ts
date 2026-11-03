@@ -17,9 +17,15 @@ export const Config = z.object({
       enabled: z.boolean().default(true),
       /** Global token budget for the injected memory block. */
       injectMaxTokens: z.natural().default(1200),
-      /** Maximum number of L1 memories considered for injection. */
+      /**
+       * Maximum number of L1 memories in the injected block. `0` disables L1
+       * injection entirely, the same opt-out as `l1MaxTokens: 0`.
+       */
       l1MaxItems: z.natural().default(12),
-      /** Token budget of the L1 memory block; also bounded by injectMaxTokens. */
+      /**
+       * Token budget of the L1 memory block; also bounded by injectMaxTokens.
+       * `0` disables L1 injection entirely.
+       */
       l1MaxTokens: z.natural().default(1200),
       /** System-prompt section order. */
       order: z.natural().default(100),
