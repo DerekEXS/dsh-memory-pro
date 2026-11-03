@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openDb } from '../../src/store/db.ts'
-import { rebuildFts, searchFts } from '../../src/store/fts.ts'
+import { rebuildFts, searchFts, type SearchFtsOptions } from '../../src/store/fts.ts'
 import { buildSearchText, getMemory, saveMemory } from '../../src/store/memories.ts'
 import { cjkBigram } from '../../src/util/token.ts'
 
@@ -164,6 +164,56 @@ test('searchFts filters by scope, projectKey, tier and limit', () => {
       [userId, repoId, otherId].sort(),
     )
     assert.equal(searchFts(db, 'shared marker', { limit: 2 }).length, 2)
+  } finally {
+    db.close()
+  }
+})
+
+test('searchFts filters by status: active by default, archived on request, all', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const activeId = saveMemory(db, {
+      scope: 'global',
+      kind: 'fact',
+      l0: 'status marker',
+      l1: 'Active note.',
+    })
+    const archivedId = saveMemory(db, {
+      scope: 'global',
+      kind: 'fact',
+      l0: 'status marker',
+      l1: 'Archived global note.',
+    })
+    const archivedUserId = saveMemory(db, {
+      scope: 'user',
+      kind: 'fact',
+      l0: 'status marker',
+      l1: 'Archived user note.',
+    })
+    db.prepare("UPDATE memories SET status = 'archived' WHERE id IN (?, ?)").run(
+      archivedId,
+      archivedUserId,
+    )
+
+    const ids = (options?: SearchFtsOptions): string[] =>
+      searchFts(db, 'status marker', options)
+        .map((hit) => hit.id)
+        .sort()
+
+    assert.deepEqual(ids(), [activeId], 'archived rows are excluded by default')
+    assert.deepEqual(ids({ status: 'active' }), [activeId])
+    assert.deepEqual(ids({ status: 'archived' }), [archivedId, archivedUserId].sort())
+    assert.deepEqual(ids({ status: 'all' }), [activeId, archivedId, archivedUserId].sort())
+    assert.deepEqual(
+      ids({ status: 'all', scopes: ['global'] }),
+      [activeId, archivedId].sort(),
+      'the status filter composes with the scope filter',
+    )
+    assert.equal(
+      searchFts(db, 'status marker', { status: 'all', limit: 1 }).length,
+      1,
+      'the limit applies after the status filter',
+    )
   } finally {
     db.close()
   }

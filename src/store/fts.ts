@@ -1,15 +1,25 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { buildSearchText, type MemoryScope } from './memories.ts'
+import { buildSearchText } from './memories.ts'
 import { cjkBigram } from '../util/token.ts'
+
+/** Which stored rows an FTS search may consider. */
+export type FtsStatus = 'active' | 'archived' | 'all'
 
 /** Filters that narrow an FTS search to part of the store. */
 export interface SearchFtsOptions {
-  /** Allowed memory scopes; an empty or omitted list means every scope. */
-  scopes?: readonly MemoryScope[]
+  /**
+   * Allowed memory scopes; an empty or omitted list means every scope.
+   *
+   * Scopes are plain strings rather than `MemoryScope` so a retrieval filter
+   * (`HybridFilter`, `VectorFilter`) can be handed to both sources unchanged.
+   */
+  scopes?: readonly string[]
   /** Restrict to one project key; `null`/`undefined` means every project. */
   projectKey?: string | null
   /** Allowed memory tiers; an empty or omitted list means every tier. */
   tiers?: readonly number[]
+  /** Status to consider; defaults to `'active'`, `'all'` disables the check. */
+  status?: FtsStatus
   /** Maximum number of hits; defaults to {@link DEFAULT_FTS_LIMIT}. */
   limit?: number
 }
@@ -68,12 +78,12 @@ function normalizeLimit(limit: number | undefined): number {
  * Search the `memories_fts` index and rank hits by BM25.
  *
  * The query receives the same tokenization as `search_text`, so Chinese
- * substrings, English words and mixed queries all work. Scope, project and tier
- * filtering happen in SQL so the limit applies after filtering.
+ * substrings, English words and mixed queries all work. Scope, project, tier and
+ * status filtering happen in SQL so the limit applies after filtering.
  *
  * @param db Open database.
  * @param query Raw user query.
- * @param options Optional scope/project/tier filters and result limit.
+ * @param options Optional scope/project/tier/status filters and result limit.
  * @returns Hits ordered best first, or `[]` for an empty, illegal or unmatched query.
  */
 export function searchFts(
@@ -98,6 +108,13 @@ export function searchFts(
   if (options.tiers !== undefined && options.tiers.length > 0) {
     conditions.push(`m.tier IN (${options.tiers.map(() => '?').join(', ')})`)
     parameters.push(...options.tiers)
+  }
+  // Archived rows are excluded by default: retrieval candidates are live
+  // memories unless the caller explicitly asks for the archive.
+  const status = options.status ?? 'active'
+  if (status !== 'all') {
+    conditions.push('m.status = ?')
+    parameters.push(status)
   }
   parameters.push(normalizeLimit(options.limit))
 
