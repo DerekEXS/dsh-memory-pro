@@ -1,7 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis'
+// Type-only side effect: pulls the `systemPrompt` service declaration into this
+// program so `ctx.systemPrompt.section` is checked against the host contract.
+import type {} from '@deepseek-ai/dsh-system-prompt'
 import type { DatabaseSync } from 'node:sqlite'
 import type { PluginConfig } from './config.ts'
-import { createEmbedder } from './model/embedding.ts'
+import { MEMORY_USAGE_TEXT, createInjector } from './inject.ts'
+import { createEmbedder, type Embedder } from './model/embedding.ts'
 import { createReranker } from './model/rerank.ts'
 import {
   createPipeline,
@@ -9,7 +13,7 @@ import {
   type SearchInput,
   type SearchOutput,
 } from './retrieval/pipeline.ts'
-import { createBruteForceIndex } from './retrieval/vectors.ts'
+import { createBruteForceIndex, type VectorIndex } from './retrieval/vectors.ts'
 import { openDb, resolveDataDir } from './store/db.ts'
 import { searchFts } from './store/fts.ts'
 import { registerMemoryTools } from './tools.ts'
@@ -18,7 +22,7 @@ import { registerMemoryTools } from './tools.ts'
 export const name = 'dsh-memory-pro'
 
 /** Services this plugin needs before `apply` runs. */
-export const inject = ['tools']
+export const inject = ['tools', 'systemPrompt']
 
 export { Config } from './config.ts'
 
@@ -108,26 +112,37 @@ function isRerankConfigured(config: PluginConfig): boolean {
   )
 }
 
+/** Lazily constructed shared retrieval state for one plugin instance. */
+interface RetrievalRuntime {
+  /** The search path handed to `memory_search`. */
+  pipeline: ReturnType<typeof createPipeline>
+  /** Query embedder; `null` when embedding is disabled. */
+  embedder: Embedder | null
+  /** Vector index shared by search and L1 injection. */
+  vectorIndex: VectorIndex
+}
+
 /**
- * Create the retrieval pipeline on first use.
+ * Create the retrieval runtime on first use.
  *
  * Client construction never performs I/O or fails on missing configuration:
  * provider problems surface from the first search as a degradation. The vector
  * index is created for the embedder's signature when one exists, so vectors
  * produced by a different model are skipped instead of compared; the same
  * signature reaches the pipeline so MMR never measures distances across vector
- * spaces either.
+ * spaces either. The embedder and index are also handed to L1 injection, so
+ * both features rank against the same vector space.
  *
  * @param db Open memory database.
  * @param config Validated plugin configuration.
  * @param ctx Plugin context used to resolve credentials lazily.
- * @returns The pipeline every search of this plugin instance shares.
+ * @returns The pipeline, embedder and vector index every reader shares.
  */
-function createRetrievalPipeline(
+function createRetrievalRuntime(
   db: DatabaseSync,
   config: PluginConfig,
   ctx: Context,
-): ReturnType<typeof createPipeline> {
+): RetrievalRuntime {
   const getApiKey = createKeyResolver(ctx)
   const embedder = config.embedding.enabled
     ? createEmbedder(config.embedding, { getApiKey })
@@ -140,7 +155,7 @@ function createRetrievalPipeline(
       ? createBruteForceIndex()
       : createBruteForceIndex({ signature: embedder.signature })
 
-  return createPipeline(
+  const pipeline = createPipeline(
     {
       db,
       embedder,
@@ -151,31 +166,63 @@ function createRetrievalPipeline(
     },
     pipelineConfigOf(config),
   )
+
+  return { pipeline, embedder, vectorIndex }
 }
 
 /**
- * Open the shared memory database, register the memory tools, and close the
- * database when the plugin fiber unloads.
+ * Open the shared memory database, register the memory tools, the static memory
+ * usage section and the L1 injection hook, and tear everything down when the
+ * plugin fiber unloads.
  *
- * The embedding/rerank clients and the retrieval pipeline are created lazily on
- * the first search: a plugin load never resolves credentials, touches a provider
- * or fails because a provider is missing.
+ * The embedding/rerank clients and the retrieval runtime are created lazily on
+ * the first search or the first eligible user turn: a plugin load never resolves
+ * credentials, touches a provider or fails because a provider is missing.
  *
- * @param ctx Plugin context (must provide `ctx.tools`).
+ * @param ctx Plugin context (must provide `ctx.tools` and `ctx.systemPrompt`).
  * @param config Validated plugin configuration.
  */
 export function apply(ctx: Context, config: PluginConfig): void {
   const db = openDb(resolveDataDir(config.dataDir))
 
-  let pipeline: ReturnType<typeof createPipeline> | null = null
-  const retrieval = (): ReturnType<typeof createPipeline> =>
-    (pipeline ??= createRetrievalPipeline(db, config, ctx))
-  const search = (input: SearchInput): Promise<SearchOutput> => retrieval().search(input)
+  let runtime: RetrievalRuntime | null = null
+  const retrieval = (): RetrievalRuntime => (runtime ??= createRetrievalRuntime(db, config, ctx))
+  const search = (input: SearchInput): Promise<SearchOutput> => retrieval().pipeline.search(input)
+
+  const injector = createInjector(
+    {
+      db,
+      // Resolved lazily so loading the plugin never builds an embedder, and so
+      // both features rank over the same vector space once one is built.
+      vectorRuntime: () => {
+        const shared = retrieval()
+        return { embedder: shared.embedder, vectorIndex: shared.vectorIndex }
+      },
+    },
+    config.injection,
+  )
 
   ctx.effect(() => () => {
-    pipeline = null
+    runtime = null
     db.close()
   }, 'dsh-memory-pro: close memory database')
+
+  // The host owns the listener's lifetime once the fiber unloads; keeping the
+  // disposer in an effect makes that explicit (R11).
+  ctx.effect(
+    () => ctx.on('agent/pre-step', injector.handlePreStep),
+    'dsh-memory-pro: inject l1 memories',
+  )
+
+  // Static usage instructions only: they describe the tools and the untrusted
+  // contract of the injected block, so they need no agent or session and stay
+  // valid across compaction (R11 item 1).
+  ctx.systemPrompt.section({
+    name: 'memory:usage',
+    order: config.injection.order,
+    interpolate: false,
+    text: MEMORY_USAGE_TEXT,
+  })
 
   registerMemoryTools(ctx, db, {
     search: { search },

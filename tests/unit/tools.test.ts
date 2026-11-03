@@ -41,6 +41,14 @@ function makeHarness(): Harness {
       disposers.push(effect())
       return () => {}
     },
+    on() {
+      return () => {}
+    },
+    systemPrompt: {
+      section() {
+        return () => {}
+      },
+    },
     tools: {
       register(tool: RegisteredTool) {
         registered.set(tool.name, tool)
@@ -59,7 +67,7 @@ function makeHarness(): Harness {
 
 test('apply registers all memory tools against a real database', async () => {
   assert.equal(name, 'dsh-memory-pro')
-  assert.deepEqual(inject, ['tools'])
+  assert.deepEqual(inject, ['tools', 'systemPrompt'])
 
   const dataDir = makeDataDir()
   const harness = makeHarness()

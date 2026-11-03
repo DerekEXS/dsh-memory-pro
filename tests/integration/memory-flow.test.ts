@@ -50,6 +50,14 @@ function makeHarness(): Harness {
     get() {
       return undefined
     },
+    on() {
+      return () => {}
+    },
+    systemPrompt: {
+      section() {
+        return () => {}
+      },
+    },
     tools: {
       register(tool: RegisteredTool) {
         registered.set(tool.name, tool)

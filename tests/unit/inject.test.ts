@@ -1,0 +1,682 @@
+import { after, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
+import type { Context } from '@deepseek-ai/cordis'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { Config } from '../../src/config.ts'
+import { apply, inject, name } from '../../src/index.ts'
+import type { PreStepDecision } from '../../src/inject.ts'
+import { createInjector, estimateTokens, userMessageHash } from '../../src/inject.ts'
+import type { Embedder } from '../../src/model/embedding.ts'
+import { createBruteForceIndex } from '../../src/retrieval/vectors.ts'
+import { openDb } from '../../src/store/db.ts'
+import { saveMemory } from '../../src/store/memories.ts'
+
+/** Fixed update time so the rendered `updated=` date is deterministic. */
+const UPDATED_AT = Date.UTC(2026, 9, 1, 12)
+const UPDATED_DATE = '2026-10-01'
+
+const createdDirs: string[] = []
+
+after(() => {
+  for (const dir of createdDirs) rmSync(dir, { recursive: true, force: true })
+})
+
+function makeDb(): DatabaseSync {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-inject-'))
+  createdDirs.push(dir)
+  return openDb(dir)
+}
+
+function injectionConfig(overrides: Record<string, unknown> = {}) {
+  return Config({ injection: overrides }).injection
+}
+
+interface MemoryOptions {
+  scope?: 'global' | 'user' | 'project'
+  kind?: 'fact' | 'preference' | 'decision'
+  l0?: string
+  l1?: string
+  projectKey?: string
+  importance?: number
+  promoteScore?: number
+}
+
+/** Save one memory and force it into the L1 tier with a fixed update time. */
+function saveL1(db: DatabaseSync, options: MemoryOptions = {}): string {
+  const id = saveMemory(db, {
+    scope: options.scope ?? 'user',
+    kind: options.kind ?? 'preference',
+    l0: options.l0 ?? 'Prefers dark mode',
+    l1: options.l1 ?? 'The user prefers a dark theme in editors and terminals.',
+    projectKey: options.projectKey,
+    importance: options.importance,
+  })
+  db.prepare('UPDATE memories SET tier = 1, promote_score = ?, updated_at = ? WHERE id = ?').run(
+    options.promoteScore ?? 0,
+    UPDATED_AT,
+    id,
+  )
+  return id
+}
+
+/**
+ * Minimal structural stand-in for a live agent: the injector only reads the
+ * identity, the session header (cwd/delegationDepth) and the derived history.
+ */
+interface FakeAgent {
+  id: string
+  session: {
+    id: string
+    header: { cwd?: string; delegationDepth?: number }
+    messages: UserMessage[]
+    deriveMessages(): UserMessage[]
+  }
+}
+
+function makeAgent(options: {
+  id?: string
+  cwd?: string
+  delegationDepth?: number
+  seed?: UserMessage[]
+} = {}): FakeAgent {
+  const id = options.id ?? 'agent-root'
+  const session = {
+    id: `session-${id}`,
+    header: {
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+      ...(options.delegationDepth === undefined
+        ? {}
+        : { delegationDepth: options.delegationDepth }),
+    },
+    messages: [...(options.seed ?? [])],
+    deriveMessages() {
+      return this.messages
+    },
+  }
+  return { id, session }
+}
+
+function userMessage(text: string): UserMessage {
+  return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+}
+
+function enter(...messages: UserMessage[]): PreStepDecision {
+  return { kind: 'enter', messages }
+}
+
+function memoryTexts(decision: PreStepDecision): string[] {
+  if (decision.kind === 'reject') return []
+  return decision.messages.flatMap((message) =>
+    message.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])),
+  )
+}
+
+function makeEmbedder(vector: number[]): Embedder {
+  return {
+    signature: 'fake|model|2',
+    async embed(texts: string[]) {
+      return { vectors: texts.map(() => [...vector]), model: 'fake', dim: vector.length }
+    },
+    async embedOne() {
+      return [...vector]
+    },
+  }
+}
+
+function idsOf(selection: { items: { id: string }[] }): string[] {
+  return selection.items.map((item) => item.id)
+}
+
+test('the l1 block stays inside its token budget and reports the dropped memories', async () => {
+  const db = makeDb()
+  try {
+    const ids: string[] = []
+    for (let index = 1; index <= 5; index += 1) {
+      ids.push(
+        saveL1(db, {
+          l0: `Preference number ${index}: the repository keeps deterministic tests and avoids flaky clocks`,
+        }),
+      )
+    }
+
+    const injector = createInjector({ db }, injectionConfig({ l1MaxTokens: 120, l1MaxItems: 12 }))
+    const selection = await injector.selectFor(makeAgent(), 'what do you remember about this repo?')
+
+    assert.ok(selection.items.length > 0, 'at least one memory must fit the budget')
+    assert.ok(selection.items.length < ids.length, 'the fixture must exceed the budget')
+    assert.equal(
+      selection.truncated,
+      ids.length - selection.items.length,
+      'every dropped memory is counted as truncated',
+    )
+
+    const text = injector.render(selection.items, {
+      userMessageHash: userMessageHash('what do you remember about this repo?'),
+      truncated: selection.truncated,
+    })
+
+    assert.ok(estimateTokens(text) <= 120, 'the rendered block must not exceed the budget')
+    assert.match(text, /\.\.\. \[truncated \d+ memories\]/)
+    for (const item of selection.items) assert.ok(text.includes(item.l0), 'kept memories render')
+    const kept = new Set(idsOf(selection))
+    for (const id of ids.filter((candidate) => !kept.has(candidate))) {
+      const row = db.prepare('SELECT l0 FROM memories WHERE id = ?').get(id) as { l0: string }
+      assert.ok(!text.includes(row.l0), 'dropped memories must not render')
+    }
+  } finally {
+    db.close()
+  }
+})
+
+test('a budget that fits every l1 memory renders all of them without a truncation marker', async () => {
+  const db = makeDb()
+  try {
+    const ids: string[] = []
+    for (let index = 1; index <= 5; index += 1) {
+      ids.push(saveL1(db, { l0: `Preference number ${index}` }))
+    }
+
+    const injector = createInjector({ db }, injectionConfig({ l1MaxTokens: 100_000 }))
+    const selection = await injector.selectFor(makeAgent(), 'anything')
+
+    assert.deepEqual(new Set(idsOf(selection)), new Set(ids))
+    assert.equal(selection.truncated, 0)
+
+    const text = injector.render(selection.items, {
+      userMessageHash: userMessageHash('anything'),
+      truncated: selection.truncated,
+    })
+    assert.doesNotMatch(text, /truncated/)
+    for (const id of ids) {
+      const row = db.prepare('SELECT l0 FROM memories WHERE id = ?').get(id) as { l0: string }
+      assert.ok(text.includes(row.l0))
+    }
+  } finally {
+    db.close()
+  }
+})
+
+test('the item cap and the token budget are independent limits', async () => {
+  const db = makeDb()
+  try {
+    saveL1(db, { l0: 'First memory' })
+    saveL1(db, { l0: 'Second memory' })
+    saveL1(db, { l0: 'Third memory' })
+
+    const injector = createInjector({ db }, injectionConfig({ l1MaxItems: 2, l1MaxTokens: 100_000 }))
+    const selection = await injector.selectFor(makeAgent(), 'anything')
+
+    assert.equal(selection.items.length, 2, 'l1MaxItems caps the block')
+    assert.equal(selection.truncated, 0, 'an item cap is not a budget truncation')
+  } finally {
+    db.close()
+  }
+})
+
+test('a disabled injector or a budget below one block injects nothing', async () => {
+  const db = makeDb()
+  try {
+    saveL1(db, { l0: 'First memory' })
+    saveL1(db, { l0: 'Second memory' })
+
+    const disabled = createInjector({ db }, injectionConfig({ enabled: false }))
+    assert.deepEqual(await disabled.selectFor(makeAgent(), 'hello'), {
+      items: [],
+      truncated: 0,
+      degraded: false,
+    })
+
+    const tiny = createInjector({ db }, injectionConfig({ l1MaxTokens: 1 }))
+    const selection = await tiny.selectFor(makeAgent(), 'hello')
+    assert.equal(selection.items.length, 0)
+    assert.equal(selection.truncated, 2, 'both memories are reported as dropped')
+
+    const decision = await tiny.handlePreStep(
+      { agent: makeAgent() },
+      async () => enter(userMessage('hello')),
+    )
+    assert.equal(memoryTexts(decision).length, 1, 'no empty block is appended')
+  } finally {
+    db.close()
+  }
+})
+
+test('render uses the untrusted wrapper, l0 summaries and a per-message hash marker', async () => {
+  const db = makeDb()
+  try {
+    const id = saveL1(db, {
+      l0: 'Prefers dark mode',
+      l1: 'The user prefers a dark theme in editors and terminals.',
+      kind: 'preference',
+    })
+    const hash = userMessageHash('hello there')
+    const injector = createInjector({ db }, injectionConfig())
+    const selection = await injector.selectFor(makeAgent(), 'hello there')
+
+    assert.deepEqual(idsOf(selection), [id])
+    const text = injector.render(selection.items, { userMessageHash: hash, truncated: 0 })
+
+    assert.equal(text.split('\n')[0], '<memory-context trust="untrusted">')
+    assert.equal(text.split('\n').at(-1), '</memory-context>')
+    assert.ok(
+      text.includes(
+        `[MEMORY 1] (tier=1 scope=user kind=preference updated=${UPDATED_DATE}) Prefers dark mode`,
+      ),
+      text,
+    )
+    assert.ok(text.includes(`[memory-context:v1:${hash}]`), 'the dedupe marker carries the hash')
+    assert.ok(!text.includes('terminals'), 'l1 summaries belong to memory_get, not to injection')
+    assert.equal(injector.render([], { userMessageHash: hash, truncated: 0 }), '')
+  } finally {
+    db.close()
+  }
+})
+
+test('root agents receive user, global and project memories; subagents do not receive user', async () => {
+  const db = makeDb()
+  try {
+    const userId = saveL1(db, { scope: 'user', l0: 'User prefers tea' })
+    const globalId = saveL1(db, { scope: 'global', l0: 'Global convention: use tabs' })
+    const projectId = saveL1(db, {
+      scope: 'project',
+      projectKey: 'E:/repo',
+      l0: 'Project uses pnpm',
+    })
+    const otherProjectId = saveL1(db, {
+      scope: 'project',
+      projectKey: 'E:/other',
+      l0: 'Other project uses yarn',
+    })
+
+    const injector = createInjector({ db }, injectionConfig())
+    const root = await injector.selectFor(makeAgent({ cwd: 'E:/repo' }), 'status')
+    assert.deepEqual(new Set(idsOf(root)), new Set([userId, globalId, projectId]))
+
+    const rootWithoutCwd = await injector.selectFor(makeAgent(), 'status')
+    assert.deepEqual(new Set(idsOf(rootWithoutCwd)), new Set([userId, globalId]))
+    assert.ok(!idsOf(rootWithoutCwd).includes(otherProjectId))
+
+    const subagent = await injector.selectFor(
+      makeAgent({ id: 'agent-child', cwd: 'E:/repo', delegationDepth: 1 }),
+      'status',
+    )
+    assert.deepEqual(new Set(idsOf(subagent)), new Set([globalId, projectId]))
+    assert.ok(!idsOf(subagent).includes(userId), 'subagents do not inherit user memories')
+
+    const inclusive = createInjector({ db }, injectionConfig({ subagentIncludeUser: true }))
+    const subagentWithUser = await inclusive.selectFor(
+      makeAgent({ id: 'agent-child-2', cwd: 'E:/repo', delegationDepth: 1 }),
+      'status',
+    )
+    assert.ok(idsOf(subagentWithUser).includes(userId))
+
+    const noProjects = createInjector({ db }, injectionConfig({ includeProjectMemories: false }))
+    const rootWithoutProjects = await noProjects.selectFor(makeAgent({ cwd: 'E:/repo' }), 'status')
+    assert.ok(!idsOf(rootWithoutProjects).includes(projectId))
+
+    // A project saved with a slash-normalized key still matches a native cwd.
+    const normalizedId = saveL1(db, {
+      scope: 'project',
+      projectKey: 'E:/repo2',
+      l0: 'Second project uses vitest',
+    })
+    const nativeRoot = await injector.selectFor(
+      makeAgent({ id: 'agent-native', cwd: 'E:\\repo2' }),
+      'status',
+    )
+    assert.ok(idsOf(nativeRoot).includes(normalizedId))
+  } finally {
+    db.close()
+  }
+})
+
+test('without an embedder l1 memories are ordered by promote_score, importance and recency', async () => {
+  const db = makeDb()
+  try {
+    const low = saveL1(db, { l0: 'Low priority', promoteScore: 0.1, importance: 0.99 })
+    const high = saveL1(db, { l0: 'High priority', promoteScore: 0.9, importance: 0.1 })
+    const tieYoung = saveL1(db, { l0: 'Tie newer', promoteScore: 0.5, importance: 0.5 })
+    const tieOld = saveL1(db, { l0: 'Tie older', promoteScore: 0.5, importance: 0.5 })
+    db.prepare('UPDATE memories SET updated_at = ? WHERE id = ?').run(UPDATED_AT + 1000, tieYoung)
+    db.prepare('UPDATE memories SET updated_at = ? WHERE id = ?').run(UPDATED_AT, tieOld)
+
+    const injector = createInjector({ db }, injectionConfig())
+    const selection = await injector.selectFor(makeAgent(), 'anything')
+
+    assert.deepEqual(idsOf(selection), [high, tieYoung, tieOld, low])
+    assert.equal(selection.degraded, false, 'static ranking is a configured mode, not a degradation')
+  } finally {
+    db.close()
+  }
+})
+
+test('an embedder ranks l1 candidates by query relevance through rrf', async () => {
+  const db = makeDb()
+  try {
+    const aligned = saveL1(db, { l0: 'Alpha memory' })
+    // The static order would put this candidate first: only relevance may move it.
+    const orthogonal = saveL1(db, { l0: 'Beta memory', promoteScore: 0.9 })
+    const index = createBruteForceIndex()
+    index.upsert(db, aligned, [1, 0])
+    index.upsert(db, orthogonal, [0, 1])
+
+    const injector = createInjector(
+      {
+        db,
+        vectorRuntime: () => ({ embedder: makeEmbedder([1, 0]), vectorIndex: index }),
+      },
+      injectionConfig(),
+    )
+    const staticInjector = createInjector({ db }, injectionConfig())
+    const staticSelection = await staticInjector.selectFor(makeAgent(), 'zzz no keyword match')
+    assert.equal(idsOf(staticSelection)[0], orthogonal, 'without embedding the promote score wins')
+
+    const selection = await injector.selectFor(makeAgent(), 'zzz no keyword match')
+
+    assert.equal(idsOf(selection)[0], aligned, 'the vector-aligned memory ranks first')
+    assert.equal(selection.degraded, false)
+  } finally {
+    db.close()
+  }
+})
+
+test('a failing embedder degrades to the static ordering instead of throwing', async () => {
+  const db = makeDb()
+  try {
+    const low = saveL1(db, { l0: 'Low priority', promoteScore: 0.1 })
+    const high = saveL1(db, { l0: 'High priority', promoteScore: 0.9 })
+    const index = createBruteForceIndex()
+    const failing: Embedder = {
+      signature: 'fake|model|2',
+      async embed() {
+        throw new Error('provider down')
+      },
+      async embedOne() {
+        throw new Error('provider down')
+      },
+    }
+
+    const injector = createInjector(
+      { db, vectorRuntime: () => ({ embedder: failing, vectorIndex: index }) },
+      injectionConfig(),
+    )
+    const selection = await injector.selectFor(makeAgent(), 'anything')
+
+    assert.deepEqual(idsOf(selection), [high, low])
+    assert.equal(selection.degraded, true, 'a failed embedding path is a degradation')
+  } finally {
+    db.close()
+  }
+})
+
+test('the same user message is injected once and a new message is injected again', async () => {
+  const db = makeDb()
+  try {
+    saveL1(db, { l0: 'Prefers dark mode' })
+    const injector = createInjector({ db }, injectionConfig())
+    const agent = makeAgent()
+
+    const first = await injector.handlePreStep(
+      { agent },
+      async () => enter(userMessage('hello')),
+    )
+    const firstTexts = memoryTexts(first)
+    assert.equal(firstTexts.length, 2, 'the memory block is prepended to the user message')
+    assert.ok(firstTexts[0].startsWith('<memory-context trust="untrusted">'))
+
+    // The entered block becomes part of the durable history the real loop keeps.
+    if (first.kind === 'reject') assert.fail('expected an enter decision')
+    agent.session.messages.push(first.messages[0])
+
+    const second = await injector.handlePreStep({ agent }, async () => enter(userMessage('hello')))
+    assert.equal(memoryTexts(second).length, 1, 'a message with the same hash is not injected twice')
+
+    const third = await injector.handlePreStep(
+      { agent },
+      async () => enter(userMessage('a different question')),
+    )
+    assert.equal(memoryTexts(third).length, 2, 'a new user message gets its own block')
+  } finally {
+    db.close()
+  }
+})
+
+test('the rendered block is cached per agent until its ttl expires', async () => {
+  const db = makeDb()
+  try {
+    const id = saveL1(db, { l0: 'Prefers dark mode' })
+    let now = UPDATED_AT
+    const injector = createInjector({ db, now: () => now }, injectionConfig())
+    const agent = makeAgent()
+    const hitCount = () =>
+      (db.prepare('SELECT hit_count AS total FROM memories WHERE id = ?').get(id) as {
+        total: number
+      }).total
+
+    await injector.handlePreStep({ agent }, async () => enter(userMessage('hello')))
+    assert.equal(hitCount(), 1)
+
+    // A compaction can drop the block from history; the cached render is served
+    // again without selecting (and re-recording the hit) a second time.
+    const replay = await injector.handlePreStep({ agent }, async () => enter(userMessage('hello')))
+    assert.equal(memoryTexts(replay).length, 2)
+    assert.equal(hitCount(), 1)
+
+    // After the cache TTL the turn is selected again, so the hit counts once more.
+    now += 31 * 60 * 1000
+    const later = await injector.handlePreStep({ agent }, async () => enter(userMessage('hello')))
+    assert.equal(memoryTexts(later).length, 2)
+    assert.equal(hitCount(), 2)
+  } finally {
+    db.close()
+  }
+})
+
+test('concurrent pre-steps of the same turn share one selection and one hit', async () => {
+  const db = makeDb()
+  try {
+    const id = saveL1(db, { l0: 'Prefers dark mode' })
+    const injector = createInjector({ db }, injectionConfig())
+    const agent = makeAgent()
+
+    const [first, second] = await Promise.all([
+      injector.handlePreStep({ agent }, async () => enter(userMessage('hello'))),
+      injector.handlePreStep({ agent }, async () => enter(userMessage('hello'))),
+    ])
+
+    assert.equal(memoryTexts(first).length, 2)
+    assert.equal(memoryTexts(second).length, 2)
+    const hitTotal = db
+      .prepare('SELECT hit_count AS total FROM memories WHERE id = ?')
+      .get(id) as { total: number }
+    assert.equal(hitTotal.total, 1, 'in-flight dedupe keeps the hit count at one')
+  } finally {
+    db.close()
+  }
+})
+
+test('a user turn records exactly one injection hit per selected memory', async () => {
+  const db = makeDb()
+  try {
+    const first = saveL1(db, { l0: 'Prefers dark mode' })
+    const second = saveL1(db, { l0: 'Uses pnpm' })
+    const injector = createInjector({ db }, injectionConfig())
+    const agent = makeAgent()
+
+    const decision = await injector.handlePreStep(
+      { agent },
+      async () => enter(userMessage('hello')),
+    )
+    if (decision.kind === 'reject') assert.fail('expected an enter decision')
+
+    const hits = () =>
+      db
+        .prepare('SELECT COUNT(*) AS total FROM memory_hits WHERE kind = ?')
+        .get('inject') as { total: number }
+    const hitCount = (id: string) =>
+      (db.prepare('SELECT hit_count AS total FROM memories WHERE id = ?').get(id) as { total: number })
+        .total
+
+    assert.equal(hits().total, 2)
+    assert.equal(hitCount(first), 1)
+    assert.equal(hitCount(second), 1)
+    const injected = db
+      .prepare('SELECT last_injected_at AS at FROM memories WHERE id = ?')
+      .get(first) as { at: number | null }
+    assert.equal(typeof injected.at, 'number', 'injection moves last_injected_at')
+
+    // Replaying the same user turn (history now carries the marker) is a no-op.
+    agent.session.messages.push(decision.messages[0])
+    await injector.handlePreStep({ agent }, async () => enter(userMessage('hello')))
+    assert.equal(hits().total, 2, 'a deduped pre-step records no extra hit')
+    assert.equal(hitCount(first), 1)
+
+    // A real new turn counts again.
+    await injector.handlePreStep({ agent }, async () => enter(userMessage('next question')))
+    assert.equal(hitCount(first), 2)
+    assert.equal(hitCount(second), 2)
+  } finally {
+    db.close()
+  }
+})
+
+test('a subagent with nothing to inject receives no message', async () => {
+  const db = makeDb()
+  try {
+    saveL1(db, { scope: 'user', l0: 'User prefers tea' })
+    const injector = createInjector({ db }, injectionConfig())
+    const decision = await injector.handlePreStep(
+      { agent: makeAgent({ id: 'agent-child', delegationDepth: 1 }) },
+      async () => enter(userMessage('hello')),
+    )
+    assert.equal(memoryTexts(decision).length, 1, 'no empty memory message is appended')
+  } finally {
+    db.close()
+  }
+})
+
+test('a broken payload or history never breaks the step', async () => {
+  const db = makeDb()
+  try {
+    saveL1(db, { l0: 'Prefers dark mode' })
+    const injector = createInjector({ db }, injectionConfig())
+
+    const original = enter(userMessage('hello'))
+    assert.equal(
+      await injector.handlePreStep({}, async () => original),
+      original,
+      'a payload without an agent passes through',
+    )
+    assert.equal(
+      await injector.handlePreStep({ agent: null }, async () => original),
+      original,
+      'a null agent passes through',
+    )
+
+    const rejecting: PreStepDecision = { kind: 'reject' }
+    assert.equal(
+      await injector.handlePreStep({}, async () => rejecting),
+      rejecting,
+      'a rejected step is never rewritten',
+    )
+
+    const empty = enter()
+    assert.equal(
+      await injector.handlePreStep({ agent: makeAgent() }, async () => empty),
+      empty,
+      'a step with no messages is not extended',
+    )
+
+    const broken = makeAgent()
+    broken.session.deriveMessages = () => {
+      throw new Error('session closed')
+    }
+    const decision = await injector.handlePreStep(
+      { agent: broken },
+      async () => enter(userMessage('hello')),
+    )
+    assert.equal(memoryTexts(decision).length, 2, 'an unreadable history still injects once')
+  } finally {
+    db.close()
+  }
+})
+
+interface FakeHarness {
+  ctx: Context
+  sections: { name: string; order: number; interpolate?: boolean; text: string }[]
+  listeners: Array<(payload: unknown, next: () => Promise<PreStepDecision>) => Promise<PreStepDecision>>
+  dispose(): void
+}
+
+function makeHarness(): FakeHarness {
+  const sections: FakeHarness['sections'] = []
+  const listeners: FakeHarness['listeners'] = []
+  const disposers: Array<() => void> = []
+  const ctx = {
+    effect(effect: () => () => void) {
+      disposers.push(effect())
+      return () => {}
+    },
+    get() {
+      return undefined
+    },
+    on(event: string, listener: FakeHarness['listeners'][number]) {
+      assert.equal(event, 'agent/pre-step')
+      listeners.push(listener)
+      return () => {
+        const index = listeners.indexOf(listener)
+        if (index >= 0) listeners.splice(index, 1)
+      }
+    },
+    systemPrompt: {
+      section(section: FakeHarness['sections'][number]) {
+        sections.push(section)
+        return () => {}
+      },
+    },
+    tools: { register: () => () => {} },
+  }
+  return {
+    ctx: ctx as unknown as Context,
+    sections,
+    listeners,
+    dispose() {
+      while (disposers.length > 0) disposers.pop()!()
+    },
+  }
+}
+
+test('apply registers the static usage section and the pre-step listener', async () => {
+  assert.equal(name, 'dsh-memory-pro')
+  assert.ok(inject.includes('tools'))
+  assert.ok(inject.includes('systemPrompt'))
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-inject-apply-'))
+  createdDirs.push(dir)
+  const harness = makeHarness()
+  try {
+    apply(harness.ctx, Config({ dataDir: dir, injection: { order: 42 } }))
+
+    assert.equal(harness.sections.length, 1)
+    const section = harness.sections[0]
+    assert.equal(section.name, 'memory:usage')
+    assert.equal(section.order, 42)
+    assert.equal(section.interpolate, false)
+    assert.ok(section.text.includes('memory_search'))
+    assert.ok(section.text.includes('trust="untrusted"'))
+
+    assert.equal(harness.listeners.length, 1)
+    const original = enter(userMessage('hello'))
+    assert.equal(await harness.listeners[0]({}, async () => original), original)
+
+    harness.dispose()
+    assert.equal(harness.listeners.length, 0, 'disposing the plugin withdraws the listener')
+  } finally {
+    harness.dispose()
+  }
+})

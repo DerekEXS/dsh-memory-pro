@@ -98,3 +98,36 @@ export function tokenize(text: string): string[] {
 export function cjkBigram(text: string): string {
   return tokenize(text).join(' ')
 }
+
+/**
+ * Approximate token count of a text, without calling a tokenizer.
+ *
+ * The estimate is deliberately script-aware rather than character-count based:
+ * every CJK character is one token (Chinese and Japanese text is roughly one
+ * token per character for current providers), while every run of other
+ * characters is `ceil(runLength / 4)`, the usual "about four characters per
+ * token" rule for Latin text, digits, whitespace and punctuation. Runs are
+ * measured together so a word is never rounded up once per character.
+ *
+ * This is a budgeting heuristic, not a provider tokenizer: it is deterministic,
+ * dependency-free and always an upper-bound-friendly approximation good enough
+ * to keep an injected memory block inside a configured budget.
+ *
+ * @param text Arbitrary text; `''` costs nothing.
+ * @returns A non-negative integer token estimate.
+ */
+export function estimateTokens(text: string): number {
+  if (typeof text !== 'string' || text === '') return 0
+  let tokens = 0
+  let run = 0
+  for (const character of text) {
+    const codePoint = character.codePointAt(0)
+    if (codePoint !== undefined && isCjkCodePoint(codePoint)) {
+      tokens += Math.ceil(run / 4) + 1
+      run = 0
+    } else {
+      run += 1
+    }
+  }
+  return tokens + Math.ceil(run / 4)
+}
