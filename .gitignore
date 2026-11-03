@@ -2,8 +2,10 @@
 tools/
 # 下载的第三方源码快照，不入库
 prep/scratch/
+prep/review/
 *.zip
 *.7z
+*.tgz
 # Node / Python 产物
 node_modules/
 __pycache__/
