@@ -1,0 +1,13 @@
+# 本地工具二进制，不入库
+tools/
+# 下载的第三方源码快照，不入库
+prep/scratch/
+*.zip
+*.7z
+# Node / Python 产物
+node_modules/
+__pycache__/
+*.pyc
+# 索引/缓存
+.cache/
+.ignore
