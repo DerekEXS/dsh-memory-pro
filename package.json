@@ -20,7 +20,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --disable-warning=ExperimentalWarning --test \"tests/unit/*.test.ts\""
+    "test": "node --disable-warning=ExperimentalWarning --test \"tests/unit/*.test.ts\" \"tests/integration/*.test.ts\""
   },
   "dsh": {
     "bundle": {

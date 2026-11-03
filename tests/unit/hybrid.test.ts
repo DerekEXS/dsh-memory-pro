@@ -290,6 +290,7 @@ test('retrieve fuses fts and vector hits and normalizes scores into [0, 1]', asy
       skippedSignature: 0,
       degraded: false,
       reasons: [],
+      maxVectorScore: 1,
     })
 
     const second = await retriever.retrieve('alpha react')

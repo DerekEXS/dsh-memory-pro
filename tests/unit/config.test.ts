@@ -33,6 +33,12 @@ test('Config resolves the design defaults for every group', () => {
   assert.equal(config.dream.enabled, true)
   assert.equal(config.dream.dailyAt, '04:00')
   assert.equal(config.dream.idleMinutes, 15)
+  assert.equal(config.retrieval.decayHalfLifeDays, 30)
+  assert.equal(config.retrieval.importanceWeight, 0.2)
+  assert.equal(config.retrieval.mmrLambda, 0.7)
+  assert.equal(config.retrieval.minVectorSimilarity, 0.2)
+  assert.equal(config.retrieval.candidateLimit, 50)
+  assert.equal(config.retrieval.topK, 20)
 })
 
 test('Config keeps sibling defaults when one group is partially overridden', () => {

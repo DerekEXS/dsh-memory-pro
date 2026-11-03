@@ -57,7 +57,7 @@ function makeHarness(): Harness {
   }
 }
 
-test('apply registers memory_save, memory_get and memory_delete against a real database', async () => {
+test('apply registers all memory tools against a real database', async () => {
   assert.equal(name, 'dsh-memory-pro')
   assert.deepEqual(inject, ['tools'])
 
@@ -70,6 +70,8 @@ test('apply registers memory_save, memory_get and memory_delete against a real d
       'memory_delete',
       'memory_get',
       'memory_save',
+      'memory_search',
+      'memory_stats',
     ])
 
     const save = harness.registered.get('memory_save')!

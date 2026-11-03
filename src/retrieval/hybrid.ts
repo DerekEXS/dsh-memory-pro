@@ -83,6 +83,13 @@ export interface HybridDiagnostics {
   ftsCount: number
   /** Vector candidates considered before fusion; `0` when degraded. */
   vectorCount: number
+  /**
+   * Best raw cosine similarity the vector path observed, in `[0, 1]`; `0` when
+   * the vector path did not run, degraded or scored nothing positive. The
+   * pipeline uses this absolute signal (not the normalized fused score) to
+   * decide whether an L3 fallback is warranted (R8).
+   */
+  maxVectorScore: number
   /** Candidate rows the vector search read; `0` when it did not run. */
   scanned: number
   /** Candidate rows skipped because another model embedded them. */
@@ -294,6 +301,7 @@ export function createHybridRetriever(deps: HybridDeps): {
       diagnostics: {
         ftsCount: ftsHits.length,
         vectorCount: vector.hits.length,
+        maxVectorScore: vector.hits.reduce((best, hit) => Math.max(best, hit.score), 0),
         scanned: vector.scanned,
         skippedSignature: vector.skippedSignature,
         degraded: vector.degraded,

@@ -1,0 +1,253 @@
+import { after, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import { Config } from '../../src/config.ts'
+import { apply } from '../../src/index.ts'
+import { openDb } from '../../src/store/db.ts'
+
+interface RegisteredTool {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  output: unknown
+  execute(args: unknown, exec: unknown): Promise<unknown>
+}
+
+interface Harness {
+  ctx: Context
+  registered: Map<string, RegisteredTool>
+  dispose(): void
+}
+
+const createdDirs: string[] = []
+
+function makeDataDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-flow-'))
+  createdDirs.push(dir)
+  return dir
+}
+
+after(() => {
+  for (const dir of createdDirs) rmSync(dir, { recursive: true, force: true })
+})
+
+/**
+ * Minimal plugin context: a tool registry plus the effect machinery `apply`
+ * uses. Providers are disabled in the configuration, so retrieval never asks
+ * for credentials and the test stays offline and deterministic.
+ */
+function makeHarness(): Harness {
+  const registered = new Map<string, RegisteredTool>()
+  const disposers: Array<() => void> = []
+  const ctx = {
+    effect(effect: () => () => void) {
+      disposers.push(effect())
+      return () => {}
+    },
+    get() {
+      return undefined
+    },
+    tools: {
+      register(tool: RegisteredTool) {
+        registered.set(tool.name, tool)
+        return () => registered.delete(tool.name)
+      },
+    },
+  }
+  return {
+    ctx: ctx as unknown as Context,
+    registered,
+    dispose() {
+      while (disposers.length > 0) disposers.pop()!()
+    },
+  }
+}
+
+interface SavedMemory {
+  id: string
+}
+
+interface SearchItem {
+  id: string
+  l0: string
+  tier: number
+  score: number
+}
+
+interface SearchResult {
+  items: SearchItem[]
+  diagnostics: {
+    tier: string
+    degraded: boolean
+    reasons: string[]
+    l3Fallback: boolean
+    hasRelevantSignal: boolean
+    revivedFromL3: string[]
+  }
+}
+
+interface StatsResult {
+  total: number
+  byTier: Record<string, number>
+  byScope: Record<string, number>
+  dbBytes: number
+  embeddingConfigured: boolean
+  rerankConfigured: boolean
+}
+
+test('save three memories, search one, record hits and report stats', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness()
+  try {
+    apply(
+      harness.ctx,
+      Config({
+        dataDir,
+        embedding: { enabled: false },
+        rerank: { enabled: false },
+      }),
+    )
+
+    assert.deepEqual([...harness.registered.keys()].sort(), [
+      'memory_delete',
+      'memory_get',
+      'memory_save',
+      'memory_search',
+      'memory_stats',
+    ])
+
+    const save = harness.registered.get('memory_save')!
+    const get = harness.registered.get('memory_get')!
+    const search = harness.registered.get('memory_search')!
+    const stats = harness.registered.get('memory_stats')!
+
+    const typescript = (await save.execute(
+      {
+        scope: 'global',
+        kind: 'fact',
+        l0: 'TypeScript is the implementation language',
+        l1: 'Every plugin module is written in TypeScript and compiled with tsc.',
+      },
+      {},
+    )) as SavedMemory
+    await save.execute(
+      {
+        scope: 'user',
+        kind: 'preference',
+        l0: 'Prefers pnpm over npm',
+        l1: 'Use pnpm for workspace commands.',
+      },
+      {},
+    )
+    await save.execute(
+      {
+        scope: 'project',
+        kind: 'decision',
+        l0: 'Deploy the service with Docker',
+        l1: 'The project ships a Dockerfile and a compose file.',
+        projectKey: 'E:/repo',
+      },
+      {},
+    )
+
+    const found = (await search.execute({ query: 'TypeScript' }, {})) as SearchResult
+
+    assert.ok(found.items.length >= 1, 'the query must match the saved memory')
+    assert.equal(found.items[0].id, typescript.id)
+    assert.equal(found.items[0].l0, 'TypeScript is the implementation language')
+    assert.equal(found.items[0].tier, 2)
+    assert.equal(found.diagnostics.tier, 'L2')
+    assert.equal(found.diagnostics.l3Fallback, false)
+    assert.equal(
+      found.diagnostics.degraded,
+      true,
+      'embedding is disabled, so the search must report the FTS-only degradation',
+    )
+    assert.ok(found.diagnostics.reasons.length > 0)
+    assert.match(found.diagnostics.reasons.join(' '), /embedding/i)
+
+    const db = openDb(dataDir)
+    try {
+      const hits = db
+        .prepare('SELECT memory_id, kind FROM memory_hits WHERE memory_id = ?')
+        .all(typescript.id)
+        .map((row) => ({ memoryId: String(row.memory_id), kind: String(row.kind) }))
+      assert.deepEqual(hits, [{ memoryId: typescript.id, kind: 'tool' }])
+    } finally {
+      db.close()
+    }
+
+    const read = (await get.execute({ id: typescript.id }, {})) as {
+      found: boolean
+      memory: { hitCount: number; lastHitAt: number | null }
+    }
+    assert.equal(read.found, true)
+    assert.equal(read.memory.hitCount, 1)
+    assert.equal(typeof read.memory.lastHitAt, 'number')
+
+    const snapshot = (await stats.execute({}, {})) as StatsResult
+    assert.equal(snapshot.total, 3)
+    assert.deepEqual(snapshot.byTier, { '1': 0, '2': 3, '3': 0 })
+    assert.deepEqual(snapshot.byScope, { global: 1, user: 1, project: 1 })
+    assert.ok(snapshot.dbBytes > 0, 'the database reports a positive size')
+    assert.equal(snapshot.embeddingConfigured, false)
+    assert.equal(snapshot.rerankConfigured, false)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('memory_search can restrict to one kind or one project', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness()
+  try {
+    apply(
+      harness.ctx,
+      Config({
+        dataDir,
+        embedding: { enabled: false },
+        rerank: { enabled: false },
+      }),
+    )
+    const save = harness.registered.get('memory_save')!
+    const search = harness.registered.get('memory_search')!
+
+    const global = (await save.execute(
+      {
+        scope: 'global',
+        kind: 'fact',
+        l0: 'Docker builds are cached',
+        l1: 'BuildKit caching keeps Docker builds fast.',
+      },
+      {},
+    )) as SavedMemory
+    const project = (await save.execute(
+      {
+        scope: 'project',
+        kind: 'decision',
+        l0: 'Docker deployment decision',
+        l1: 'Docker is the deployment target.',
+        projectKey: 'E:/repo',
+      },
+      {},
+    )) as SavedMemory
+
+    const facts = (await search.execute({ query: 'Docker', kind: 'fact' }, {})) as SearchResult
+    assert.deepEqual(
+      facts.items.map((item) => item.id),
+      [global.id],
+      'the kind filter drops the decision memory',
+    )
+
+    const projectOnly = (await search.execute(
+      { query: 'Docker', project: 'E:/repo' },
+      {},
+    )) as SearchResult
+    assert.deepEqual(projectOnly.items.map((item) => item.id), [project.id])
+  } finally {
+    harness.dispose()
+  }
+})

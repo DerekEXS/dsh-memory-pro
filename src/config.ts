@@ -76,6 +76,24 @@ export const Config = z.object({
     .description('Rerank provider adapter and score blending.')
     .default({}),
 
+  retrieval: z
+    .object({
+      /** Recency half-life in days for the retrieval score decay. */
+      decayHalfLifeDays: z.natural().default(30),
+      /** 0 = ignore importance, 1 = importance alone decides the factor. */
+      importanceWeight: z.percent().default(0.2),
+      /** MMR relevance/diversity trade-off; 1 = relevance only, 0 = diversity only. */
+      mmrLambda: z.percent().default(0.7),
+      /** Absolute vector-cosine floor that counts as a relevant signal (R8 gate). */
+      minVectorSimilarity: z.percent().default(0.2),
+      /** Candidates requested from each pool before decay/MMR cut them down. */
+      candidateLimit: z.natural().default(50),
+      /** Results a search returns when the caller gives no limit. */
+      topK: z.natural().default(20),
+    })
+    .description('Retrieval decay, MMR and candidate tuning.')
+    .default({}),
+
   extraction: z
     .object({
       enabled: z.boolean().default(true),

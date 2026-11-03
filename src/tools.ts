@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, JsonSchemaNode } from '@deepseek-ai/dsh-tools'
 import type { DatabaseSync } from 'node:sqlite'
+import type { SearchInput, SearchOutput } from './retrieval/pipeline.ts'
 import {
   MEMORY_KINDS,
   MEMORY_SCOPES,
@@ -105,6 +106,145 @@ const DELETE_OUTPUT: JsonSchemaNode = {
   additionalProperties: false,
 }
 
+const SEARCH_PARAMETERS = {
+  type: 'object',
+  properties: {
+    query: { type: 'string', description: 'What to search for, in natural language.' },
+    scope: {
+      type: 'string',
+      enum: [...MEMORY_SCOPES],
+      description: 'Restrict to one memory scope.',
+    },
+    kind: {
+      type: 'string',
+      enum: [...MEMORY_KINDS],
+      description: 'Restrict to one memory kind.',
+    },
+    project: {
+      type: 'string',
+      description: 'Restrict to one project key (the workspace identifier memories were saved with).',
+    },
+    tier: {
+      type: 'integer',
+      enum: [2, 3],
+      description:
+        'Restrict to one pool: 2 = normal memories, 3 = cold storage. Omit to search L2 and fall back to L3.',
+    },
+    limit: { type: 'integer', description: 'Maximum number of memories to return.' },
+  },
+  required: ['query'],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
+const SEARCH_OUTPUT: JsonSchemaNode = {
+  type: 'object',
+  properties: {
+    items: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          l0: { type: 'string' },
+          l1: { type: 'string' },
+          tier: { type: 'integer' },
+          score: { type: 'number' },
+          provenance: { description: 'Source pointer, when the memory records one.' },
+        },
+        required: ['id', 'l0', 'l1', 'tier', 'score'],
+        additionalProperties: false,
+      },
+    },
+    diagnostics: {
+      type: 'object',
+      properties: {
+        tier: { type: 'string', enum: ['L2', 'L3'] },
+        degraded: { type: 'boolean' },
+        reasons: { type: 'array', items: { type: 'string' } },
+        l3Fallback: { type: 'boolean' },
+        hasRelevantSignal: { type: 'boolean' },
+        revivedFromL3: { type: 'array', items: { type: 'string' } },
+      },
+      required: [
+        'tier',
+        'degraded',
+        'reasons',
+        'l3Fallback',
+        'hasRelevantSignal',
+        'revivedFromL3',
+      ],
+      additionalProperties: false,
+    },
+  },
+  required: ['items', 'diagnostics'],
+  additionalProperties: false,
+}
+
+const STATS_PARAMETERS = {
+  type: 'object',
+  properties: {},
+  required: [],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
+const STATS_OUTPUT: JsonSchemaNode = {
+  type: 'object',
+  properties: {
+    total: { type: 'integer' },
+    byTier: { type: 'object', description: 'Memory count keyed by tier number.' },
+    byScope: { type: 'object', description: 'Memory count keyed by scope name.' },
+    dbBytes: { type: 'integer', description: 'Database size in bytes (pages × page size).' },
+    embeddingConfigured: { type: 'boolean' },
+    rerankConfigured: { type: 'boolean' },
+  },
+  required: [
+    'total',
+    'byTier',
+    'byScope',
+    'dbBytes',
+    'embeddingConfigured',
+    'rerankConfigured',
+  ],
+  additionalProperties: false,
+}
+
+/** Storage statistics reported by `memory_stats`. */
+export interface MemoryStats {
+  /** Total number of memories. */
+  total: number
+  /** Count per tier number, keyed as a string. */
+  byTier: Record<string, number>
+  /** Count per scope name. */
+  byScope: Record<string, number>
+  /** Database size in bytes derived from `page_count * page_size`. */
+  dbBytes: number
+  /** Whether embedding is configured well enough to be attempted. */
+  embeddingConfigured: boolean
+  /** Whether reranking is configured well enough to be attempted. */
+  rerankConfigured: boolean
+}
+
+/** The retrieval service the search tool calls. */
+export interface MemorySearchService {
+  search(input: SearchInput): Promise<SearchOutput>
+}
+
+/** Static facts `memory_stats` reports alongside the row counts. */
+export interface MemoryToolProviders {
+  /** Whether embedding is configured (R8/health reporting). */
+  embeddingConfigured?: boolean
+  /** Whether reranking is configured (R8/health reporting). */
+  rerankConfigured?: boolean
+}
+
+/** Optional collaborators the tools can be built with. */
+export interface MemoryToolsOptions {
+  /** Retrieval pipeline; omitted means `memory_search` reports unavailability. */
+  search?: MemorySearchService
+  /** Provider configuration snapshot for `memory_stats`. */
+  providers?: MemoryToolProviders
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -136,6 +276,121 @@ function optionalScore(args: Record<string, unknown>, key: string): number | und
     throw new Error(`argument "${key}" must be a number between 0 and 1`)
   }
   return value
+}
+
+/**
+ * Read an optional positive integer argument.
+ *
+ * @param args Tool arguments.
+ * @param key Argument name.
+ * @returns The floored value, or `undefined` when omitted.
+ * @throws {Error} when present but not a positive finite number.
+ */
+function optionalPositiveInteger(
+  args: Record<string, unknown>,
+  key: string,
+): number | undefined {
+  const value = args[key]
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) {
+    throw new Error(`argument "${key}" must be a positive integer`)
+  }
+  return Math.floor(value)
+}
+
+/**
+ * Parse `memory_search` arguments into a pipeline input.
+ *
+ * @param args Raw tool arguments.
+ * @returns Validated search input.
+ * @throws {Error} on an unknown scope/kind/tier or a non-string filter.
+ */
+function parseSearchArgs(args: unknown): SearchInput {
+  const record = requireRecord(args)
+  const input: SearchInput = { query: requireString(record, 'query') }
+
+  const filter: NonNullable<SearchInput['filter']> = {}
+  const scope = optionalString(record, 'scope')
+  if (scope !== undefined) {
+    if (!(MEMORY_SCOPES as readonly string[]).includes(scope)) {
+      throw new Error(`argument "scope" must be one of ${MEMORY_SCOPES.join(', ')}`)
+    }
+    filter.scopes = [scope]
+  }
+  const kind = optionalString(record, 'kind')
+  if (kind !== undefined) {
+    if (!(MEMORY_KINDS as readonly string[]).includes(kind)) {
+      throw new Error(`argument "kind" must be one of ${MEMORY_KINDS.join(', ')}`)
+    }
+    filter.kind = kind
+  }
+  const project = optionalString(record, 'project')
+  if (project !== undefined) filter.projectKey = project
+  if (Object.keys(filter).length > 0) input.filter = filter
+
+  const tier = record.tier
+  if (tier !== undefined) {
+    if (tier === 2 || tier === 'L2') input.tier = 'L2'
+    else if (tier === 3 || tier === 'L3') input.tier = 'L3'
+    else throw new Error('argument "tier" must be 2 (L2) or 3 (L3)')
+  }
+
+  const limit = optionalPositiveInteger(record, 'limit')
+  if (limit !== undefined) input.limit = limit
+  return input
+}
+
+/**
+ * Coerce a SQLite counter value to a number.
+ *
+ * @param value Raw column value.
+ * @returns The numeric value, or `0` when it is not numeric.
+ */
+function countValue(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  const parsed = Number(value ?? 0)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+/**
+ * Collect the storage counters `memory_stats` reports.
+ *
+ * @param db Open database.
+ * @returns Totals by tier and scope plus the database size in bytes.
+ */
+function collectCounts(
+  db: DatabaseSync,
+): Pick<MemoryStats, 'total' | 'byTier' | 'byScope' | 'dbBytes'> {
+  const totalRow = db.prepare('SELECT COUNT(*) AS total FROM memories').get()
+  const total = countValue(totalRow?.total)
+
+  const byTier: Record<string, number> = { '1': 0, '2': 0, '3': 0 }
+  for (const row of db
+    .prepare('SELECT tier AS tier, COUNT(*) AS total FROM memories GROUP BY tier')
+    .all()) {
+    byTier[String(row.tier)] = countValue(row.total)
+  }
+
+  const byScope: Record<string, number> = {}
+  for (const scope of MEMORY_SCOPES) byScope[scope] = 0
+  for (const row of db
+    .prepare('SELECT scope AS scope, COUNT(*) AS total FROM memories GROUP BY scope')
+    .all()) {
+    byScope[String(row.scope)] = countValue(row.total)
+  }
+
+  let dbBytes = 0
+  try {
+    const sizeRow = db
+      .prepare('SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size')
+      .get()
+    dbBytes = countValue(sizeRow?.bytes)
+  } catch {
+    // Size reporting must never fail the statistics tool.
+    dbBytes = 0
+  }
+
+  return { total, byTier, byScope, dbBytes }
 }
 
 function parseSaveArgs(args: unknown): SaveMemoryInput {
@@ -225,9 +480,14 @@ function text(value: unknown): Array<{ type: 'text'; text: string }> {
  * Build the memory tools against one database connection.
  *
  * @param db Open memory database.
- * @returns Definitions for `memory_save`, `memory_get` and `memory_delete`.
+ * @param options Optional retrieval service and provider configuration flags.
+ * @returns Definitions for `memory_save`, `memory_get`, `memory_delete`,
+ *   `memory_search` and `memory_stats`.
  */
-export function createMemoryTools(db: DatabaseSync): ToolDefinition[] {
+export function createMemoryTools(
+  db: DatabaseSync,
+  options: MemoryToolsOptions = {},
+): ToolDefinition[] {
   return [
     {
       name: 'memory_save',
@@ -271,6 +531,52 @@ export function createMemoryTools(db: DatabaseSync): ToolDefinition[] {
         return { deleted: deleteMemory(db, id), id }
       },
     },
+    {
+      name: 'memory_search',
+      description:
+        'Search long-term memories by meaning and keywords. Searches L2 first and falls back to the L3 cold pool when nothing relevant matches; returned memories are recorded as hits. Use scope/kind/project/tier to narrow.',
+      parameters: SEARCH_PARAMETERS,
+      output: {
+        schema: SEARCH_OUTPUT,
+        render: (_args, value) => text(value),
+      },
+      async execute(args: unknown): Promise<unknown> {
+        const input = parseSearchArgs(args)
+        const service = options.search
+        if (service === undefined) {
+          return {
+            items: [],
+            diagnostics: {
+              tier: 'L2',
+              degraded: true,
+              reasons: ['memory search is unavailable: the retrieval pipeline is not configured'],
+              l3Fallback: false,
+              hasRelevantSignal: false,
+              revivedFromL3: [],
+            },
+          }
+        }
+        return await service.search(input)
+      },
+    },
+    {
+      name: 'memory_stats',
+      description:
+        'Report the long-term memory store: total memories, tier and scope distribution, database size, and whether embedding/rerank providers are configured.',
+      parameters: STATS_PARAMETERS,
+      output: {
+        schema: STATS_OUTPUT,
+        render: (_args, value) => text(value),
+      },
+      async execute(): Promise<unknown> {
+        const counts = collectCounts(db)
+        return {
+          ...counts,
+          embeddingConfigured: options.providers?.embeddingConfigured ?? false,
+          rerankConfigured: options.providers?.rerankConfigured ?? false,
+        }
+      },
+    },
   ]
 }
 
@@ -280,7 +586,12 @@ export function createMemoryTools(db: DatabaseSync): ToolDefinition[] {
  *
  * @param ctx Plugin context providing `ctx.tools`.
  * @param db Open memory database.
+ * @param options Optional retrieval service and provider configuration flags.
  */
-export function registerMemoryTools(ctx: Context, db: DatabaseSync): void {
-  for (const tool of createMemoryTools(db)) ctx.tools.register(tool)
+export function registerMemoryTools(
+  ctx: Context,
+  db: DatabaseSync,
+  options: MemoryToolsOptions = {},
+): void {
+  for (const tool of createMemoryTools(db, options)) ctx.tools.register(tool)
 }
