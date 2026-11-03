@@ -20,7 +20,7 @@ export const Config = z.object({
       /** Maximum number of L1 memories considered for injection. */
       l1MaxItems: z.natural().default(12),
       /** System-prompt section order. */
-      sectionOrder: z.natural().default(100),
+      order: z.natural().default(100),
       includeProjectMemories: z.boolean().default(true),
       includeProjectIndex: z.boolean().default(true),
       projectIndexMaxEntries: z.natural().default(50),

@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { openDb, resolveDataDir } from '../../src/store/db.ts'
 import { migrate, SCHEMA_VERSION } from '../../src/store/migrations.ts'
-import { deleteMemory, getMemory, saveMemory } from '../../src/store/memories.ts'
+import { buildSearchText, deleteMemory, getMemory, saveMemory } from '../../src/store/memories.ts'
 import { newId } from '../../src/util/ids.ts'
 
 const createdDirs: string[] = []
@@ -15,6 +15,36 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-store-'))
   createdDirs.push(dir)
   return dir
+}
+
+function schemaVersionOf(db: DatabaseSync): string | undefined {
+  const row = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as
+    | { value: string }
+    | undefined
+  return row?.value
+}
+
+/**
+ * Wrap a connection so `onWriteLock` runs just before the migration takes its
+ * `BEGIN IMMEDIATE` write lock. That deterministically reproduces the race where
+ * another process commits a newer schema version after this connection was
+ * opened but before the migration acquires the lock.
+ */
+function withCommitDuringWriteLock(db: DatabaseSync, onWriteLock: () => void): DatabaseSync {
+  let raced = false
+  const racing = {
+    exec(sql: string): void {
+      if (!raced && sql.trimStart().startsWith('BEGIN IMMEDIATE')) {
+        raced = true
+        onWriteLock()
+      }
+      db.exec(sql)
+    },
+    prepare(sql: string) {
+      return db.prepare(sql)
+    },
+  }
+  return racing as unknown as DatabaseSync
 }
 
 after(() => {
@@ -106,6 +136,28 @@ test('deleteMemory removes the memory so getMemory returns undefined', () => {
   }
 })
 
+test('deleteMemory reports whether it removed a row', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, { scope: 'global', kind: 'fact', l0: 'a', l1: 'b' })
+
+    assert.equal(deleteMemory(db, id), true)
+    assert.equal(deleteMemory(db, id), false)
+    assert.equal(deleteMemory(db, '00000000-0000-7000-8000-000000000000'), false)
+  } finally {
+    db.close()
+  }
+})
+
+test('buildSearchText builds the search text from one input object', () => {
+  assert.equal(
+    buildSearchText({ l0: 'alpha', l1: 'beta', tags: ['gamma', 'delta'] }),
+    'alpha\nbeta\ngamma\ndelta',
+  )
+  assert.equal(buildSearchText({ l0: 'alpha', l1: 'beta' }), 'alpha\nbeta')
+  assert.equal(buildSearchText({ l0: '   ', l1: 'beta', tags: [''] }), 'beta')
+})
+
 test('saveMemory maintains search_text and the FTS index', () => {
   const db = openDb(makeTempDir())
   try {
@@ -173,6 +225,61 @@ test('migrate creates the full v1 schema and is idempotent on an empty database'
     }
   } finally {
     db.close()
+  }
+})
+
+test('migrate is idempotent across two connections on the same database file', () => {
+  const file = join(makeTempDir(), 'shared.db')
+  const first = new DatabaseSync(file)
+  const second = new DatabaseSync(file)
+  try {
+    migrate(first)
+    migrate(second)
+    migrate(first)
+    migrate(second)
+
+    assert.equal(schemaVersionOf(first), String(SCHEMA_VERSION))
+    assert.equal(schemaVersionOf(second), String(SCHEMA_VERSION))
+  } finally {
+    first.close()
+    second.close()
+  }
+})
+
+test('migrate re-reads the version under the write lock and refuses to downgrade a newer database', () => {
+  const file = join(makeTempDir(), 'racing.db')
+  const newer = new DatabaseSync(file)
+  const older = new DatabaseSync(file)
+  try {
+    // Simulate a newer build committing schema v2 while the older build waits
+    // for its write lock, after the older build already existed.
+    let newerCommitted = false
+    const commitNewerSchema = () => {
+      if (newerCommitted) return
+      newerCommitted = true
+      newer.exec('BEGIN IMMEDIATE')
+      newer.exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+      newer
+        .prepare(
+          `INSERT INTO meta (key, value) VALUES ('schema_version', '2')
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+        .run()
+      newer.exec('COMMIT')
+    }
+
+    const racing = withCommitDuringWriteLock(older, commitNewerSchema)
+
+    assert.throws(
+      () => migrate(racing, 1),
+      /schema version 2 is newer than supported version 1/,
+      'the stale-read race must not clobber a newer schema version',
+    )
+    assert.equal(schemaVersionOf(newer), '2', 'the older build must not write its version')
+    assert.equal(schemaVersionOf(older), '2', 'the refused migration rolls back cleanly')
+  } finally {
+    newer.close()
+    older.close()
   }
 })
 

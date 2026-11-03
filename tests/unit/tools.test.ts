@@ -11,6 +11,7 @@ interface RegisteredTool {
   name: string
   description: string
   parameters: Record<string, unknown>
+  output: unknown
   execute(args: unknown, exec: unknown): Promise<unknown>
 }
 
@@ -95,11 +96,31 @@ test('apply registers memory_save, memory_get and memory_delete against a real d
     assert.equal(found.memory.l0, 'Store runs in WAL mode')
     assert.match(found.memory.searchText, /busy timeout/)
 
-    const deleted = (await remove.execute({ id: saved.id }, {})) as { deleted: boolean }
+    const deleted = (await remove.execute({ id: saved.id }, {})) as { deleted: boolean; id: string }
     assert.equal(deleted.deleted, true)
+    assert.equal(deleted.id, saved.id)
+
+    const deletedAgain = (await remove.execute({ id: saved.id }, {})) as {
+      deleted: boolean
+      id: string
+    }
+    assert.equal(deletedAgain.deleted, false, 'deleting a missing memory is not a deletion')
+    assert.equal(deletedAgain.id, saved.id)
 
     const missing = (await get.execute({ id: saved.id }, {})) as { found: boolean }
     assert.equal(missing.found, false)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('tool render always returns text even when JSON cannot serialize the value', () => {
+  const harness = makeHarness()
+  apply(harness.ctx, Config({ dataDir: makeDataDir() }))
+  try {
+    const get = harness.registered.get('memory_get')!
+    const render = (get.output as { render(args: unknown, value: unknown): unknown }).render
+    assert.deepEqual(render({}, undefined), [{ type: 'text', text: '' }])
   } finally {
     harness.dispose()
   }

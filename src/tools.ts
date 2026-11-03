@@ -217,7 +217,8 @@ function publicMemory(row: MemoryRow): Record<string, unknown> {
 }
 
 function text(value: unknown): Array<{ type: 'text'; text: string }> {
-  return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }]
+  const rendered = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
+  return [{ type: 'text', text: rendered ?? String(value ?? '') }]
 }
 
 /**
@@ -267,9 +268,7 @@ export function createMemoryTools(db: DatabaseSync): ToolDefinition[] {
       },
       async execute(args: unknown): Promise<unknown> {
         const id = parseIdArgs(args)
-        const existed = getMemory(db, id) !== undefined
-        deleteMemory(db, id)
-        return { deleted: existed, id }
+        return { deleted: deleteMemory(db, id), id }
       },
     },
   ]

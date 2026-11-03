@@ -68,13 +68,11 @@ export interface MemoryRow {
  * Build the FTS source text. Task 2 adds CJK bigrams on top of this plain
  * `l0 + l1 + tags` concatenation.
  *
- * @param l0 One-line summary.
- * @param l1 Structured overview.
- * @param tags Free-form tags.
+ * @param input One-line summary, structured overview and free-form tags.
  * @returns Newline-joined search text.
  */
-export function buildSearchText(l0: string, l1: string, tags: readonly string[] = []): string {
-  return [l0, l1, ...tags]
+export function buildSearchText(input: { l0: string; l1: string; tags?: string[] }): string {
+  return [input.l0, input.l1, ...(input.tags ?? [])]
     .filter((part) => part.trim() !== '')
     .join('\n')
 }
@@ -128,7 +126,7 @@ export function saveMemory(db: DatabaseSync, input: SaveMemoryInput): string {
     input.confidence ?? 0.5,
     JSON.stringify(tags),
     input.provenance === undefined ? null : JSON.stringify(input.provenance),
-    buildSearchText(input.l0, input.l1, tags),
+    buildSearchText({ l0: input.l0, l1: input.l1, tags: [...tags] }),
     now,
     now,
   )
@@ -207,11 +205,14 @@ export function getMemory(db: DatabaseSync, id: string): MemoryRow | undefined {
 }
 
 /**
- * Permanently delete one memory. The `memories_ad` trigger removes its FTS row.
+ * Permanently delete one memory. The `memories_ad` trigger removes its FTS row,
+ * and the row is deleted with one statement so no read-then-write window remains.
  *
  * @param db Open database.
  * @param id Memory id.
+ * @returns `true` when a row was deleted, `false` when the id was already gone.
  */
-export function deleteMemory(db: DatabaseSync, id: string): void {
-  db.prepare('DELETE FROM memories WHERE id = ?').run(id)
+export function deleteMemory(db: DatabaseSync, id: string): boolean {
+  const result = db.prepare('DELETE FROM memories WHERE id = ?').run(id)
+  return Number(result.changes) > 0
 }

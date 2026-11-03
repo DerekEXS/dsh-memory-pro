@@ -9,6 +9,7 @@ test('Config resolves the design defaults for every group', () => {
   assert.equal(config.injection.enabled, true)
   assert.equal(config.injection.injectMaxTokens, 1200)
   assert.equal(config.injection.l1MaxItems, 12)
+  assert.equal(config.injection.order, 100)
   assert.equal(config.injection.subagentIncludeUser, false)
   assert.equal(config.tiers.l1IdleDays, 7)
   assert.equal(config.tiers.l2IdleDays, 30)

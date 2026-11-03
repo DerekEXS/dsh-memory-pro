@@ -130,28 +130,33 @@ function readSchemaVersion(db: DatabaseSync): number {
  * single transaction. Calling it on an already-current database is a no-op, so
  * opening the store repeatedly is safe (design §6).
  *
+ * The version is read only after `BEGIN IMMEDIATE` acquires the write lock, and
+ * the newer-than-supported check runs under that same lock. Two concurrent opens
+ * therefore cannot both decide to migrate, and an older build cannot write its
+ * version over one a newer build already committed.
+ *
  * @param db Open database connection, normally from `openDb`.
  * @param to Target schema version; defaults to the version this build ships.
  * @throws {Error} when the database is newer than this build or a migration is missing.
  */
 export function migrate(db: DatabaseSync, to: number = SCHEMA_VERSION): void {
-  const current = readSchemaVersion(db)
-  if (current > to) {
-    throw new Error(`database schema version ${current} is newer than supported version ${to}`)
-  }
-  if (current === to) return
-
   db.exec('BEGIN IMMEDIATE')
   try {
-    for (let version = current + 1; version <= to; version += 1) {
-      const ddl = MIGRATIONS[version]
-      if (ddl === undefined) throw new Error(`missing migration for schema version ${version}`)
-      db.exec(ddl)
+    const current = readSchemaVersion(db)
+    if (current > to) {
+      throw new Error(`database schema version ${current} is newer than supported version ${to}`)
     }
-    db.prepare(
-      `INSERT INTO meta (key, value) VALUES ('schema_version', ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    ).run(String(to))
+    if (current < to) {
+      for (let version = current + 1; version <= to; version += 1) {
+        const ddl = MIGRATIONS[version]
+        if (ddl === undefined) throw new Error(`missing migration for schema version ${version}`)
+        db.exec(ddl)
+      }
+      db.prepare(
+        `INSERT INTO meta (key, value) VALUES ('schema_version', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      ).run(String(to))
+    }
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
