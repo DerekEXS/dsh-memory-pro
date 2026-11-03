@@ -170,9 +170,12 @@ test('saveMemory maintains search_text and the FTS index', () => {
     })
     const row = getMemory(db, id)
     assert.ok(row)
-    assert.match(row.searchText, /Editor theme/)
-    assert.match(row.searchText, /solarized/)
-    assert.match(row.searchText, /editor/)
+    // Task 2 tokenizes search_text: Latin runs are lowercased and the trailing
+    // period is dropped as punctuation.
+    assert.equal(
+      row.searchText,
+      'editor theme\nthe editor theme is solarized\neditor\ntheme',
+    )
 
     const matches = db
       .prepare('SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?')

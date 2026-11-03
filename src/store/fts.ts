@@ -1,0 +1,168 @@
+import type { DatabaseSync } from 'node:sqlite'
+import { buildSearchText, type MemoryScope } from './memories.ts'
+import { cjkBigram } from '../util/token.ts'
+
+/** Filters that narrow an FTS search to part of the store. */
+export interface SearchFtsOptions {
+  /** Allowed memory scopes; an empty or omitted list means every scope. */
+  scopes?: readonly MemoryScope[]
+  /** Restrict to one project key; `null`/`undefined` means every project. */
+  projectKey?: string | null
+  /** Allowed memory tiers; an empty or omitted list means every tier. */
+  tiers?: readonly number[]
+  /** Maximum number of hits; defaults to {@link DEFAULT_FTS_LIMIT}. */
+  limit?: number
+}
+
+/** One ranked FTS hit. A higher `score` is a better BM25 match. */
+export interface FtsHit {
+  id: string
+  score: number
+}
+
+/** Result cap used when the caller passes no positive limit. */
+export const DEFAULT_FTS_LIMIT = 20
+
+/** FTS5 syntax errors that can only come from the user query itself. */
+const FTS_QUERY_ERROR = /fts5|syntax|unterminated/i
+
+/**
+ * Wrap one token as an FTS5 quoted string. Tokens produced by {@link cjkBigram}
+ * cannot contain quotes or operators, but doubling quotes keeps this safe if the
+ * tokenizer ever changes.
+ *
+ * @param token One normalized token.
+ * @returns A quoted FTS5 phrase.
+ */
+function quoteToken(token: string): string {
+  return `"${token.replaceAll('"', '""')}"`
+}
+
+/**
+ * Build the FTS5 MATCH expression for a user query: the same CJK bigram
+ * tokenization as the index, each token quoted, joined with `OR` to trade
+ * precision for recall (BM25 still ranks multi-token matches higher).
+ *
+ * @param query Raw user query.
+ * @returns A MATCH expression, or `null` when the query has no tokens.
+ */
+export function buildFtsMatch(query: string): string | null {
+  const normalized = cjkBigram(query)
+  if (normalized === '') return null
+  const tokens = [...new Set(normalized.split(' '))]
+  return tokens.map(quoteToken).join(' OR ')
+}
+
+/**
+ * Clamp a requested hit limit to a positive integer.
+ *
+ * @param limit Caller-supplied limit, possibly missing or invalid.
+ * @returns A usable `LIMIT` value.
+ */
+function normalizeLimit(limit: number | undefined): number {
+  if (limit === undefined || !Number.isFinite(limit) || limit < 1) return DEFAULT_FTS_LIMIT
+  return Math.floor(limit)
+}
+
+/**
+ * Search the `memories_fts` index and rank hits by BM25.
+ *
+ * The query receives the same tokenization as `search_text`, so Chinese
+ * substrings, English words and mixed queries all work. Scope, project and tier
+ * filtering happen in SQL so the limit applies after filtering.
+ *
+ * @param db Open database.
+ * @param query Raw user query.
+ * @param options Optional scope/project/tier filters and result limit.
+ * @returns Hits ordered best first, or `[]` for an empty, illegal or unmatched query.
+ */
+export function searchFts(
+  db: DatabaseSync,
+  query: string,
+  options: SearchFtsOptions = {},
+): FtsHit[] {
+  if (typeof query !== 'string') return []
+  const match = buildFtsMatch(query)
+  if (match === null) return []
+
+  const conditions: string[] = ['memories_fts MATCH ?']
+  const parameters: Array<string | number> = [match]
+  if (options.scopes !== undefined && options.scopes.length > 0) {
+    conditions.push(`m.scope IN (${options.scopes.map(() => '?').join(', ')})`)
+    parameters.push(...options.scopes)
+  }
+  if (options.projectKey !== undefined && options.projectKey !== null) {
+    conditions.push('m.project_key = ?')
+    parameters.push(options.projectKey)
+  }
+  if (options.tiers !== undefined && options.tiers.length > 0) {
+    conditions.push(`m.tier IN (${options.tiers.map(() => '?').join(', ')})`)
+    parameters.push(...options.tiers)
+  }
+  parameters.push(normalizeLimit(options.limit))
+
+  const statement = db.prepare(
+    `SELECT m.id AS id, bm25(memories_fts) AS bm25_score
+     FROM memories_fts
+     JOIN memories m ON m.rowid = memories_fts.rowid
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY bm25_score ASC
+     LIMIT ?`,
+  )
+
+  try {
+    return statement.all(...parameters).map((row) => ({
+      id: typeof row.id === 'string' ? row.id : '',
+      // SQLite's bm25() is negative; negate so a better match scores higher.
+      score: -Number(row.bm25_score),
+    }))
+  } catch (error) {
+    // Quoting makes every generated expression valid FTS5, so only a query FTS5
+    // still rejects reaches here. Searching degrades to no hits instead of
+    // throwing; real database failures (corruption, lock) are rethrown.
+    if (error instanceof Error && FTS_QUERY_ERROR.test(error.message)) return []
+    throw error
+  }
+}
+
+/**
+ * Decode the `memories.tags` JSON column, tolerating malformed legacy values.
+ *
+ * @param value Raw column value.
+ * @returns The stored string tags, or `[]`.
+ */
+function decodeTags(value: unknown): string[] {
+  if (typeof value !== 'string') return []
+  try {
+    const parsed: unknown = JSON.parse(value)
+    return Array.isArray(parsed) ? parsed.filter((tag): tag is string => typeof tag === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Recompute `search_text` for every memory from its `l0`, `l1` and `tags`, then
+ * rebuild the external-content FTS index from the content table. This upgrades
+ * rows written before bigram tokenization and repairs a drifted index.
+ *
+ * @param db Open database.
+ */
+export function rebuildFts(db: DatabaseSync): void {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const rows = db.prepare('SELECT id, l0, l1, tags FROM memories').all()
+    const update = db.prepare('UPDATE memories SET search_text = ? WHERE id = ?')
+    for (const row of rows) {
+      const id = typeof row.id === 'string' ? row.id : ''
+      const l0 = typeof row.l0 === 'string' ? row.l0 : ''
+      const l1 = typeof row.l1 === 'string' ? row.l1 : ''
+      update.run(buildSearchText({ l0, l1, tags: decodeTags(row.tags) }), id)
+    }
+    db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}

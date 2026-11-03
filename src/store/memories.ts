@@ -1,6 +1,7 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { newId } from '../util/ids.ts'
 import { nowMs } from '../util/time.ts'
+import { cjkBigram } from '../util/token.ts'
 
 /** Scopes a memory can belong to (design §6). */
 export const MEMORY_SCOPES = ['global', 'user', 'project'] as const
@@ -65,15 +66,17 @@ export interface MemoryRow {
 }
 
 /**
- * Build the FTS source text. Task 2 adds CJK bigrams on top of this plain
- * `l0 + l1 + tags` concatenation.
+ * Build the FTS source text from the summary, overview and tags. Each part is
+ * CJK-bigram tokenized (see {@link cjkBigram}) so Chinese queries can match
+ * words inside a sentence; the parts stay newline-separated.
  *
  * @param input One-line summary, structured overview and free-form tags.
  * @returns Newline-joined search text.
  */
 export function buildSearchText(input: { l0: string; l1: string; tags?: string[] }): string {
   return [input.l0, input.l1, ...(input.tags ?? [])]
-    .filter((part) => part.trim() !== '')
+    .map((part) => cjkBigram(part))
+    .filter((part) => part !== '')
     .join('\n')
 }
 

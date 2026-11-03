@@ -1,0 +1,212 @@
+import { after, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openDb } from '../../src/store/db.ts'
+import { rebuildFts, searchFts } from '../../src/store/fts.ts'
+import { buildSearchText, getMemory, saveMemory } from '../../src/store/memories.ts'
+import { cjkBigram } from '../../src/util/token.ts'
+
+const createdDirs: string[] = []
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-fts-'))
+  createdDirs.push(dir)
+  return dir
+}
+
+after(() => {
+  for (const dir of createdDirs) rmSync(dir, { recursive: true, force: true })
+})
+
+test('cjkBigram turns a continuous CJK run into overlapping bigrams', () => {
+  assert.equal(cjkBigram('我喜欢中文'), '我喜 喜欢 欢中 中文')
+  assert.equal(cjkBigram('我喜欢用中文写代码'), '我喜 喜欢 欢用 用中 中文 文写 写代 代码')
+
+  const tokens = cjkBigram('我喜欢用中文写代码').split(' ')
+  assert.ok(tokens.includes('喜欢'), 'a two-character word must survive as a token')
+  assert.ok(tokens.includes('中文'))
+})
+
+test('cjkBigram keeps lone CJK characters and separates on punctuation', () => {
+  assert.equal(cjkBigram('我'), '我')
+  assert.equal(cjkBigram('中文'), '中文')
+  assert.equal(cjkBigram('我，喜欢 中文！'), '我 喜欢 中文')
+  assert.equal(cjkBigram(''), '')
+  assert.equal(cjkBigram('   '), '')
+})
+
+test('cjkBigram keeps Latin and digit runs whole and lowercased', () => {
+  assert.equal(cjkBigram('React TODO v2'), 'react todo v2')
+  assert.equal(cjkBigram('hello,world!  FTS5'), 'hello world fts5')
+  assert.equal(cjkBigram('用React写todo'), '用 react 写 todo')
+})
+
+test('buildSearchText indexes Chinese with bigrams and keeps Latin words', () => {
+  assert.equal(
+    buildSearchText({ l0: '中文', l1: 'React todo', tags: ['代码'] }),
+    '中文\nreact todo\n代码',
+  )
+})
+
+test('searchFts finds Chinese memories through bigram tokens', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, {
+      scope: 'user',
+      kind: 'preference',
+      l0: '我喜欢用中文写代码',
+      l1: '用户习惯：写代码时使用中文注释。',
+    })
+
+    const hits = searchFts(db, '中文')
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].id, id)
+    assert.ok(Number.isFinite(hits[0].score) && hits[0].score > 0, 'BM25 is negated, so a hit scores positive')
+
+    assert.deepEqual(
+      searchFts(db, '喜欢').map((hit) => hit.id),
+      [id],
+    )
+    assert.deepEqual(
+      searchFts(db, '写代码').map((hit) => hit.id),
+      [id],
+      'a multi-character Chinese query is split into bigrams like the stored text',
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('searchFts matches English as whole words', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, {
+      scope: 'global',
+      kind: 'fact',
+      l0: 'React todo app',
+      l1: 'Build a todo list with React and TypeScript.',
+    })
+
+    assert.deepEqual(
+      searchFts(db, 'react todo').map((hit) => hit.id),
+      [id],
+    )
+    assert.deepEqual(
+      searchFts(db, 'REACT').map((hit) => hit.id),
+      [id],
+    )
+    assert.deepEqual(searchFts(db, 'reac'), [], 'English tokens are matched whole, not as prefixes')
+  } finally {
+    db.close()
+  }
+})
+
+test('searchFts returns [] for empty, unmatched and FTS-special queries', () => {
+  const db = openDb(makeTempDir())
+  try {
+    saveMemory(db, { scope: 'global', kind: 'fact', l0: 'React todo app', l1: 'A short note.' })
+
+    assert.deepEqual(searchFts(db, ''), [])
+    assert.deepEqual(searchFts(db, '   '), [])
+    assert.deepEqual(searchFts(db, '!!!'), [])
+    assert.deepEqual(searchFts(db, '"'), [], 'punctuation-only input has no tokens')
+    assert.deepEqual(searchFts(db, 'nonexistenttoken'), [])
+    assert.deepEqual(searchFts(db, '量子引力'), [])
+
+    assert.doesNotThrow(() => searchFts(db, 'react* AND ("中文" OR -todo)'))
+    assert.ok(Array.isArray(searchFts(db, 'react* AND ("中文" OR -todo)')))
+  } finally {
+    db.close()
+  }
+})
+
+test('searchFts filters by scope, projectKey, tier and limit', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const globalId = saveMemory(db, {
+      scope: 'global',
+      kind: 'fact',
+      l0: 'shared marker alpha',
+      l1: 'Global note.',
+    })
+    const userId = saveMemory(db, {
+      scope: 'user',
+      kind: 'fact',
+      l0: 'shared marker beta',
+      l1: 'User note.',
+    })
+    const repoId = saveMemory(db, {
+      scope: 'project',
+      kind: 'fact',
+      l0: 'shared marker gamma',
+      l1: 'Repo note.',
+      projectKey: 'E:/repo',
+    })
+    const otherId = saveMemory(db, {
+      scope: 'project',
+      kind: 'fact',
+      l0: 'shared marker delta',
+      l1: 'Other note.',
+      projectKey: 'E:/other',
+    })
+    db.prepare('UPDATE memories SET tier = 1 WHERE id = ?').run(globalId)
+
+    const ids = (hits: Array<{ id: string }>): string[] => hits.map((hit) => hit.id).sort()
+
+    assert.deepEqual(ids(searchFts(db, 'shared marker')), [globalId, userId, repoId, otherId].sort())
+    assert.deepEqual(ids(searchFts(db, 'shared marker', { scopes: ['project'] })), [repoId, otherId].sort())
+    assert.deepEqual(ids(searchFts(db, 'shared marker', { projectKey: 'E:/repo' })), [repoId])
+    assert.deepEqual(ids(searchFts(db, 'shared marker', { tiers: [1] })), [globalId])
+    assert.deepEqual(
+      ids(searchFts(db, 'shared marker', { scopes: ['project', 'user'], tiers: [2] })),
+      [userId, repoId, otherId].sort(),
+    )
+    assert.equal(searchFts(db, 'shared marker', { limit: 2 }).length, 2)
+  } finally {
+    db.close()
+  }
+})
+
+test('rebuildFts recomputes search_text and rebuilds the index for legacy rows', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const l0 = '我喜欢用中文写代码'
+    const l1 = '用户习惯：写代码时使用中文注释。'
+    const id = saveMemory(db, { scope: 'user', kind: 'fact', l0, l1 })
+
+    // Simulate a row written before bigram tokenization existed: the FTS index
+    // (kept in sync by the update trigger) now holds one long CJK token.
+    db.prepare('UPDATE memories SET search_text = ? WHERE id = ?').run('我喜欢用中文写代码', id)
+    assert.deepEqual(searchFts(db, '中文'), [], 'legacy plain CJK text cannot answer bigram queries')
+
+    rebuildFts(db)
+
+    const restored = getMemory(db, id)
+    assert.ok(restored)
+    assert.equal(restored.searchText, buildSearchText({ l0, l1, tags: [] }))
+    assert.deepEqual(
+      searchFts(db, '中文').map((hit) => hit.id),
+      [id],
+    )
+
+    rebuildFts(db)
+    assert.deepEqual(
+      searchFts(db, '中文').map((hit) => hit.id),
+      [id],
+      'rebuilding twice must not duplicate FTS rows',
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('rebuildFts succeeds on an empty database', () => {
+  const db = openDb(makeTempDir())
+  try {
+    assert.doesNotThrow(() => rebuildFts(db))
+  } finally {
+    db.close()
+  }
+})
