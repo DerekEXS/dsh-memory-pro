@@ -208,6 +208,41 @@ export function getMemory(db: DatabaseSync, id: string): MemoryRow | undefined {
 }
 
 /**
+ * Store a memory's embedding bytes together with the signature of the model
+ * that produced them. The two columns are written in one statement so a reader
+ * can never see vector bytes that belong to another model.
+ *
+ * @param db Open database.
+ * @param id Memory id.
+ * @param vector Little-endian float32 bytes, normally from `encodeVector`.
+ * @param signature `${protocol}|${model}|${dim}` of the producing model, or
+ *   `null` when the embedder is unknown.
+ * @returns `true` when a row was updated, `false` when the id is unknown.
+ */
+export function setMemoryVector(
+  db: DatabaseSync,
+  id: string,
+  vector: Buffer,
+  signature: string | null,
+): boolean {
+  const result = db
+    .prepare('UPDATE memories SET vector = ?, embedding_signature = ? WHERE id = ?')
+    .run(vector, signature, id)
+  return Number(result.changes) > 0
+}
+
+/**
+ * Drop a memory's embedding and signature, leaving the rest of the row intact.
+ * Removing an unknown id is a no-op.
+ *
+ * @param db Open database.
+ * @param id Memory id.
+ */
+export function clearMemoryVector(db: DatabaseSync, id: string): void {
+  db.prepare('UPDATE memories SET vector = NULL, embedding_signature = NULL WHERE id = ?').run(id)
+}
+
+/**
  * Permanently delete one memory. The `memories_ad` trigger removes its FTS row,
  * and the row is deleted with one statement so no read-then-write window remains.
  *
