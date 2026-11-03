@@ -66,7 +66,11 @@ async function expectEmbeddingError(
   assert.fail(`expected an EmbeddingError with code "${code}"`)
 }
 
-/** A fetch stub that rejects the way `fetch` does when its signal aborts. */
+/**
+ * A fetch stub that rejects with the signal's reason, the way Node 24 `fetch`
+ * does: a caller abort surfaces `signal.reason` verbatim (a plain `Error` with
+ * any name included), and the deadline surfaces a `TimeoutError` `DOMException`.
+ */
 function rejectOnAbort(init: RequestInit | undefined): Promise<Response> {
   return new Promise<Response>((_resolve, reject) => {
     const signal = init?.signal
@@ -74,7 +78,7 @@ function rejectOnAbort(init: RequestInit | undefined): Promise<Response> {
       reject(new Error('the request must carry an abort signal'))
       return
     }
-    const abort = (): void => reject(new DOMException('The operation was aborted.', 'AbortError'))
+    const abort = (): void => reject(signal.reason)
     if (signal.aborted) {
       abort()
       return
@@ -349,6 +353,23 @@ test('embed reports cancellation when the caller aborts', async () => {
 
   const pending = embedder.embed(['alpha'], { signal: controller.signal })
   controller.abort()
+
+  const error = await expectEmbeddingError(pending, 'cancelled')
+
+  assert.match(error.message, /cancel/)
+  assert.equal(fake.calls[0].init?.signal?.aborted, true)
+})
+
+test('embed reports cancellation when the caller aborts with a custom reason', async () => {
+  const fake = createFakeFetch((_url, init) => rejectOnAbort(init))
+  const embedder = createEmbedder(config({ timeoutMs: 5000 }), {
+    apiKey: 'sk-test',
+    fetchImpl: fake,
+  })
+  const controller = new AbortController()
+
+  const pending = embedder.embed(['alpha'], { signal: controller.signal })
+  controller.abort(new Error('custom stop'))
 
   const error = await expectEmbeddingError(pending, 'cancelled')
 

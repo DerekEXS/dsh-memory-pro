@@ -74,13 +74,18 @@ function messageOf(error: unknown): string {
 }
 
 /**
- * Whether a thrown value looks like an abort.
+ * Whether a thrown value looks like the deadline aborting the request.
  *
- * Node's fetch rejects with a `DOMException` named `AbortError` for both a
- * caller abort and a timeout, so the name check is the reliable signal.
+ * Node 24 `fetch` rejects with the signal's reason rather than with a fixed
+ * error type: a caller abort surfaces that signal's reason verbatim (a plain
+ * `Error` with any name, or a `DOMException` of any name), while the deadline
+ * surfaces a `TimeoutError` `DOMException`. The caller's signal is therefore
+ * inspected before this predicate; by the time it is consulted, a name-shaped
+ * abort can only come from the deadline, including the pre-24 `AbortError`
+ * shape that this fallback still accepts.
  *
  * @param error Thrown value from `fetch`.
- * @returns True for abort-shaped failures.
+ * @returns True for deadline-shaped failures.
  */
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')
@@ -155,11 +160,14 @@ function toRequestError(
   opts: PostJsonOptions,
   timeoutMs: number,
 ): EmbeddingHttpError {
+  // Ask the caller's signal first. Node 24 fetch rejects with the signal's
+  // reason, which for a custom caller reason is not abort-shaped at all, so a
+  // name check first would misreport the cancellation as a network failure.
+  // A caller abort also wins when both signals fired at once.
+  if (opts.signal?.aborted === true) {
+    return new EmbeddingHttpError('cancelled', `request to ${url} was cancelled`, { cause: error })
+  }
   if (isAbortError(error)) {
-    // A caller abort wins over the deadline: both signals can be aborted at once.
-    if (opts.signal?.aborted === true) {
-      return new EmbeddingHttpError('cancelled', `request to ${url} was cancelled`, { cause: error })
-    }
     return new EmbeddingHttpError('timeout', `request to ${url} timed out after ${timeoutMs}ms`, {
       cause: error,
     })
