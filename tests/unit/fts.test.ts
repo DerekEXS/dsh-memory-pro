@@ -169,6 +169,34 @@ test('searchFts filters by scope, projectKey, tier and limit', () => {
   }
 })
 
+test('searchFts breaks equal BM25 scores by id ascending', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const text = 'tie break marker text'
+    const first = saveMemory(db, { scope: 'global', kind: 'fact', l0: text, l1: text })
+    const second = saveMemory(db, { scope: 'global', kind: 'fact', l0: text, l1: text })
+
+    // Give the row inserted first the larger id so insertion (rowid) order would
+    // produce the opposite result: only an id tie-break can order these rows.
+    db.prepare('UPDATE memories SET id = ? WHERE id = ?').run('zzzz-tie-break', first)
+    db.prepare('UPDATE memories SET id = ? WHERE id = ?').run('aaaa-tie-break', second)
+
+    const hits = searchFts(db, 'tie break marker')
+    assert.deepEqual(hits.map((hit) => hit.id), ['aaaa-tie-break', 'zzzz-tie-break'])
+    assert.ok(
+      Math.abs(hits[0].score - hits[1].score) < 1e-12,
+      'identical text must produce identical BM25 scores, so the tie is real',
+    )
+    assert.deepEqual(
+      searchFts(db, 'tie break marker').map((hit) => hit.id),
+      ['aaaa-tie-break', 'zzzz-tie-break'],
+      'repeated searches must return the same order',
+    )
+  } finally {
+    db.close()
+  }
+})
+
 test('searchFts filters by status: active by default, archived on request, all', () => {
   const db = openDb(makeTempDir())
   try {

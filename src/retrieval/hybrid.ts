@@ -1,5 +1,5 @@
 /**
- * Hybrid FTS + vector retrieval (design §10/§19.1-3).
+ * Hybrid FTS + vector retrieval (design §9/§19.1-3).
  *
  * FTS is the always-available path: it needs no provider and always runs. The
  * vector path is optional and additive — when an embedder exists the query is
@@ -99,9 +99,10 @@ export interface HybridItem {
   id: string
   /** Normalized fused score in `[0, 1]`, the scale thresholds use. */
   score: number
-  /** Raw reciprocal-rank fusion score, kept for diagnostics and blending. */
-  rrf: number
-  /** Which list ranked the candidate and how strongly. */
+  /**
+   * Which input list ranked the candidate and how strongly. `list` is the index
+   * in the fused input array: `0` is FTS, `1` is vector.
+   */
   components: RrfRow['components']
 }
 
@@ -269,27 +270,17 @@ export function createHybridRetriever(deps: HybridDeps): {
     })
     const vector = vectorAttempt === undefined ? emptyAttempt() : await vectorAttempt
 
-    const fused = fuseRrf(
-      [
-        { source: 'fts', items: ftsHits },
-        { source: 'vector', items: vector.hits },
-      ],
-      options.rrfK,
-    )
+    const fused = fuseRrf([ftsHits, vector.hits], options.rrfK)
     const fusedById = new Map(fused.map((row) => [row.id, row]))
     const items: HybridItem[] = normalizeScores(
-      fused.map((row) => ({ id: row.id, score: row.rrf })),
+      fused.map((row) => ({ id: row.id, score: row.score })),
     )
       .filter((row) => isRelevant(row.score, deps.threshold, false))
-      .map((row) => {
-        const fusedRow = fusedById.get(row.id)
-        return {
-          id: row.id,
-          score: row.score,
-          rrf: fusedRow?.rrf ?? 0,
-          components: fusedRow?.components ?? [],
-        }
-      })
+      .map((row) => ({
+        id: row.id,
+        score: row.score,
+        components: fusedById.get(row.id)?.components ?? [],
+      }))
       // Score descending, then id ascending, so equal normalized scores are
       // deterministic regardless of the order the pools produced.
       .sort(

@@ -84,7 +84,8 @@ function normalizeLimit(limit: number | undefined): number {
  * @param db Open database.
  * @param query Raw user query.
  * @param options Optional scope/project/tier/status filters and result limit.
- * @returns Hits ordered best first, or `[]` for an empty, illegal or unmatched query.
+ * @returns Hits ordered best first, ties by id ascending, or `[]` for an empty,
+ *   illegal or unmatched query.
  */
 export function searchFts(
   db: DatabaseSync,
@@ -123,7 +124,7 @@ export function searchFts(
      FROM memories_fts
      JOIN memories m ON m.rowid = memories_fts.rowid
      WHERE ${conditions.join(' AND ')}
-     ORDER BY bm25_score ASC
+     ORDER BY bm25_score ASC, m.id ASC
      LIMIT ?`,
   )
 

@@ -10,7 +10,7 @@ import {
   type HybridDeps,
   type HybridOptions,
 } from '../../src/retrieval/hybrid.ts'
-import { fuseRrf, isRelevant, normalizeScores, type RrfList } from '../../src/retrieval/rrf.ts'
+import { fuseRrf, isRelevant, normalizeScores } from '../../src/retrieval/rrf.ts'
 import { createBruteForceIndex, type VectorIndex } from '../../src/retrieval/vectors.ts'
 import { openDb } from '../../src/store/db.ts'
 import { searchFts } from '../../src/store/fts.ts'
@@ -113,21 +113,16 @@ function seedStore(db: DatabaseSync, index: VectorIndex): SeededStore {
 }
 
 test('fuseRrf sums 1/(k+rank) per list and orders by fused score', () => {
-  const lists: RrfList[] = [
-    {
-      source: 'fts',
-      items: [
-        { id: 'a', score: 0.9 },
-        { id: 'b', score: 0.5 },
-      ],
-    },
-    {
-      source: 'vector',
-      items: [
-        { id: 'b', score: 0.8 },
-        { id: 'c', score: 0.2 },
-      ],
-    },
+  // Outer array = list order: index 0 is FTS, index 1 is vector.
+  const lists: { id: string; score: number }[][] = [
+    [
+      { id: 'a', score: 0.9 },
+      { id: 'b', score: 0.5 },
+    ],
+    [
+      { id: 'b', score: 0.8 },
+      { id: 'c', score: 0.2 },
+    ],
   ]
 
   const fused = fuseRrf(lists)
@@ -137,34 +132,31 @@ test('fuseRrf sums 1/(k+rank) per list and orders by fused score', () => {
     ['b', 'a', 'c'],
     'the id present in both lists wins; the rest follow the reciprocal ranks',
   )
-  assertClose(fused[0].rrf, 1 / 62 + 1 / 61)
-  assertClose(fused[1].rrf, 1 / 61)
-  assertClose(fused[2].rrf, 1 / 62)
+  assertClose(fused[0].score, 1 / 62 + 1 / 61)
+  assertClose(fused[1].score, 1 / 61)
+  assertClose(fused[2].score, 1 / 62)
 
   assert.deepEqual(fused[0].components, [
-    { source: 'fts', rank: 2, contribution: 1 / 62 },
-    { source: 'vector', rank: 1, contribution: 1 / 61 },
+    { list: 0, rank: 2, contribution: 1 / 62 },
+    { list: 1, rank: 1, contribution: 1 / 61 },
   ])
-  assert.deepEqual(fused[1].components, [{ source: 'fts', rank: 1, contribution: 1 / 61 }])
-  assert.deepEqual(fused[2].components, [{ source: 'vector', rank: 2, contribution: 1 / 62 }])
+  assert.deepEqual(fused[1].components, [{ list: 0, rank: 1, contribution: 1 / 61 }])
+  assert.deepEqual(fused[2].components, [{ list: 1, rank: 2, contribution: 1 / 62 }])
 
   const tight = fuseRrf(lists, 1)
-  assertClose(tight[0].rrf, 1 / 2 + 1 / 3)
-  assertClose(tight[1].rrf, 1 / 2)
-  assertClose(tight[2].rrf, 1 / 3)
+  assertClose(tight[0].score, 1 / 2 + 1 / 3)
+  assertClose(tight[1].score, 1 / 2)
+  assertClose(tight[2].score, 1 / 3)
 
   assert.deepEqual(fuseRrf([]), [], 'no lists fuse to no rows')
-  assert.deepEqual(fuseRrf([{ source: 'fts', items: [] }]), [], 'an empty list contributes nothing')
+  assert.deepEqual(fuseRrf([[]]), [], 'an empty list contributes nothing')
 })
 
 test('fuseRrf breaks equal fused scores by id ascending', () => {
-  const fused = fuseRrf([
-    { source: 'fts', items: [{ id: 'zeta', score: 1 }] },
-    { source: 'vector', items: [{ id: 'alpha', score: 1 }] },
-  ])
+  const fused = fuseRrf([[{ id: 'zeta', score: 1 }], [{ id: 'alpha', score: 1 }]])
 
   assert.equal(fused.length, 2)
-  assert.equal(fused[0].rrf, fused[1].rrf)
+  assert.equal(fused[0].score, fused[1].score)
   assert.deepEqual(
     fused.map((row) => row.id),
     ['alpha', 'zeta'],
@@ -283,10 +275,13 @@ test('retrieve fuses fts and vector hits and normalizes scores into [0, 1]', asy
     for (const item of first.items) {
       assert.ok(item.score >= 0 && item.score <= 1, `score ${item.score} must stay in [0, 1]`)
     }
-    assertClose(first.items[0].rrf, 2 / 61)
+    assert.ok(
+      !('rrf' in first.items[0]),
+      'the duplicate raw-rrf field is gone; consumers use the normalized score',
+    )
     assert.deepEqual(first.items[0].components, [
-      { source: 'fts', rank: 1, contribution: 1 / 61 },
-      { source: 'vector', rank: 1, contribution: 1 / 61 },
+      { list: 0, rank: 1, contribution: 1 / 61 },
+      { list: 1, rank: 1, contribution: 1 / 61 },
     ])
     assert.deepEqual(first.diagnostics, {
       ftsCount: 2,

@@ -1,6 +1,6 @@
 /**
  * Reciprocal-rank fusion (RRF) and score normalization for hybrid retrieval
- * (design §10/§19.1-3).
+ * (design §9/§19.1-3).
  *
  * FTS BM25 scores (about `1e-6` in magnitude) and cosine similarities (`[-1,
  * 1]`) live on different scales, so the two candidate lists are fused by
@@ -10,22 +10,14 @@
  * defined on, so "no relevant memory" means the same thing for every caller.
  */
 
-/** One ranked candidate list handed to {@link fuseRrf}. */
-export interface RrfList {
-  /** Rank source, e.g. `'fts'` or `'vector'`; recorded in every component. */
-  source: string
-  /** Candidates ordered best first. Their `score` is ignored: rank is used. */
-  items: { id: string; score: number }[]
-}
-
 /** One fused candidate. */
 export interface RrfRow {
   /** Memory id shared by one or more input lists. */
   id: string
   /** Sum of the reciprocal ranks over every list that contained the id. */
-  rrf: number
-  /** Per-list evidence, in the order the lists were fused. */
-  components: { source: string; rank: number; contribution: number }[]
+  score: number
+  /** Per-list evidence, in list order; `list` is the index in the input array. */
+  components: { list: number; rank: number; contribution: number }[]
 }
 
 /** `k` applied when the caller passes none; the value from the RRF paper. */
@@ -63,38 +55,44 @@ function compareIds(left: string, right: string): number {
 /**
  * Fuse ranked lists with reciprocal-rank fusion.
  *
- * Each item contributes `1/(k + rank)` where `rank` is its 1-based position in
- * its own list, so a list is never required to report comparable scores. The
- * same id may appear in several lists: its contributions are summed and every
- * rank is recorded as a component. The result is ordered by fused score
- * descending and then by id ascending, which makes ties deterministic.
+ * The outer array is the source order: element `0` is the first list (normally
+ * FTS) and element `1` the second (normally vector). An item contributes
+ * `1/(k + rank)` where `rank` is its 1-based position in its own list, so the
+ * lists are never required to report comparable scores and the input `score` is
+ * ignored. The same id may appear in several lists: its contributions are
+ * summed and every rank is recorded as a component carrying the list index. The
+ * result is ordered by fused score descending and then by id ascending, which
+ * makes ties deterministic.
  *
  * @param lists Ranked candidate lists; an empty list contributes nothing.
  * @param k Ridge constant; defaults to {@link DEFAULT_RRF_K}.
  * @returns One fused row per distinct id, ordered best first.
  */
-export function fuseRrf(lists: RrfList[], k: number = DEFAULT_RRF_K): RrfRow[] {
+export function fuseRrf(
+  lists: { id: string; score: number }[][],
+  k: number = DEFAULT_RRF_K,
+): RrfRow[] {
   const constant = normalizeK(k)
   const merged = new Map<string, RrfRow>()
 
-  for (const list of lists) {
-    const items = list.items
+  for (let list = 0; list < lists.length; list += 1) {
+    const items = lists[list]
     for (let index = 0; index < items.length; index += 1) {
       const item = items[index]
       const rank = index + 1
       const contribution = 1 / (constant + rank)
       let row = merged.get(item.id)
       if (row === undefined) {
-        row = { id: item.id, rrf: 0, components: [] }
+        row = { id: item.id, score: 0, components: [] }
         merged.set(item.id, row)
       }
-      row.rrf += contribution
-      row.components.push({ source: list.source, rank, contribution })
+      row.score += contribution
+      row.components.push({ list, rank, contribution })
     }
   }
 
   return [...merged.values()].sort(
-    (left, right) => right.rrf - left.rrf || compareIds(left.id, right.id),
+    (left, right) => right.score - left.score || compareIds(left.id, right.id),
   )
 }
 
