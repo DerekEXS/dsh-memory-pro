@@ -56,6 +56,7 @@ import type {} from '@deepseek-ai/dsh-agent'
 import type { MessageSource, UserMessage } from '@deepseek-ai/dsh-llm'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { PluginConfig } from './config.ts'
+import { MEMORY_CONTEXT_KIND } from './constants.ts'
 import type { Embedder } from './model/embedding.ts'
 import { fuseRrf, normalizeScores } from './retrieval/rrf.ts'
 import type { VectorIndex } from './retrieval/vectors.ts'
@@ -64,9 +65,6 @@ import { loadMemoriesByIds, recordHit } from './store/hits.ts'
 import type { MemoryRow } from './store/memories.ts'
 import { estimateTokens } from './util/token.ts'
 import { nowMs } from './util/time.ts'
-
-/** Marker kind written into the injected message source (merge-extensible). */
-export const MEMORY_CONTEXT_KIND = 'memory-context'
 
 /** Source of every injected block: a memory is model-facing instructions data. */
 const MEMORY_CONTEXT_SOURCE = {

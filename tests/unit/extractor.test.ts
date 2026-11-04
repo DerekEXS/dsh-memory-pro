@@ -41,7 +41,10 @@ function expectCode(fn: () => unknown, code: 'invalid-json' | 'invalid-shape'): 
   assert.throws(fn, (error: unknown) => {
     assert.ok(error instanceof ExtractionError, `expected ExtractionError, got ${String(error)}`)
     assert.equal(error.code, code)
-    assert.ok(error.message.length > 0, 'the error must be readable')
+    assert.ok(
+      error.message.startsWith(`${code}: `),
+      `the message starts with its code, got ${error.message}`,
+    )
     return true
   })
 }
@@ -172,6 +175,90 @@ test('buildExtractionSystemPrompt injects the candidate cap', () => {
   assert.doesNotMatch(prompt, /\{\{maxCandidates\}\}/)
   assert.match(prompt, /at most 3 memories/i)
   assert.match(prompt, /JSON/)
+})
+
+test('parseCandidates tolerates trailing prose that contains a closing brace', () => {
+  const raw = [
+    'Here are the memories:',
+    '```json',
+    JSON.stringify({
+      memories: [memory({ l0: 'brace safe', l1: 'Use { and } literally.' })],
+    }),
+    '```',
+    'This set {a, b} is only an example; a stray } must not break parsing.',
+  ].join('\n')
+
+  const candidates = parseCandidates(raw)
+  assert.equal(candidates.length, 1)
+  assert.equal(candidates[0].l0, 'brace safe')
+})
+
+test('parseCandidates validates every entry before applying maxCandidates', () => {
+  const raw = JSON.stringify({
+    memories: [
+      memory({ l0: 'one' }),
+      memory({ l0: 'two' }),
+      memory({ l0: 'three', kind: 'bogus' }),
+    ],
+  })
+
+  // The malformed entry is past the cap: the whole response is still rejected
+  // instead of silently keeping the first two entries.
+  expectCode(() => parseCandidates(raw, 2), 'invalid-shape')
+})
+
+test('parseCandidates deduplicates tags that collide after truncation', () => {
+  const prefix = 't'.repeat(40)
+  const candidates = parseCandidates(
+    JSON.stringify({ memories: [memory({ tags: [prefix + 'x', prefix + 'y', 'kept'] })] }),
+  )
+
+  assert.deepEqual(candidates[0].tags, [prefix, 'kept'])
+})
+
+test('parseCandidates never cuts a surrogate pair when truncating', () => {
+  const astral = '\u{1F600}'
+  const candidates = parseCandidates(
+    JSON.stringify({
+      memories: [
+        memory({
+          l0: 'a'.repeat(199) + astral + 'tail',
+          grounding: 'b'.repeat(199) + astral,
+        }),
+      ],
+    }),
+  )
+
+  assert.equal(candidates[0].l0, 'a'.repeat(199), 'the split code point is dropped')
+  assert.equal(candidates[0].grounding, 'b'.repeat(199), 'the split code point is dropped')
+})
+
+test('ExtractionError keeps model output out of the message', () => {
+  const raw = '{"memories": [ MODEL_MARKER_XYZ ]}'
+
+  assert.throws(
+    () => parseCandidates(raw),
+    (error: unknown) => {
+      assert.ok(error instanceof ExtractionError)
+      assert.equal(error.code, 'invalid-json')
+      assert.ok(
+        !error.message.includes('MODEL_MARK'),
+        `the message must not quote the model output, got ${error.message}`,
+      )
+      assert.match(error.message, /invalid-json/)
+      assert.equal(
+        typeof error.detail,
+        'string',
+        'parser diagnostics live in the unlogged detail field',
+      )
+      return true
+    },
+  )
+})
+
+test('buildExtractionSystemPrompt falls back to the default cap for non-finite values', () => {
+  assert.match(buildExtractionSystemPrompt(Number.NaN), /at most 5 memories/i)
+  assert.match(buildExtractionSystemPrompt(Number.POSITIVE_INFINITY), /at most 5 memories/i)
 })
 
 test('buildExtractionUserText labels turns and truncates to maxChars', () => {

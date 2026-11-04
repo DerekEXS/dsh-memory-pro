@@ -18,6 +18,14 @@
 export const MAX_CANDIDATES_PLACEHOLDER = '{{maxCandidates}}'
 
 /**
+ * Candidate cap a non-finite caller value falls back to.
+ *
+ * This mirrors the configured default (5): substituting `0` would tell the model
+ * to return nothing, turning a caller bug into a silent extraction outage.
+ */
+export const DEFAULT_MAX_CANDIDATES = 5
+
+/**
  * System prompt of the extraction call, with {@link MAX_CANDIDATES_PLACEHOLDER}
  * standing in for the configured cap.
  *
@@ -81,14 +89,15 @@ Rules:
 /**
  * Resolve the extraction system prompt for one candidate cap.
  *
- * @param maxCandidates Configured maximum number of candidates.
+ * @param maxCandidates Configured maximum number of candidates; a non-finite
+ *   value falls back to {@link DEFAULT_MAX_CANDIDATES}.
  * @returns The prompt with the cap substituted.
  */
 export function buildExtractionSystemPrompt(maxCandidates: number): string {
   const cap =
     typeof maxCandidates === 'number' && Number.isFinite(maxCandidates)
       ? Math.max(0, Math.floor(maxCandidates))
-      : 0
+      : DEFAULT_MAX_CANDIDATES
   return EXTRACTION_SYSTEM_PROMPT.replaceAll(MAX_CANDIDATES_PLACEHOLDER, String(cap))
 }
 

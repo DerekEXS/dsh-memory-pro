@@ -104,27 +104,36 @@ export type ExtractionErrorCode = 'invalid-json' | 'invalid-shape'
 /**
  * A model response the extractor cannot use.
  *
- * The code makes the failure class machine-readable (log filtering, UI health
- * page) while the message is written to be readable on its own; neither ever
- * contains credentials, because the extractor only sees already-redacted text.
+ * The message is built from the failure code plus a short, fixed reason because
+ * it is what the host logs: a raw parser message can quote the model output, and
+ * a log line is the last place a credential from the conversation should appear.
+ * Parser diagnostics that may quote the response live in
+ * {@link ExtractionError.detail}, which callers must never log.
  */
 export class ExtractionError extends Error {
   /** Failure class of this response. */
   readonly code: ExtractionErrorCode
 
   /**
+   * Parser diagnostics for local debugging (for example the underlying
+   * `JSON.parse` message). May quote the model output, so never log it.
+   */
+  readonly detail?: string
+
+  /**
    * @param code Failure class.
-   * @param message Human-readable description.
-   * @param options Optional underlying cause.
+   * @param reason Short, fixed description; the code is prepended to the message.
+   * @param options Optional underlying cause and non-logged diagnostics.
    */
   constructor(
     code: ExtractionErrorCode,
-    message: string,
-    options: { cause?: unknown } = {},
+    reason: string,
+    options: { cause?: unknown; detail?: string } = {},
   ) {
-    super(message, options.cause === undefined ? undefined : { cause: options.cause })
+    super(`${code}: ${reason}`, options.cause === undefined ? undefined : { cause: options.cause })
     this.name = 'ExtractionError'
     this.code = code
+    this.detail = options.detail
   }
 }
 
@@ -152,7 +161,10 @@ const DEFAULT_SCORE = 0.5
 /** Message returned for a response that carries no JSON object at all. */
 const NO_JSON_MESSAGE = 'extraction response contained no JSON object'
 
-/** Describe an arbitrary thrown value for one error message. */
+/** Message returned for a response whose JSON object cannot be parsed. */
+const INVALID_JSON_MESSAGE = 'extraction response was not valid JSON'
+
+/** Describe an arbitrary thrown value for the non-logged `detail` field. */
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
@@ -162,9 +174,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** Hard-truncate a text to `max` UTF-16 code units. */
+/**
+ * Hard-truncate a text to `max` UTF-16 code units.
+ *
+ * The cut never splits a surrogate pair: a lone high surrogate would be an
+ * invalid character in the prompt and inside the stored memory.
+ */
 function truncate(text: string, max: number): string {
-  return text.length <= max ? text : text.slice(0, max)
+  if (text.length <= max) return text
+  if (max <= 0) return ''
+  const code = text.charCodeAt(max - 1)
+  return text.slice(0, code >= 0xd800 && code <= 0xdbff ? max - 1 : max)
 }
 
 /** Clamp a model-supplied score into `[0, 1]`, defaulting unusable values. */
@@ -173,22 +193,66 @@ function clampScore(value: unknown): number {
   return Math.min(1, Math.max(0, value))
 }
 
-/** Extract the first `{` … last `}` JSON object from noisy model output. */
+/**
+ * Index of the `}` that closes the object opened at `start`, if any.
+ *
+ * String contents and escapes are tracked so braces inside a quoted summary
+ * (including an escaped quote) never unbalance the scan. Model prose after the
+ * object may itself contain a `}`, which is why the closing index cannot be
+ * found with `lastIndexOf`.
+ *
+ * @param text Raw model output.
+ * @param start Index of the opening `{`.
+ * @returns Index of the matching `}`, or `undefined` when the object is open.
+ */
+function balancedEndOf(text: string, start: number): number | undefined {
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let index = start; index < text.length; index += 1) {
+    const character = text[index]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (character === '\\') escaped = true
+      else if (character === '"') inString = false
+      continue
+    }
+    if (character === '"') inString = true
+    else if (character === '{') depth += 1
+    else if (character === '}') {
+      depth -= 1
+      if (depth === 0) return index
+    }
+  }
+  return undefined
+}
+
+/** Extract the JSON object from noisy model output. */
 function jsonObjectOf(raw: string): unknown {
   const text = typeof raw === 'string' ? raw : ''
-  const start = text.indexOf('{')
-  const end = text.lastIndexOf('}')
-  if (start < 0 || end < start) throw new ExtractionError('invalid-json', NO_JSON_MESSAGE)
-  const candidate = text.slice(start, end + 1)
-  try {
-    return JSON.parse(candidate) as unknown
-  } catch (error) {
-    throw new ExtractionError(
-      'invalid-json',
-      `extraction response was not valid JSON: ${describe(error)}`,
-      { cause: error },
-    )
+  const first = text.indexOf('{')
+  const last = text.lastIndexOf('}')
+  if (first < 0 || last < first) throw new ExtractionError('invalid-json', NO_JSON_MESSAGE)
+
+  // Prefer the wide slice (it also covers a `{` in leading prose) and fall back
+  // to the first balanced span, which is what survives trailing prose carrying
+  // its own `}`.
+  const spans: Array<readonly [number, number]> = [[first, last]]
+  const balanced = balancedEndOf(text, first)
+  if (balanced !== undefined && balanced !== last) spans.push([first, balanced])
+
+  let failure: unknown
+  for (const [start, end] of spans) {
+    try {
+      return JSON.parse(text.slice(start, end + 1)) as unknown
+    } catch (error) {
+      failure = error
+    }
   }
+  throw new ExtractionError('invalid-json', INVALID_JSON_MESSAGE, {
+    cause: failure,
+    detail: failure === undefined ? undefined : describe(failure),
+  })
 }
 
 /**
@@ -233,12 +297,14 @@ function tagsOf(value: unknown): string[] {
   const seen = new Set<string>()
   for (const entry of value) {
     if (typeof entry !== 'string') continue
-    const tag = entry.trim()
+    const tag = truncate(entry.trim(), MAX_TAG_CHARS)
     if (tag === '') continue
+    // Deduplicate after truncation: two long tags that converge on the same
+    // 40-character prefix are the same tag to every consumer.
     const key = tag.toLowerCase()
     if (seen.has(key)) continue
     seen.add(key)
-    tags.push(truncate(tag, MAX_TAG_CHARS))
+    tags.push(tag)
     if (tags.length >= MAX_TAGS) break
   }
   return tags
@@ -294,11 +360,13 @@ function candidateLimitOf(maxCandidates: number | undefined): number {
 /**
  * Parse and normalize a raw extraction response.
  *
- * Markdown fences and surrounding prose are tolerated by slicing the first `{`
- * to the last `}`, which is what models actually return when they add an
- * explanation. Everything after that is strict: an absent `memories` array, an
- * unknown kind, or a missing summary throws {@link ExtractionError} rather than
- * silently dropping content.
+ * Markdown fences and surrounding prose are tolerated: the parser first tries
+ * the whole first-`{`-to-last-`}` slice and then the first balanced object, so a
+ * trailing explanation that contains a `}` does not corrupt the payload.
+ * Everything after that is strict: an absent `memories` array, an unknown kind,
+ * or a missing summary throws {@link ExtractionError} rather than silently
+ * dropping content. Every entry is validated before the cap is applied, so a
+ * malformed entry the cap would have dropped still rejects the response.
  *
  * @param raw Raw model text.
  * @param maxCandidates Maximum candidates to keep; omitted means no cap.
@@ -307,7 +375,6 @@ function candidateLimitOf(maxCandidates: number | undefined): number {
  */
 export function parseCandidates(raw: string, maxCandidates?: number): Candidate[] {
   const limit = candidateLimitOf(maxCandidates)
-  if (limit === 0) return []
 
   const payload = jsonObjectOf(raw)
   if (!isRecord(payload) || !Array.isArray(payload.memories)) {
@@ -317,10 +384,19 @@ export function parseCandidates(raw: string, maxCandidates?: number): Candidate[
     )
   }
 
+  // Validate the whole response first: silently ignoring an entry past the cap
+  // would hide a broken prompt behind a plausible-looking partial result.
+  const validated: Candidate[] = []
+  for (let index = 0; index < payload.memories.length; index += 1) {
+    validated.push(candidateOf(payload.memories[index], index))
+  }
+  // A zero cap is an explicit opt-out: the response is still validated above,
+  // but no candidate is returned.
+  if (limit === 0) return []
+
   const candidates: Candidate[] = []
   const seen = new Set<string>()
-  for (let index = 0; index < payload.memories.length; index += 1) {
-    const candidate = candidateOf(payload.memories[index], index)
+  for (const candidate of validated) {
     // `l0` is the identity of a candidate here: the LLM often repeats the same
     // statement in two kinds, and storing both would only create dedupe work.
     const key = candidate.l0.trim().toLowerCase()

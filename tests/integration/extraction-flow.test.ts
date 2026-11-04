@@ -228,6 +228,12 @@ test('a finished turn is extracted and stored with provenance', async () => {
       assert.deepEqual(JSON.parse(String(preference.provenance)), {
         sessionId: 'session-1',
         messageIds: ['m1', 'm2'],
+        grounding: 'we use pnpm here',
+      })
+      // A candidate without grounding keeps the original provenance shape.
+      assert.deepEqual(JSON.parse(String(rows[1].provenance)), {
+        sessionId: 'session-1',
+        messageIds: ['m1', 'm2'],
       })
     } finally {
       db.close()
@@ -296,6 +302,78 @@ test('a delegated turn stores project-scope memories keyed by cwd', async () => 
     } finally {
       db.close()
     }
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('the collector budget uses the token-estimate upper bound', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness(JSON.stringify({ memories: [] }))
+  try {
+    apply(
+      harness.ctx,
+      Config({
+        dataDir,
+        embedding: { enabled: false },
+        rerank: { enabled: false },
+        extraction: { debounceMs: 5, maxInputTokens: 100 },
+      }),
+    )
+
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', 'u'.repeat(350)),
+          message('m2', 'assistant', 'a'.repeat(350)),
+        ],
+      }),
+    )
+
+    await waitFor(() => harness.requests.length === 1, 'one extraction request')
+    const userText = harness.requests[0].messages[0].content[0].text ?? ''
+    // 100 tokens is up to 400 Latin characters; a 2x bound would cut this to 200.
+    assert.ok(userText.length > 200, `the collector kept ${userText.length} characters`)
+    assert.ok(userText.length <= 400, 'the collector never exceeds the 4x upper bound')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('a malformed model response logs a short, safe error', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness('{"memories": [ MODEL_MARKER_XYZ ]}')
+  try {
+    apply(
+      harness.ctx,
+      Config({
+        dataDir,
+        embedding: { enabled: false },
+        rerank: { enabled: false },
+        extraction: { debounceMs: 5 },
+      }),
+    )
+
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', 'We use pnpm here.'),
+          message('m2', 'assistant', 'Understood.'),
+        ],
+      }),
+    )
+
+    await waitFor(() => harness.warnings.length > 0, 'an extraction warning')
+    const logged = harness.warnings
+      .map((entry) => (Array.isArray(entry) ? entry.join(' ') : String(entry)))
+      .join('\n')
+    assert.match(logged, /invalid-json/, 'the log names the failure code')
+    assert.doesNotMatch(logged, /MODEL_MARK/, 'the log never quotes the model output')
+    assert.equal(memoryCount(dataDir), 0)
   } finally {
     harness.dispose()
   }

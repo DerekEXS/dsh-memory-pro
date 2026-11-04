@@ -24,8 +24,8 @@
 // Type-only side effect: pulls the `agent/turn-stopping` declaration into this
 // program so `src/index.ts` can register the handler against the real payload.
 import type {} from '@deepseek-ai/dsh-agent'
+import { MEMORY_CONTEXT_KIND } from './constants.ts'
 import { buildExtractionUserText, type ExtractionTurn } from './model/prompts.ts'
-import { MEMORY_CONTEXT_KIND } from './inject.ts'
 
 /** One finished turn, ready to be extracted. */
 export interface TurnPayload {
@@ -271,7 +271,10 @@ export function createTurnQueue(options: TurnQueueOptions): TurnQueue {
 export interface CollectedMessage {
   /** DSH message role; only `user` and `assistant` become extraction text. */
   role: string
-  /** Joined visible text of the message, without reasoning or tool blocks. */
+  /**
+   * Joined visible text of the message, without reasoning or tool blocks.
+   * Empty when a user turn carried only an image or a file.
+   */
   text: string
   /** Stable message id, used for provenance. */
   id?: string
@@ -346,15 +349,17 @@ function messageText(content: unknown): string {
 /**
  * Default message reader: flatten the agent's derived session history.
  *
- * Only user and assistant messages carry extractable content. Tool results are
- * dropped because they are often huge and describe what the assistant already
- * saw, and injected memory blocks are dropped because they are memories the
- * plugin wrote earlier — feeding them back would either duplicate themselves or
- * let one bad injection poison new extraction. Any unreadable session yields
- * `[]` instead of throwing into the turn boundary.
+ * Only user and assistant messages are returned. Tool results are dropped
+ * because they are often huge and describe what the assistant already saw, and
+ * injected memory blocks are dropped because they are memories the plugin wrote
+ * earlier — feeding them back would either duplicate themselves or let one bad
+ * injection poison new extraction. `text` may be empty: a user message carrying
+ * only an image or a file has no visible text, but the collector needs to see it
+ * to recognize that this turn has nothing to extract. Any unreadable session
+ * yields `[]` instead of throwing into the turn boundary.
  *
  * @param agent Live agent or structural test double.
- * @returns Visible messages in conversation order.
+ * @returns User and assistant messages in conversation order.
  */
 export function readAgentMessages(agent: unknown): CollectedMessage[] {
   try {
@@ -376,7 +381,6 @@ export function readAgentMessages(agent: unknown): CollectedMessage[] {
       if (role !== 'user' && role !== 'assistant') continue
       if (message.source?.kind === MEMORY_CONTEXT_KIND) continue
       const text = messageText(message.content).trim()
-      if (text === '') continue
       const id = nonEmptyString(message.id)
       messages.push(id === undefined ? { role, text } : { role, text, id })
     }
@@ -424,6 +428,12 @@ export function createTurnCollector(deps: TurnCollectorDeps): {
         }
       }
       if (start < 0) return
+
+      // A user turn that carried only an image or a file has no visible text:
+      // there is nothing to extract, and falling back to an earlier user message
+      // would re-extract the previous exchange under this turn's provenance.
+      const newestUser = messages[start]
+      if (typeof newestUser?.text !== 'string' || newestUser.text.trim() === '') return
 
       const turns: ExtractionTurn[] = []
       const messageIds: string[] = []

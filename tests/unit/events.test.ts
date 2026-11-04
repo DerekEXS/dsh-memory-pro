@@ -429,6 +429,61 @@ test('collector truncates the collected text to maxChars', () => {
   assert.ok(queue.pushes[0].text.length <= 25)
 })
 
+test('a text-less user turn is skipped and the next turn starts after it', () => {
+  const queue = recordingQueue()
+  const messages: unknown[] = [
+    message('user', 'first prompt', 'u1'),
+    message('assistant', 'answer one', 'a1'),
+    // An image-only turn: a real user message whose visible text is empty.
+    { id: 'u2', role: 'user', content: [{ type: 'image', attachment: 'sha256:abc' }] },
+    message('assistant', 'answer two', 'a2'),
+  ]
+  const agent = fakeAgent({ sessionId: 's1', messages })
+  const collector = createTurnCollector({
+    queue,
+    enabled: true,
+    minNewMessages: 2,
+    getMessages: readAgentMessages,
+  })
+
+  collector.handleTurnStopping({ agent, turn: 2 })
+  assert.equal(queue.pushes.length, 0, 'an image-only turn carries no text to extract')
+
+  messages.push(
+    message('user', 'next prompt', 'u3'),
+    message('assistant', 'next answer', 'a3'),
+  )
+  collector.handleTurnStopping({ agent, turn: 3 })
+
+  assert.equal(queue.pushes.length, 1)
+  assert.equal(queue.pushes[0].text, '[user] next prompt\n\n[assistant] next answer')
+  assert.deepEqual(
+    queue.pushes[0].messageIds,
+    ['u3', 'a3'],
+    'the previous exchange is not re-extracted under the text-less turn',
+  )
+})
+
+test('readAgentMessages keeps a text-less user message as the turn boundary', () => {
+  const agent = fakeAgent({
+    sessionId: 's1',
+    messages: [
+      message('user', 'first prompt', 'u1'),
+      message('assistant', 'answer one', 'a1'),
+      // An image-only user message: no visible text blocks.
+      { id: 'u2', role: 'user', content: [{ type: 'image', attachment: 'sha256:abc' }] },
+      message('assistant', 'answer two', 'a2'),
+    ],
+  })
+
+  assert.deepEqual(readAgentMessages(agent), [
+    { role: 'user', text: 'first prompt', id: 'u1' },
+    { role: 'assistant', text: 'answer one', id: 'a1' },
+    { role: 'user', text: '', id: 'u2' },
+    { role: 'assistant', text: 'answer two', id: 'a2' },
+  ])
+})
+
 test('readAgentMessages joins text blocks and skips injected and tool messages', () => {
   const agent = fakeAgent({
     sessionId: 's1',

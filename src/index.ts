@@ -260,15 +260,19 @@ function resolveExtractionRoute(
  * nothing else. The logger itself is treated as optional so a minimal host (or
  * a test context) cannot turn a degradation into an exception.
  *
+ * Only the error message is logged. An {@link ExtractionError} message is a
+ * stable code plus a short reason; its `detail` field may quote the model output
+ * and is deliberately never read here.
+ *
  * @param ctx Plugin context, whose `logger` may be absent.
  * @param message Credential-free description of what failed.
  * @param error Underlying failure; only its message is logged.
  */
 function warnExtraction(ctx: Context, message: string, error: unknown): void {
-  const detail = error instanceof Error ? error.message : String(error)
+  const reason = error instanceof Error ? error.message : String(error)
   try {
     const logger = (ctx as unknown as { logger?: { warn?: (text: string) => void } }).logger
-    logger?.warn?.(`${message}: ${detail}`)
+    logger?.warn?.(`${message}: ${reason}`)
   } catch {
     // Logging must never become the failure it reports.
   }
@@ -371,12 +375,14 @@ function persistCandidates(
         tags: candidate.tags,
         importance: candidate.importance,
         confidence: candidate.confidence,
-        // T10 owns dedupe/admission; the provenance range is what the review UI
-        // needs to jump back to the source messages. `grounding` stays on the
-        // candidate until an audit view exists for it.
+        // T10 owns dedupe/admission; the provenance carries what the review UI
+        // needs to jump back to the source messages. `grounding` is kept when the
+        // model quoted a source line, so an audit view can show the evidence
+        // without re-running extraction.
         provenance: {
           sessionId: payload.sessionId,
           messageIds: payload.messageIds,
+          ...(candidate.grounding === undefined ? {} : { grounding: candidate.grounding }),
         },
       })
     } catch (error) {
@@ -463,8 +469,10 @@ export function apply(ctx: Context, config: PluginConfig): void {
       enabled: true,
       minNewMessages: extraction.minNewMessages,
       // The extractor enforces the token budget; this only bounds the string
-      // the collector assembles before it reaches the model.
-      maxChars: Math.max(1, extraction.maxInputTokens * 2),
+      // the collector assembles before it reaches the model. Four UTF-16 code
+      // units per token is the Latin upper bound (CJK costs about one token per
+      // character), and the extractor trims whatever is still over budget.
+      maxChars: Math.max(1, extraction.maxInputTokens * 4),
       getMessages: readAgentMessages,
     })
 
