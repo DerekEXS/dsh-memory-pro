@@ -1,0 +1,208 @@
+/**
+ * Browser half of `dsh-memory-pro`.
+ *
+ * The DSH client module system serves one client entry per package and lazily
+ * materializes package-local chunks; a plain entry cannot synchronously require
+ * sibling files. The entry therefore:
+ *
+ * 1. loads the generated `client.pages.js` chunk (authored pages under
+ *    `client/pages/`, client copy from `client/locale/*.json`, wrapped by
+ *    `client/build-pages.mjs` with `require.async`);
+ * 2. mounts the `memory` Remote contribution so `ctx.remote.memory.*` exists,
+ *    using hand-built strict descriptors for the Host SRC service (no generated
+ *    artifact is shipped for a third-party plugin);
+ * 3. registers the Settings section and the sidebar page pair
+ *    (`sidebar.panellist` row + `main` panel keyed `memory`).
+ *
+ * All visible text flows through the client locale service under the `memory`
+ * namespace.
+ */
+window.__ModuleLoader__.load({
+  id: 'dsh-memory-pro',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+
+    /** Locale namespace of this plugin; also the Remote wire namespace. */
+    const NS = 'memory'
+    /** The sidebar row id, main panel key and panel slot all share this id. */
+    const PANEL_ID = 'memory'
+    /** Order of this plugin's surfaces among the host's rows. */
+    const PANEL_ORDER = 15
+    /** Package name used by the Remote contribution and by plugin surfaces. */
+    const PACKAGE = 'dsh-memory-pro'
+
+    /**
+     * Wire methods of the Host `memory` service.
+     *
+     * Every method declares `signal` as its final parameter, so the descriptor
+     * carries the cancellation slot. Parameter names and order mirror the Host
+     * implementation exactly: SRC dispatch derives its wire fields from the
+     * Host method signature.
+     */
+    const REMOTE_METHODS = [
+      { method: 'getSettings', parameters: [] },
+      { method: 'setSettings', parameters: ['patch'] },
+      { method: 'listMemories', parameters: ['input'] },
+      { method: 'getMemory', parameters: ['input'] },
+      { method: 'updateMemory', parameters: ['input'] },
+      { method: 'deleteMemory', parameters: ['input'] },
+      { method: 'searchMemories', parameters: ['input'] },
+      { method: 'stats', parameters: [] },
+    ]
+
+    /** A strict JSON codec for one wire field: the module table only mounts strict inputs. */
+    function strictCodec(typeSymbol) {
+      return { mode: 'strict', typeSymbol }
+    }
+
+    /** Build the consumer descriptor of one Host SRC method. */
+    function descriptorOf(spec) {
+      const endpoint = `${NS}/${spec.method}`
+      return {
+        id: `${PACKAGE}#${endpoint}`,
+        service: NS,
+        namespace: NS,
+        method: spec.method,
+        invocation: { kind: 'direct' },
+        parameters: spec.parameters.map((name) => ({
+          name,
+          wire: name,
+          source: 'json',
+          codec: strictCodec(`${PACKAGE}#${endpoint}:${name}`),
+        })),
+        cancellation: { parameter: 'signal' },
+        result: {
+          mode: 'strict',
+          typeSymbol: `${PACKAGE}#${endpoint}:result`,
+        },
+      }
+    }
+
+    /** The mountable contribution that installs `ctx.remote.memory`. */
+    const CONTRIBUTION = {
+      package: PACKAGE,
+      descriptors: REMOTE_METHODS.map(descriptorOf),
+    }
+
+    /**
+     * Mount the memory namespace once, unless a generated contribution already
+     * provides it. Mount failures are reported to the console and leave the
+     * pages with their localized "remote unavailable" message instead of
+     * preventing the settings page from opening.
+     *
+     * @returns a promise settled when the mount attempt finished.
+     */
+    async function mountMemoryNamespace(ctx) {
+      const remote = ctx.remote
+      if (remote === undefined || remote === null) return
+      if (remote.memory !== undefined && typeof remote.memory.getSettings === 'function') return
+      if (typeof remote.$mount !== 'function') return
+      try {
+        await remote.$mount(CONTRIBUTION)
+      } catch (error) {
+        // Keep the UI mountable; each page shows the localized failure inline.
+        console.error('[dsh-memory-pro] memory Remote namespace mount failed', error)
+      }
+    }
+
+    /** Sidebar glyph: an open book with a star, drawn in the host's icon size. */
+    function MemoryIcon(props) {
+      const size = props !== undefined && typeof props.size === 'number' ? props.size : 16
+      return h(
+        'svg',
+        {
+          width: size,
+          height: size,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.6,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': true,
+        },
+        h('path', { d: 'M12 4.2C9.9 3 7.5 2.5 5.2 2.9c-.6.1-1 .6-1 1.2v13.7c0 .6.4 1.1 1 1.2 2.3.4 4.7.9 6.8 2.1' }),
+        h('path', { d: 'M12 4.2c2.1-1.2 4.5-1.7 6.8-1.3.6.1 1 .6 1 1.2v13.7c0 .6-.4 1.1-1 1.2-2.3.4-4.7.9-6.8 2.1' }),
+        h('path', { d: 'M12 4.2v17.3' }),
+        h('path', { d: 'M15.4 8.2l.7 1.5 1.6.2-1.2 1.2.3 1.6-1.4-.8-1.4.8.3-1.6-1.2-1.2 1.6-.2z' }),
+      )
+    }
+
+    /**
+     * Register the plugin surfaces. The page chunk is awaited first so both
+     * components exist before a slot can render them.
+     *
+     * @param ctx browser plugin context providing `slots`, `locale` and `remote`.
+     */
+    async function apply(ctx) {
+      const pages = await require.async('./client.pages.js')
+
+      ctx.effect(() => ctx.locale.register(NS, pages.locale), 'dsh-memory-pro: locale')
+      const t = ctx.locale.bind(NS)
+
+      // Start the namespace mount but do not block surface registration: a
+      // failed mount still leaves Settings → Memory reachable with an inline
+      // error, and each page awaits `ready` before its first Remote call.
+      const ready = mountMemoryNamespace(ctx)
+      /** Props injected into every page component. */
+      const face = () => ({ t, remote: ctx.remote, ready })
+
+      ctx.effect(
+        () =>
+          ctx.slots.inject('settings.section', () =>
+            ctx.slots.register(
+              {
+                name: 'settings.section',
+                id: PANEL_ID,
+                order: PANEL_ORDER,
+                locale: NS,
+                label: () => t('settingsTitle'),
+                inject: face,
+              },
+              pages.settings.SettingsPage,
+            ),
+          ),
+        'dsh-memory-pro: settings section',
+      )
+
+      ctx.effect(
+        () =>
+          ctx.slots.inject('main', () =>
+            ctx.slots.register(
+              {
+                name: 'main',
+                key: PANEL_ID,
+                locale: NS,
+                inject: face,
+              },
+              pages.memories.MemoriesPage,
+            ),
+          ),
+        'dsh-memory-pro: memory browser panel',
+      )
+
+      ctx.effect(
+        () =>
+          ctx.slots.inject('sidebar.panellist', () =>
+            ctx.slots.register(
+              {
+                name: 'sidebar.panellist',
+                id: PANEL_ID,
+                order: PANEL_ORDER,
+                locale: NS,
+                label: () => t('title'),
+              },
+              MemoryIcon,
+            ),
+          ),
+        'dsh-memory-pro: sidebar row',
+      )
+    }
+
+    return {
+      inject: ['slots', 'locale', 'remote'],
+      apply,
+    }
+  },
+})

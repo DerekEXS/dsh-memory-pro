@@ -1,0 +1,514 @@
+/**
+ * Memory browser page: search, filters, paging, detail, edit and delete.
+ *
+ * The page talks only to the `memory` Remote namespace. Browsing never records
+ * a hit (search/list are read-only); editing rebuilds the FTS source text and
+ * reports when the embedding became stale; deleting asks for a second
+ * confirmation and appends an audit row on the Host.
+ *
+ * The page is a page module wrapped into the package-local `client.pages.js`
+ * chunk by `client/build-pages.mjs`; see `client/pages/shared.js` for the loader
+ * contract.
+ */
+const React = require('react')
+const {
+  h,
+  styles,
+  formatTime,
+  formatScore,
+  formatCount,
+  callRemote,
+  useRemoteCall,
+  ErrorBox,
+  Loading,
+  Button,
+  Field,
+  TextInput,
+  NumberInput,
+  Select,
+  Badge,
+  DataTable,
+  Pagination,
+  Modal,
+  jsonText,
+} = require('./shared.js')
+
+/** Memory kinds accepted by the Host, used by the filter and the editor. */
+const KINDS = ['fact', 'preference', 'decision', 'event', 'lesson', 'pattern', 'profile', 'project_index']
+
+/** Locale keys of the kind labels. */
+const KIND_LABEL = {
+  fact: 'kindFact',
+  preference: 'kindPreference',
+  decision: 'kindDecision',
+  event: 'kindEvent',
+  lesson: 'kindLesson',
+  pattern: 'kindPattern',
+  profile: 'kindProfile',
+  project_index: 'kindProjectIndex',
+}
+
+/** Locale keys of the scope labels. */
+const SCOPE_LABEL = { global: 'scopeGlobal', user: 'scopeUser', project: 'scopeProject' }
+
+/** Locale keys of the status labels. */
+const STATUS_LABEL = { active: 'statusActive', archived: 'statusArchived' }
+
+/** Locale keys of the hit kinds. */
+const HIT_LABEL = { inject: 'hitInject', tool: 'hitTool', manual: 'hitManual' }
+
+/** Join a tag list for one text input. */
+function tagsText(tags) {
+  return (tags || []).join(', ')
+}
+
+/** Parse a comma-separated tag input. */
+function parseTags(text) {
+  return String(text === undefined || text === null ? '' : text)
+    .split(',')
+    .map((tag) => tag.trim())
+    .filter((tag) => tag !== '')
+}
+
+/** Label a filter value through the locale with a raw fallback. */
+function labelled(t, table, value) {
+  const key = table[value]
+  return key === undefined ? value : t(key)
+}
+
+/** Display an optional value. */
+function orNone(t, value) {
+  return value === undefined || value === null || value === '' ? t('none') : String(value)
+}
+
+/**
+ * Detail dialog of one memory: full text, provenance, hits, edit and delete.
+ */
+function MemoryDetail(props) {
+  const t = props.t
+  const remote = props.remote
+  const ready = props.ready
+  const id = props.id
+  const call = React.useCallback(
+    () => callRemote(remote, ready, 'getMemory', [{ id }], t),
+    [remote, ready, t, id],
+  )
+  const { data, error, loading, reload } = useRemoteCall(call, [id])
+  const [editing, setEditing] = React.useState(false)
+  const [draft, setDraft] = React.useState(null)
+  const [saving, setSaving] = React.useState(false)
+  const [failure, setFailure] = React.useState(null)
+  const [notice, setNotice] = React.useState(null)
+  const [confirming, setConfirming] = React.useState(false)
+  const [deleting, setDeleting] = React.useState(false)
+
+  React.useEffect(() => {
+    if (data === undefined) return
+    setDraft({
+      l0: data.l0,
+      l1: data.l1,
+      l2: data.l2 === null ? '' : data.l2,
+      tags: tagsText(data.tags),
+      importance: data.importance,
+      kind: data.kind,
+    })
+    setEditing(false)
+  }, [data])
+
+  const startEdit = () => {
+    setNotice(null)
+    setFailure(null)
+    setEditing(true)
+  }
+  const cancelEdit = () => {
+    setEditing(false)
+    setFailure(null)
+  }
+  const onSave = async () => {
+    if (draft === null || data === undefined) return
+    if (typeof draft.importance !== 'number' || !Number.isFinite(draft.importance)) {
+      setFailure(new Error(t('invalidImportance')))
+      return
+    }
+    setSaving(true)
+    setFailure(null)
+    setNotice(null)
+    try {
+      // Send only the fields the user actually changed: an untouched content
+      // field must not invalidate a healthy embedding.
+      const patch = { id }
+      if (draft.l0 !== data.l0) patch.l0 = draft.l0
+      if (draft.l1 !== data.l1) patch.l1 = draft.l1
+      const fullText = draft.l2 === '' ? null : draft.l2
+      if (fullText !== data.l2) patch.l2 = fullText
+      if (parseTags(draft.tags).join(',') !== (data.tags || []).join(',')) patch.tags = parseTags(draft.tags)
+      if (draft.importance !== data.importance) patch.importance = draft.importance
+      if (draft.kind !== data.kind) patch.kind = draft.kind
+      const outcome = await callRemote(remote, ready, 'updateMemory', [patch], t)
+      setNotice(outcome.vectorStale ? t('vectorStaleNotice') : t('memorySaved'))
+      setEditing(false)
+      reload()
+      props.onChanged()
+    } catch (saveFailure) {
+      setFailure(saveFailure)
+    } finally {
+      setSaving(false)
+    }
+  }
+  const onDelete = async () => {
+    setDeleting(true)
+    setFailure(null)
+    try {
+      await callRemote(remote, ready, 'deleteMemory', [{ id }], t)
+      props.onChanged()
+      props.onClose()
+    } catch (deleteFailure) {
+      setFailure(deleteFailure)
+      setDeleting(false)
+    }
+  }
+  const patch = (field, value) => setDraft(Object.assign({}, draft, { [field]: value }))
+
+  const footer = h(
+    React.Fragment,
+    null,
+    confirming
+      ? h(Button, {
+          label: deleting ? t('deleting') : t('confirmDelete'),
+          variant: 'danger',
+          disabled: deleting,
+          onClick: onDelete,
+        })
+      : null,
+    confirming
+      ? h(Button, { label: t('cancel'), disabled: deleting, onClick: () => setConfirming(false) })
+      : null,
+    !confirming && editing
+      ? h(Button, { label: saving ? t('saving') : t('save'), variant: 'primary', disabled: saving, onClick: onSave })
+      : null,
+    !confirming && editing ? h(Button, { label: t('cancel'), disabled: saving, onClick: cancelEdit }) : null,
+    !confirming && !editing ? h(Button, { label: t('edit'), variant: 'primary', onClick: startEdit }) : null,
+    !confirming && !editing
+      ? h(Button, { label: t('delete'), variant: 'danger', onClick: () => setConfirming(true) })
+      : null,
+    h(Button, { label: t('close'), onClick: props.onClose }),
+  )
+
+  let body
+  if (loading) body = h(Loading, { t })
+  else if (error !== undefined) body = h(ErrorBox, { t, error, onRetry: reload })
+  else if (data === undefined) body = h(Loading, { t })
+  else if (editing && draft !== null) {
+    body = h(
+      React.Fragment,
+      null,
+      h(Field, { label: t('l0Label') }, h(TextInput, { value: draft.l0, onChange: (next) => patch('l0', next) })),
+      h(Field, { label: t('l1Label') }, h('textarea', {
+        style: styles.textarea,
+        value: draft.l1,
+        onChange: (event) => patch('l1', event.target.value),
+      })),
+      h(Field, { label: t('l2Label') }, h('textarea', {
+        style: styles.textarea,
+        value: draft.l2,
+        onChange: (event) => patch('l2', event.target.value),
+      })),
+      h(
+        'div',
+        { style: styles.grid },
+        h(Field, { label: t('tagsLabel'), hint: t('tagsHint') }, h(TextInput, {
+          value: draft.tags,
+          onChange: (next) => patch('tags', next),
+        })),
+        h(Field, { label: t('importanceLabel') }, h(NumberInput, {
+          value: draft.importance,
+          min: 0,
+          max: 1,
+          step: 0.05,
+          onChange: (next) => patch('importance', next === null ? 0 : next),
+        })),
+        h(Field, { label: t('kindLabel') }, h(Select, {
+          value: draft.kind,
+          options: KINDS.map((kind) => ({ value: kind, label: t(KIND_LABEL[kind]) })),
+          onChange: (next) => patch('kind', next),
+        })),
+      ),
+    )
+  } else {
+    body = h(
+      React.Fragment,
+      null,
+      h(
+        'div',
+        { style: styles.kv },
+        h('span', { style: styles.muted }, t('l0Label')),
+        h('span', null, data.l0),
+        h('span', { style: styles.muted }, t('l1Label')),
+        h('span', { style: { whiteSpace: 'pre-wrap' } }, data.l1),
+        h('span', { style: styles.muted }, t('l2Label')),
+        h('span', { style: { whiteSpace: 'pre-wrap' } }, orNone(t, data.l2)),
+        h('span', { style: styles.muted }, t('tagsLabel')),
+        h('span', null, data.tags.length === 0 ? t('none') : data.tags.join(', ')),
+        h('span', { style: styles.muted }, t('provenanceLabel')),
+        h('span', null, h('pre', { style: styles.pre }, jsonText(data.provenance))),
+        h('span', { style: styles.muted }, t('kindLabel')),
+        h('span', null, labelled(t, KIND_LABEL, data.kind)),
+        h('span', { style: styles.muted }, t('tierLabel')),
+        h('span', null, `L${data.tier}`),
+        h('span', { style: styles.muted }, t('scopeLabel')),
+        h('span', null, labelled(t, SCOPE_LABEL, data.scope)),
+        h('span', { style: styles.muted }, t('statusLabel')),
+        h('span', null, labelled(t, STATUS_LABEL, data.status)),
+        h('span', { style: styles.muted }, t('importanceLabel')),
+        h('span', null, formatScore(data.importance)),
+        h('span', { style: styles.muted }, t('projectKeyLabel')),
+        h('span', null, orNone(t, data.projectKey)),
+        h('span', { style: styles.muted }, t('createdAt')),
+        h('span', null, formatTime(data.createdAt, t('none'))),
+        h('span', { style: styles.muted }, t('updatedAt')),
+        h('span', null, formatTime(data.updatedAt, t('none'))),
+        h('span', { style: styles.muted }, t('embeddingLabel')),
+        h(
+          'span',
+          null,
+          data.hasVector ? `${t('vectorReady')} (${orNone(t, data.embeddingSignature)})` : t('vectorMissing'),
+        ),
+      ),
+      h('h4', { style: styles.sectionTitle }, `${t('hitsLabel')} (${formatCount(data.hitCount)})`),
+      data.recentHits.length === 0
+        ? h('p', { style: styles.hint }, t('noHits'))
+        : h(
+            'div',
+            { style: styles.scrollList },
+            data.recentHits.map((hit, index) =>
+              h(
+                'div',
+                { key: `${hit.at}-${index}`, style: styles.toolbar },
+                h(Badge, null, labelled(t, HIT_LABEL, hit.kind)),
+                h('span', { style: styles.muted }, formatTime(hit.at, t('none'))),
+              ),
+            ),
+          ),
+    )
+  }
+
+  return h(
+    Modal,
+    {
+      title: t('detailTitle'),
+      onClose: props.onClose,
+      footer,
+      headActions: h('span', { style: styles.muted }, data === undefined ? '' : data.id),
+    },
+    confirming
+      ? h('div', { style: styles.warning }, t('confirmDeleteHint'))
+      : null,
+    failure === null ? null : h(ErrorBox, { t, error: failure }),
+    notice === null ? null : h('div', { style: styles.notice }, notice),
+    body,
+  )
+}
+
+/** Build the Host filter input from the page state. */
+function listInputOf(query, filters, limit, offset) {
+  const input = { status: filters.status === '' ? 'active' : filters.status, limit, offset }
+  if (query !== '') input.query = query
+  if (filters.scope !== '') input.scope = filters.scope
+  if (filters.tier !== '') input.tier = Number(filters.tier)
+  if (filters.kind !== '') input.kind = filters.kind
+  return input
+}
+
+/**
+ * Memory browser page: rendered as the sidebar route's main panel.
+ */
+function MemoriesPage(props) {
+  const t = props.t
+  const remote = props.remote
+  const ready = props.ready
+  const [queryDraft, setQueryDraft] = React.useState('')
+  const [query, setQuery] = React.useState('')
+  const [filters, setFilters] = React.useState({ scope: '', tier: '', kind: '', status: 'active' })
+  const [limit, setLimit] = React.useState(20)
+  const [offset, setOffset] = React.useState(0)
+  const [selectedId, setSelectedId] = React.useState(null)
+
+  const call = React.useCallback(
+    () => callRemote(remote, ready, 'listMemories', [listInputOf(query, filters, limit, offset)], t),
+    [remote, ready, t, query, filters.scope, filters.tier, filters.kind, filters.status, limit, offset],
+  )
+  const dependencies = [query, filters.scope, filters.tier, filters.kind, filters.status, limit, offset]
+  const { data, error, loading, reload } = useRemoteCall(call, dependencies)
+  const statsCall = React.useCallback(
+    () => callRemote(remote, ready, 'stats', [], t),
+    [remote, ready, t],
+  )
+  const stats = useRemoteCall(statsCall, [])
+
+  const setFilter = (key, value) => {
+    setFilters(Object.assign({}, filters, { [key]: value }))
+    setOffset(0)
+  }
+  const submitSearch = () => {
+    setQuery(queryDraft.trim())
+    setOffset(0)
+  }
+  const resetAll = () => {
+    setQueryDraft('')
+    setQuery('')
+    setFilters({ scope: '', tier: '', kind: '', status: 'active' })
+    setLimit(20)
+    setOffset(0)
+  }
+  const refresh = () => {
+    reload()
+    stats.reload()
+  }
+
+  const columns = [
+    {
+      key: 'l0',
+      label: t('colMemory'),
+      render: (row) => h('div', null, row.l0, row.pinned ? h(Badge, { tone: 'on' }, t('pinned')) : null),
+    },
+    { key: 'tier', label: t('colTier'), render: (row) => `L${row.tier}` },
+    { key: 'scope', label: t('colScope'), render: (row) => labelled(t, SCOPE_LABEL, row.scope) },
+    { key: 'kind', label: t('colKind'), render: (row) => labelled(t, KIND_LABEL, row.kind) },
+    { key: 'importance', label: t('colImportance'), render: (row) => formatScore(row.importance) },
+    { key: 'status', label: t('colStatus'), render: (row) => labelled(t, STATUS_LABEL, row.status) },
+    { key: 'updatedAt', label: t('colUpdated'), render: (row) => formatTime(row.updatedAt, t('none')) },
+  ]
+
+  return h(
+    'div',
+    { style: styles.page },
+    h('h1', { style: styles.pageTitle }, t('memoriesTitle')),
+    h('p', { style: styles.pageLead }, t('listIntro')),
+
+    h(
+      'div',
+      { style: styles.toolbar },
+      h('input', {
+        type: 'search',
+        style: Object.assign({}, styles.input, { minWidth: 240, flex: '1 1 260px' }),
+        placeholder: t('searchPlaceholder'),
+        value: queryDraft,
+        onChange: (event) => setQueryDraft(event.target.value),
+        onKeyDown: (event) => {
+          if (event.key === 'Enter') submitSearch()
+        },
+      }),
+      h(Button, { label: t('search'), variant: 'primary', onClick: submitSearch }),
+      h(
+        Select,
+        {
+          value: filters.scope,
+          options: [{ value: '', label: t('allScopes') }].concat(
+            Object.keys(SCOPE_LABEL).map((value) => ({ value, label: t(SCOPE_LABEL[value]) })),
+          ),
+          onChange: (value) => setFilter('scope', value),
+        },
+      ),
+      h(Select, {
+        value: filters.tier,
+        options: [{ value: '', label: t('allTiers') }].concat(
+          ['1', '2', '3'].map((value) => ({ value, label: `L${value}` })),
+        ),
+        onChange: (value) => setFilter('tier', value),
+      }),
+      h(Select, {
+        value: filters.kind,
+        options: [{ value: '', label: t('allKinds') }].concat(
+          KINDS.map((value) => ({ value, label: t(KIND_LABEL[value]) })),
+        ),
+        onChange: (value) => setFilter('kind', value),
+      }),
+      h(Select, {
+        value: filters.status,
+        options: [
+          { value: 'active', label: t('statusActive') },
+          { value: 'archived', label: t('statusArchived') },
+          { value: 'all', label: t('statusAll') },
+        ],
+        onChange: (value) => setFilter('status', value),
+      }),
+      h(Button, { label: t('reset'), onClick: resetAll }),
+      h(Button, { label: t('refresh'), onClick: refresh }),
+    ),
+
+    stats.data === undefined
+      ? null
+      : h(
+          'div',
+          { style: styles.toolbar },
+          h('span', { style: styles.muted }, `${t('totalLabel')}: ${formatCount(stats.data.total)}`),
+          h('span', { style: styles.muted }, `${t('vaultEntriesLabel')}: ${formatCount(stats.data.vaultEntries)}`),
+          h(
+            'span',
+            { style: styles.muted },
+            `${t('lastDreamLabel')}: ${
+              stats.data.lastDream === null
+                ? t('none')
+                : `${formatTime(stats.data.lastDream.at, t('none'))} · ${stats.data.lastDream.trigger} · ${
+                    stats.data.lastDream.ok ? t('yes') : t('no')
+                  }`
+            }`,
+          ),
+        ),
+
+    error !== undefined
+      ? h(ErrorBox, { t, error, onRetry: reload })
+      : loading
+        ? h(Loading, { t })
+        : h(
+            React.Fragment,
+            null,
+            h(DataTable, {
+              columns,
+              rows: data === undefined ? [] : data.items,
+              rowKey: (row) => row.id,
+              emptyLabel: t('emptyList'),
+              onRowClick: (row) => setSelectedId(row.id),
+            }),
+            h(
+              'div',
+              { style: styles.toolbar },
+              h(
+                Select,
+                {
+                  value: String(limit),
+                  options: ['10', '20', '50', '100'].map((value) => ({
+                    value,
+                    label: `${value} / ${t('page')}`,
+                  })),
+                  onChange: (value) => {
+                    setLimit(Number(value))
+                    setOffset(0)
+                  },
+                },
+              ),
+              h('span', { style: styles.toolbarSpacer }),
+              h(Pagination, {
+                t,
+                total: data === undefined ? 0 : data.total,
+                limit,
+                offset,
+                onChange: setOffset,
+              }),
+            ),
+          ),
+
+    selectedId === null
+      ? null
+      : h(MemoryDetail, {
+          t,
+          remote,
+          ready,
+          id: selectedId,
+          onClose: () => setSelectedId(null),
+          onChanged: refresh,
+        }),
+  )
+}
+
+module.exports = { MemoriesPage }

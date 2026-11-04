@@ -7,6 +7,7 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { DatabaseSync } from 'node:sqlite'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { PluginConfig } from './config.ts'
 import type { DreamStats } from './dream/mechanical.ts'
@@ -58,12 +59,13 @@ import {
 } from './store/memories.ts'
 import { countVaultEntries } from './store/vault.ts'
 import { registerMemoryTools, type VaultToolsOptions } from './tools.ts'
+import { createMemoryRemote, type VaultStatusView } from './remote.ts'
 import { applyRevivals } from './tiers.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets, replaceSecrets, scanSecrets, type AutoCaptureHook } from './util/redact.ts'
 import { nowMs } from './util/time.ts'
 import type { ScryptParams } from './vault/crypto.ts'
-import { createVault, type Vault, type VaultConfig } from './vault/keyguard.ts'
+import { createVault, VAULT_KEY_FILE, type Vault, type VaultConfig } from './vault/keyguard.ts'
 import { createAutoCapture, type VaultApproval, type VaultRuntime } from './vault/use.ts'
 
 /** Plugin name shown by the Harness. */
@@ -1231,6 +1233,47 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         ...(deps.vaultScrypt === undefined ? {} : { scrypt: deps.vaultScrypt }),
       }
     : { runtime: null }
+
+  /**
+   * Public vault state for the Host Remote settings view (T16).
+   *
+   * Only status flags and the protector kind travel: no key material, no
+   * passphrase, no key-file path. A status read never instantiates the keyguard,
+   * so opening Settings cannot create a key file; `initialized` is read from the
+   * key file itself and `unlocked` from an already-created instance (or the
+   * injected runtime).
+   */
+  const vaultStatus = (): VaultStatusView => {
+    if (!vaultEnabled) return { enabled: false, initialized: false, unlocked: false }
+    const initialized = existsSync(join(dataDir, VAULT_KEY_FILE))
+    const unlocked =
+      deps.vaultRuntime === undefined
+        ? keyguardVault?.isUnlocked() === true
+        : deps.vaultRuntime.isUnlocked()
+    const protectorKind = keyguardVault?.protectorKind
+    const degradation = keyguardVault?.degradation
+    return {
+      enabled: true,
+      initialized,
+      unlocked,
+      ...(protectorKind === undefined ? {} : { protectorKind }),
+      ...(degradation === undefined ? {} : { degradation: { ...degradation } }),
+    }
+  }
+
+  // Host Remote surface of the client UI (T16): the `memory` namespace backs the
+  // settings page and the memory browser. Structural test contexts implement only
+  // the services a test uses and have no Cordis service registry, so the service
+  // is mounted only where a real context can register it.
+  const serviceHost = ctx as unknown as { reflect?: { provide?: unknown } }
+  if (typeof serviceHost.reflect?.provide === 'function') {
+    ctx.effect(() => {
+      createMemoryRemote(ctx, { db, config, vaultStatus })
+      // The service registration belongs to this plugin fiber; Cordis removes it
+      // when the fiber unloads. The effect states (and owns) that lifetime.
+      return () => {}
+    }, 'dsh-memory-pro: memory remote')
+  }
 
   // Project knowledge index (T13, design §10/§19.1-7). Root registration,
   // background refresh and block rendering live beside the injector because both
