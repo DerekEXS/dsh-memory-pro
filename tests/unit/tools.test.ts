@@ -273,6 +273,14 @@ test('apply registers all memory tools against a real database', async () => {
       'memory_search',
       'memory_stats',
       'memory_unpin',
+      'vault_add',
+      'vault_delete',
+      'vault_export',
+      'vault_import',
+      'vault_list',
+      'vault_reveal',
+      'vault_rotate',
+      'vault_use',
     ])
 
     const save = harness.registered.get('memory_save')!

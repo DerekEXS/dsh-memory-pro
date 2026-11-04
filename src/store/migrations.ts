@@ -4,7 +4,7 @@ import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 5
+export const SCHEMA_VERSION = 6
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -283,12 +283,48 @@ SELECT id, COALESCE(label, ''), ciphertext, nonce, tag, created_at,
   db.exec(`DROP TABLE ${legacy}`)
 }
 
+/**
+ * Schema v6: vault entry metadata for automatic capture (design §11.5, T15).
+ *
+ * - `fingerprint`: keyed HMAC of the secret (never the secret), so the same
+ *   credential detected twice reuses one entry and `vault_add`/auto-capture
+ *   agree on identity. `NULL` for rows written before this build.
+ * - `allowlist`: JSON array of hosts `vault_use` may target. A `NULL` or corrupt
+ *   value is read as the empty list, which refuses every host.
+ * - `auto`: `1` for entries captured automatically from a conversation, so the
+ *   UI can present them for review and the audit trail can tell them apart.
+ *
+ * Every step is guarded by the current column set, so re-running the migration
+ * (for example after an older build relabelled `meta.schema_version`) changes
+ * nothing and keeps existing v5 rows.
+ */
+function upgradeVaultEntriesV6(db: DatabaseSync): void {
+  const columns = tableColumns(db, 'vault_entries')
+  if (columns.length === 0) {
+    // A database labelled v5 without the table is inconsistent; create the final
+    // shape rather than failing the upgrade (the same tolerance v5 offers).
+    db.exec(V5_DDL)
+  }
+  const existing = new Set(tableColumns(db, 'vault_entries'))
+  if (!existing.has('fingerprint')) {
+    db.exec('ALTER TABLE vault_entries ADD COLUMN fingerprint TEXT')
+  }
+  if (!existing.has('allowlist')) {
+    db.exec('ALTER TABLE vault_entries ADD COLUMN allowlist TEXT')
+  }
+  if (!existing.has('auto')) {
+    db.exec('ALTER TABLE vault_entries ADD COLUMN auto INTEGER NOT NULL DEFAULT 0')
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_vault_entries_fingerprint ON vault_entries(fingerprint)')
+}
+
 const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   1: V1_DDL,
   2: V2_DDL,
   3: V3_DDL,
   4: normalizeProjectKeysV4,
   5: upgradeVaultEntriesV5,
+  6: upgradeVaultEntriesV6,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {

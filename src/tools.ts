@@ -17,6 +17,34 @@ import { pinMemory, unpinMemory } from './tiers.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets } from './util/redact.ts'
 import { nowMs } from './util/time.ts'
+import {
+  addVaultEntry,
+  deleteVaultEntry,
+  getVaultEntry,
+  listVaultEntries,
+  updateVaultEntry,
+  type VaultRow,
+} from './store/vault.ts'
+import { VaultCryptoError, type ScryptParams } from './vault/crypto.ts'
+import { assertEntrySize, VaultError } from './vault/keyguard.ts'
+import { makePlaceholder } from './vault/placeholders.ts'
+import {
+  VaultApprovalError,
+  VaultEntryError,
+  VaultExportError,
+  VaultUseError,
+  exportVault,
+  fingerprintVaultSecret,
+  httpVaultUse,
+  importVault,
+  newVaultId,
+  revealVaultEntry,
+  vaultAuditSink,
+  vaultEntryAad,
+  type VaultApproval,
+  type VaultAuditSink,
+  type VaultRuntime,
+} from './vault/use.ts'
 
 const SAVE_PARAMETERS = {
   type: 'object',
@@ -282,6 +310,24 @@ export interface MemoryToolsOptions {
   search?: MemorySearchService
   /** Provider configuration snapshot for `memory_stats`. */
   providers?: MemoryToolProviders
+  /** Vault collaborators; omitted means the vault tools are not registered. */
+  vault?: VaultToolsOptions
+}
+
+/** Collaborators of the eight vault tools (T15). */
+export interface VaultToolsOptions {
+  /** Unlocked runtime, or `null` when the vault feature is disabled. */
+  runtime: VaultRuntime | null
+  /** DSH approval service for `vault_reveal`; absent fails closed. */
+  approval?: VaultApproval
+  /** Fetch implementation for `vault_use`; tests inject a fake. */
+  fetchImpl?: typeof fetch
+  /** Clock override. */
+  now?: () => number
+  /** Audit sink override; defaults to `audit_log` with `actor='vault'`. */
+  audit?: VaultAuditSink
+  /** Test-only scrypt cost override for export/import. */
+  scrypt?: Pick<ScryptParams, 'N' | 'r' | 'p'>
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -542,9 +588,572 @@ function text(value: unknown): Array<{ type: 'text'; text: string }> {
   return [{ type: 'text', text: rendered ?? String(value ?? '') }]
 }
 
+// ---------------------------------------------------------------------------
+// Vault tools (T15)
+// ---------------------------------------------------------------------------
+
+/** JSON shape every vault tool returns on failure. */
+const VAULT_ERROR_OUTPUT: JsonSchemaNode = {
+  type: 'object',
+  properties: {
+    ok: { type: 'boolean', enum: [false] },
+    error: { type: 'string', description: 'Machine-readable failure code.' },
+  },
+  required: ['ok', 'error'],
+  additionalProperties: false,
+}
+
 /**
- * Build the memory tools against one database connection.
+ * Build the object-rooted output schema of one vault tool.
  *
+ * Every vault tool has exactly two shapes: a success object with `ok: true` and
+ * its own fields, or `{ok: false, error}` — a failure is data, never a throw.
+ *
+ * @param properties Extra success fields.
+ * @param required Required success fields.
+ * @returns A `oneOf` schema accepted by the tool registry.
+ */
+function vaultOutputSchema(
+  properties: Record<string, JsonSchemaNode>,
+  required: readonly string[],
+): JsonSchemaNode {
+  return {
+    oneOf: [
+      {
+        type: 'object',
+        properties: { ok: { type: 'boolean', enum: [true] }, ...properties },
+        required: ['ok', ...required],
+        additionalProperties: false,
+      },
+      VAULT_ERROR_OUTPUT,
+    ],
+  }
+}
+
+const VAULT_ID_PARAMETERS = {
+  type: 'object',
+  properties: { id: { type: 'string', description: 'Vault entry id.' } },
+  required: ['id'],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
+const VAULT_ADD_PARAMETERS = {
+  type: 'object',
+  properties: {
+    label: { type: 'string', description: 'User-visible name of the secret.' },
+    secret: {
+      type: 'string',
+      description:
+        'The secret to encrypt. It is never returned in a tool result, model context or log.',
+    },
+    meta: {
+      type: 'object',
+      description: 'Small JSON provenance object; never put the secret itself here.',
+    },
+    allowlist: {
+      type: 'array',
+      items: { type: 'string' },
+      description:
+        'Hosts (host or host:port) vault_use may target. Empty refuses every host.',
+    },
+  },
+  required: ['label', 'secret'],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
+const VAULT_LIST_OUTPUT = vaultOutputSchema(
+  {
+    entries: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          name: { type: 'string' },
+          allowlist: { type: 'array', items: { type: 'string' } },
+          auto: { type: 'boolean' },
+          meta: { description: 'Provenance metadata, or null.' },
+          uses: { type: 'integer' },
+          createdAt: { type: 'integer' },
+          updatedAt: { type: 'integer' },
+          lastUsedAt: {
+            description: 'Unix epoch milliseconds of the last use, or null.',
+          },
+        },
+        required: ['id', 'name', 'allowlist', 'auto', 'meta', 'uses', 'createdAt', 'updatedAt'],
+        additionalProperties: false,
+      },
+    },
+  },
+  ['entries'],
+)
+
+const VAULT_ADD_OUTPUT = vaultOutputSchema(
+  {
+    id: { type: 'string', description: 'New entry id.' },
+    placeholder: {
+      type: 'string',
+      description: 'Placeholder that references the entry, `{{vault:<id>}}`.',
+    },
+  },
+  ['id', 'placeholder'],
+)
+
+const VAULT_ROTATE_OUTPUT = vaultOutputSchema(
+  {
+    id: { type: 'string' },
+    placeholder: { type: 'string' },
+  },
+  ['id', 'placeholder'],
+)
+
+const VAULT_DELETE_OUTPUT = vaultOutputSchema(
+  {
+    id: { type: 'string' },
+    deleted: { type: 'boolean', description: 'Whether the entry existed and was removed.' },
+  },
+  ['id', 'deleted'],
+)
+
+const VAULT_USE_PARAMETERS = {
+  type: 'object',
+  properties: {
+    id: { type: 'string', description: 'Vault entry holding the secret.' },
+    url: {
+      type: 'string',
+      description: 'Absolute http(s) URL; `{{secret}}` is substituted after the allowlist check.',
+    },
+    method: {
+      type: 'string',
+      enum: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'],
+      description: 'HTTP method; defaults to GET.',
+    },
+    headers: {
+      type: 'object',
+      description: 'Extra request headers; `{{secret}}` is substituted in values.',
+    },
+  },
+  required: ['id', 'url'],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
+const VAULT_USE_OUTPUT = vaultOutputSchema(
+  {
+    status: { type: 'integer', description: 'HTTP status code.' },
+    host: { type: 'string' },
+    contentType: { type: 'string' },
+    bodyExcerpt: {
+      type: 'string',
+      description: 'At most 64 KiB of the response body, with the secret redacted.',
+    },
+    truncated: { type: 'boolean' },
+  },
+  ['status', 'host', 'bodyExcerpt', 'truncated'],
+)
+
+const VAULT_REVEAL_OUTPUT = vaultOutputSchema(
+  { secret: { type: 'string', description: 'The plaintext secret, after user approval.' } },
+  ['secret'],
+)
+
+const VAULT_EXPORT_PARAMETERS = {
+  type: 'object',
+  properties: {
+    passphrase: {
+      type: 'string',
+      description: 'New passphrase protecting the exported blob; required to import it later.',
+    },
+  },
+  required: ['passphrase'],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
+const VAULT_EXPORT_OUTPUT = vaultOutputSchema(
+  {
+    blob: { type: 'string', description: 'Base64 AES-256-GCM export envelope, no plaintext.' },
+    entries: { type: 'integer', description: 'Number of exported entries.' },
+  },
+  ['blob', 'entries'],
+)
+
+const VAULT_IMPORT_PARAMETERS = {
+  type: 'object',
+  properties: {
+    blob: { type: 'string', description: 'Base64 blob produced by vault_export.' },
+    passphrase: { type: 'string', description: 'Passphrase the blob was exported with.' },
+  },
+  required: ['blob', 'passphrase'],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
+const VAULT_IMPORT_OUTPUT = vaultOutputSchema(
+  {
+    imported: { type: 'integer' },
+    skipped: { type: 'integer', description: 'Entries already present by id or fingerprint.' },
+  },
+  ['imported', 'skipped'],
+)
+
+/** Parse tool arguments into an object, rejecting anything else. */
+function vaultArgs(args: unknown): Record<string, unknown> {
+  if (!isRecord(args)) throw new VaultEntryError('invalid-argument')
+  return args
+}
+
+function vaultStringArg(args: Record<string, unknown>, key: string): string {
+  const value = args[key]
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new VaultEntryError('invalid-argument')
+  }
+  return value
+}
+
+function vaultOptionalStringArg(args: Record<string, unknown>, key: string): string | undefined {
+  const value = args[key]
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new VaultEntryError('invalid-argument')
+  }
+  return value
+}
+
+function vaultOptionalStringList(
+  args: Record<string, unknown>,
+  key: string,
+): string[] | undefined {
+  const value = args[key]
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
+    throw new VaultEntryError('invalid-argument')
+  }
+  return value as string[]
+}
+
+function vaultOptionalRecord(
+  args: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> | undefined {
+  const value = args[key]
+  if (value === undefined) return undefined
+  if (!isRecord(value)) throw new VaultEntryError('invalid-argument')
+  return value
+}
+
+function vaultHeadersArg(args: Record<string, unknown>): Record<string, string> | undefined {
+  const value = args.headers
+  if (value === undefined) return undefined
+  if (!isRecord(value) || Object.values(value).some((entry) => typeof entry !== 'string')) {
+    throw new VaultEntryError('invalid-argument')
+  }
+  return value as Record<string, string>
+}
+
+/** Canonicalize a host allowlist: trimmed, lowercased, deduplicated, no blanks. */
+function normalizeAllowlist(hosts: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const allowlist: string[] = []
+  for (const host of hosts) {
+    const normalized = host.trim().toLowerCase()
+    if (normalized === '' || seen.has(normalized)) continue
+    seen.add(normalized)
+    allowlist.push(normalized)
+  }
+  return allowlist
+}
+
+/** Map any vault failure to the stable code the tool result reports. */
+function vaultErrorCode(error: unknown): string {
+  if (error instanceof VaultError) return error.code === 'locked' ? 'vault-locked' : 'vault-error'
+  if (error instanceof VaultUseError) return error.code
+  if (error instanceof VaultApprovalError) return error.code
+  if (error instanceof VaultExportError) return error.code
+  if (error instanceof VaultEntryError) return error.code
+  if (error instanceof VaultCryptoError) return 'entry-unreadable'
+  if (error instanceof RangeError) return 'secret-too-large'
+  return 'vault-error'
+}
+
+/** Metadata-only projection of one entry; never ciphertext or a secret. */
+function publicVaultEntry(row: VaultRow): Record<string, unknown> {
+  return {
+    id: row.id,
+    name: row.name,
+    allowlist: row.allowlist,
+    auto: row.auto,
+    meta: row.meta,
+    uses: row.uses,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    lastUsedAt: row.lastUsedAt,
+  }
+}
+
+/** Execution context fields the vault tools read (agent, call id, cancellation). */
+interface VaultToolExec {
+  agent?: unknown
+  callId?: string
+  signal?: AbortSignal
+}
+
+/**
+ * Build the eight vault tools.
+ *
+ * Every tool returns `{ok: false, error}` instead of throwing, and a disabled or
+ * locked vault is reported as `vault-disabled` / `vault-locked`. Results never
+ * carry a secret except `vault_reveal` after an explicit approval.
+ *
+ * @param db Open memory database.
+ * @param options Runtime, approval service, fetch, clock and audit overrides.
+ * @returns Tool definitions; empty when no vault options were supplied.
+ */
+export function createVaultTools(
+  db: DatabaseSync,
+  options: VaultToolsOptions,
+): ToolDefinition[] {
+  const now = options.now ?? nowMs
+  const audit = options.audit ?? vaultAuditSink(db)
+  const runtime = options.runtime === null ? null : options.runtime
+
+  /** Run one tool body with the disabled/locked/failed mapping. */
+  async function guard(
+    body: (runtime: VaultRuntime) => Promise<unknown> | unknown,
+  ): Promise<unknown> {
+    if (runtime === null) return { ok: false, error: 'vault-disabled' }
+    try {
+      // One check for every vault tool: a locked vault must report the same
+      // code no matter which entry point the model used (R16a).
+      if (!runtime.isUnlocked()) throw new VaultError('locked')
+      return await body(runtime)
+    } catch (error) {
+      return { ok: false, error: vaultErrorCode(error) }
+    }
+  }
+
+  return [
+    {
+      name: 'vault_add',
+      description:
+        'Encrypt one secret into the vault and return its id and {{vault:<id>}} placeholder. The secret never appears in the result, the model context or any log; use vault_use to inject it into an allowlisted HTTP request.',
+      parameters: VAULT_ADD_PARAMETERS,
+      output: {
+        schema: VAULT_ADD_OUTPUT,
+        render: (_args, value) => text(`Stored vault entry ${(value as { id: string }).id}`),
+      },
+      async execute(args: unknown): Promise<unknown> {
+        return guard(async (vault) => {
+          const record = vaultArgs(args)
+          const label = vaultStringArg(record, 'label')
+          const secret = vaultStringArg(record, 'secret')
+          const allowlist = normalizeAllowlist(vaultOptionalStringList(record, 'allowlist') ?? [])
+          const meta = vaultOptionalRecord(record, 'meta')
+          assertEntrySize(secret, vault.cfg.maxEntryBytes ?? 65536)
+          const id = newVaultId()
+          const blob = vault.sealEntry(secret, vaultEntryAad(id))
+          const at = now()
+          addVaultEntry(db, {
+            id,
+            name: label,
+            ciphertext: blob.ciphertext,
+            nonce: blob.nonce,
+            tag: blob.tag,
+            allowlist,
+            auto: false,
+            fingerprint: fingerprintVaultSecret(vault, secret),
+            meta: meta ?? null,
+            createdAt: at,
+            updatedAt: at,
+          })
+          audit({ action: 'vault_add', memoryId: id, at, detail: { id, label } })
+          return { ok: true, id, placeholder: makePlaceholder(id) }
+        })
+      },
+    },
+    {
+      name: 'vault_list',
+      description:
+        'List vault entries with their labels, allowlists and provenance metadata. Never returns a secret or ciphertext.',
+      parameters: {
+        type: 'object',
+        properties: {},
+        required: [],
+        additionalProperties: false,
+      } satisfies JsonSchemaNode,
+      output: { schema: VAULT_LIST_OUTPUT, render: (_args, value) => text(value) },
+      async execute(): Promise<unknown> {
+        return guard(async (vault) => {
+          if (!vault.isUnlocked()) throw new VaultError('locked')
+          return { ok: true, entries: listVaultEntries(db).map(publicVaultEntry) }
+        })
+      },
+    },
+    {
+      name: 'vault_rotate',
+      description:
+        'Re-encrypt one vault entry with a fresh nonce. The secret and its id stay the same; the returned placeholder is unchanged.',
+      parameters: VAULT_ID_PARAMETERS,
+      output: {
+        schema: VAULT_ROTATE_OUTPUT,
+        render: (_args, value) => text(`Rotated vault entry ${(value as { id: string }).id}`),
+      },
+      async execute(args: unknown): Promise<unknown> {
+        return guard(async (vault) => {
+          const id = vaultStringArg(vaultArgs(args), 'id')
+          const row = getVaultEntry(db, id)
+          if (row === null) throw new VaultEntryError('not-found')
+          const secret = vault.openEntry(
+            { ciphertext: row.ciphertext, nonce: row.nonce, tag: row.tag },
+            vaultEntryAad(id),
+          )
+          const blob = vault.sealEntry(secret, vaultEntryAad(id))
+          updateVaultEntry(db, id, {
+            ciphertext: blob.ciphertext,
+            nonce: blob.nonce,
+            tag: blob.tag,
+            updatedAt: now(),
+          })
+          audit({ action: 'vault_rotate', memoryId: id, at: now(), detail: { id } })
+          return { ok: true, id, placeholder: makePlaceholder(id) }
+        })
+      },
+    },
+    {
+      name: 'vault_delete',
+      description: 'Permanently delete one vault entry. The operation is idempotent.',
+      parameters: VAULT_ID_PARAMETERS,
+      output: {
+        schema: VAULT_DELETE_OUTPUT,
+        render: (_args, value) => {
+          const result = value as { id: string; deleted: boolean }
+          return text(result.deleted ? `Deleted vault entry ${result.id}` : `Vault entry ${result.id} not found`)
+        },
+      },
+      async execute(args: unknown): Promise<unknown> {
+        return guard(async (vault) => {
+          if (!vault.isUnlocked()) throw new VaultError('locked')
+          const id = vaultStringArg(vaultArgs(args), 'id')
+          const deleted = deleteVaultEntry(db, id)
+          audit({ action: 'vault_delete', memoryId: id, at: now(), detail: { id, deleted } })
+          return { ok: true, id, deleted }
+        })
+      },
+    },
+    {
+      name: 'vault_use',
+      description:
+        'Send one HTTP(S) request that carries a vault secret, substituted for {{secret}} in the URL or header values. The host must be listed in the entry allowlist, redirects are not followed, the timeout is 10 seconds and at most 64 KiB of the response is read. Returns a redacted response summary, never the secret.',
+      parameters: VAULT_USE_PARAMETERS,
+      output: { schema: VAULT_USE_OUTPUT, render: (_args, value) => text(value) },
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
+        return guard(async (vault) => {
+          const record = vaultArgs(args)
+          const id = vaultStringArg(record, 'id')
+          const url = vaultStringArg(record, 'url')
+          const method = vaultOptionalStringArg(record, 'method')
+          const headers = vaultHeadersArg(record)
+          const result = await httpVaultUse(
+            {
+              db,
+              runtime: vault,
+              ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
+              now,
+              audit,
+            },
+            {
+              id,
+              url,
+              ...(method === undefined ? {} : { method }),
+              ...(headers === undefined ? {} : { headers }),
+              ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+            },
+          )
+          return { ok: true, ...result }
+        })
+      },
+    },
+    {
+      name: 'vault_reveal',
+      description:
+        'Reveal one vault secret in plaintext. The DSH user must approve every single call; the plaintext appears only in this tool result. Prefer vault_use when the secret is meant for an HTTP request.',
+      parameters: VAULT_ID_PARAMETERS,
+      output: { schema: VAULT_REVEAL_OUTPUT, render: (_args, value) => text(value) },
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
+        return guard(async (vault) => {
+          const id = vaultStringArg(vaultArgs(args), 'id')
+          const secret = await revealVaultEntry(
+            {
+              db,
+              runtime: vault,
+              ...(options.approval === undefined ? {} : { approval: options.approval }),
+              agent: exec.agent,
+              toolName: 'vault_reveal',
+              ...(typeof exec.callId === 'string' ? { callId: exec.callId } : {}),
+              now,
+              audit,
+            },
+            id,
+          )
+          return { ok: true, secret }
+        })
+      },
+    },
+    {
+      name: 'vault_export',
+      description:
+        'Export every vault entry as a base64 AES-256-GCM blob protected by a new passphrase. The blob contains no plaintext and can be imported on another machine with vault_import.',
+      parameters: VAULT_EXPORT_PARAMETERS,
+      output: {
+        schema: VAULT_EXPORT_OUTPUT,
+        render: (_args, value) =>
+          text(`Exported ${(value as { entries: number }).entries} vault entries`),
+      },
+      async execute(args: unknown): Promise<unknown> {
+        return guard(async (vault) => {
+          const passphrase = vaultStringArg(vaultArgs(args), 'passphrase')
+          const exported = await exportVault({
+            db,
+            runtime: vault,
+            passphrase,
+            now,
+            ...(options.scrypt === undefined ? {} : { scrypt: options.scrypt }),
+          })
+          return { ok: true, blob: exported.blob, entries: exported.entries }
+        })
+      },
+    },
+    {
+      name: 'vault_import',
+      description:
+        'Import an encrypted vault export blob. Entries already present by id or by secret fingerprint are skipped; the counts are reported without any secret.',
+      parameters: VAULT_IMPORT_PARAMETERS,
+      output: {
+        schema: VAULT_IMPORT_OUTPUT,
+        render: (_args, value) => {
+          const result = value as { imported: number; skipped: number }
+          return text(`Imported ${result.imported} vault entries, skipped ${result.skipped}`)
+        },
+      },
+      async execute(args: unknown): Promise<unknown> {
+        return guard(async (vault) => {
+          const record = vaultArgs(args)
+          const blob = vaultStringArg(record, 'blob')
+          const passphrase = vaultStringArg(record, 'passphrase')
+          const imported = await importVault({
+            db,
+            runtime: vault,
+            passphrase,
+            blob,
+            now,
+            ...(options.scrypt === undefined ? {} : { scrypt: options.scrypt }),
+          })
+          return { ok: true, imported: imported.imported, skipped: imported.skipped }
+        })
+      },
+    },
+  ]
+}
+
+
+/**
  * @param db Open memory database.
  * @param options Optional retrieval service and provider configuration flags.
  * @returns Definitions for `memory_save`, `memory_get`, `memory_delete`,
@@ -554,7 +1163,7 @@ export function createMemoryTools(
   db: DatabaseSync,
   options: MemoryToolsOptions = {},
 ): ToolDefinition[] {
-  return [
+  const tools: ToolDefinition[] = [
     {
       name: 'memory_save',
       description:
@@ -687,6 +1296,8 @@ export function createMemoryTools(
       },
     },
   ]
+  if (options.vault === undefined) return tools
+  return [...tools, ...createVaultTools(db, options.vault)]
 }
 
 /**

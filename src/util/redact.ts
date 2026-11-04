@@ -29,6 +29,8 @@
  * corrupt the text or leak half of it.
  */
 
+import { placeholderRegex } from '../vault/placeholders.ts'
+
 /** One credential occurrence found in a text. */
 export interface SecretHit {
   /** Pattern class that matched, e.g. `openai-key` or `jwt`. */
@@ -175,6 +177,42 @@ const SECRET_PATTERNS: readonly SecretPattern[] = [
 /** Token shape the entropy heuristic evaluates. */
 const ENTROPY_TOKEN = /[A-Za-z0-9+/=_-]{20,}/g
 
+/**
+ * Canonical RFC 9562 UUID text (8-4-4-4-12 hexadecimal).
+ *
+ * Memory ids are UUID v7, so a conversation routinely quotes a value whose
+ * entropy alone looks random. It is an identifier, not a credential, and the
+ * entropy rule must leave it alone (R16e); the prefixed credential patterns
+ * above are still free to match text that really is a secret.
+ */
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** One span the entropy rule must not report as a secret. */
+interface ProtectedSpan {
+  start: number
+  end: number
+}
+
+/**
+ * Spans occupied by `{{vault:<id>}}` placeholders.
+ *
+ * A stored placeholder is already the safe form of a secret: replacing it again
+ * would corrupt the reference (R16e), so the entropy rule skips every candidate
+ * that overlaps one of these spans. The placeholder syntax is matched with the
+ * exact documented id alphabet.
+ *
+ * @param text Text being scanned.
+ * @returns Disjoint placeholder spans in text order.
+ */
+function placeholderSpans(text: string): ProtectedSpan[] {
+  const spans: ProtectedSpan[] = []
+  for (const match of text.matchAll(placeholderRegex())) {
+    const start = match.index ?? 0
+    spans.push({ start, end: start + match[0].length })
+  }
+  return spans
+}
+
 /** One hit with its rule priority, used while sorting before the merge. */
 interface PrioritizedHit extends SecretHit {
   priority: number
@@ -219,6 +257,7 @@ function shannonEntropy(value: string): number {
  */
 function entropyHits(text: string): SecretHit[] {
   const hits: SecretHit[] = []
+  const protectedSpans = placeholderSpans(text)
   const overlap = 64
   const step = Math.max(1, ENTROPY_WINDOW_CHARS - overlap)
   for (let windowStart = 0; windowStart < text.length; windowStart += step) {
@@ -232,7 +271,12 @@ function entropyHits(text: string): SecretHit[] {
       if (!hasDigitAndLetter(value)) continue
       if (shannonEntropy(value) < ENTROPY_MIN_BITS) continue
       const start = windowStart + match.index
-      hits.push({ pattern: 'high-entropy', start, end: start + value.length, value })
+      const end = start + value.length
+      // R16e: a placeholder already stands for a vaulted secret and a canonical
+      // UUID is an identifier, so neither may be redacted by this heuristic.
+      if (CANONICAL_UUID.test(value)) continue
+      if (protectedSpans.some((span) => start < span.end && span.start < end)) continue
+      hits.push({ pattern: 'high-entropy', start, end, value })
     }
     if (windowEnd >= text.length) break
   }

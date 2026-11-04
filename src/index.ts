@@ -2,6 +2,9 @@ import type { Context } from '@deepseek-ai/cordis'
 // Type-only side effect: pulls the `systemPrompt` service declaration into this
 // program so `ctx.systemPrompt.section` is checked against the host contract.
 import type {} from '@deepseek-ai/dsh-system-prompt'
+// Type-only side effect: declares the host `approval` service that `vault_reveal`
+// asks on every call. The package is a host-provided peer, never a runtime import.
+import type {} from '@deepseek-ai/dsh-user-approval'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
@@ -53,11 +56,15 @@ import {
   type MemoryScope,
   type SaveMemoryInput,
 } from './store/memories.ts'
-import { registerMemoryTools } from './tools.ts'
+import { countVaultEntries } from './store/vault.ts'
+import { registerMemoryTools, type VaultToolsOptions } from './tools.ts'
 import { applyRevivals } from './tiers.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets, replaceSecrets, scanSecrets, type AutoCaptureHook } from './util/redact.ts'
 import { nowMs } from './util/time.ts'
+import type { ScryptParams } from './vault/crypto.ts'
+import { createVault, type Vault, type VaultConfig } from './vault/keyguard.ts'
+import { createAutoCapture, type VaultApproval, type VaultRuntime } from './vault/use.ts'
 
 /** Plugin name shown by the Harness. */
 export const name = 'dsh-memory-pro'
@@ -1115,14 +1122,24 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
 /**
  * Optional dependencies of one plugin instance, supplied by later milestones.
  *
- * The vault milestone (T15) hands over a real {@link AutoCaptureHook}; until then
- * the plugin redacts every hit. The hook is only used when `vault.enabled` and
- * `vault.autoCapture` are both on, and a failing hook still degrades to
- * redaction (with one value-free warning per turn).
+ * The vault keeps its own runtime and automatic capture; `autoCaptureHook` exists
+ * for tests (and any future host) that want to replace the capture hook. The
+ * hook is only used when `vault.enabled` and `vault.autoCapture` are both on, and
+ * a failing hook still degrades to redaction (one value-free warning per turn).
  */
 export interface ApplyDeps {
   /** Vault capture used to store detected secrets before extraction sees them. */
   autoCaptureHook?: AutoCaptureHook
+  /**
+   * Vault runtime built by the host (T16 after unlock, or a test double). Omitted
+   * means the plugin creates its own lazy keyguard-backed runtime, which starts
+   * locked (R16a).
+   */
+  vaultRuntime?: VaultRuntime
+  /** Fetch implementation for `vault_use`; tests inject a fake. */
+  vaultFetchImpl?: typeof fetch
+  /** Test-only scrypt cost override for `vault_export`/`vault_import`. */
+  vaultScrypt?: Pick<ScryptParams, 'N' | 'r' | 'p'>
   /**
    * Timer primitives for the dream scheduler. Production resolves the host
    * timer service (`ctx.timer`); tests inject a fake timer or omit both, in
@@ -1149,6 +1166,58 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   const dataDir = resolveDataDir(config.dataDir)
   const db = openDb(dataDir)
   const lockPath = join(dataDir, 'memory.lock')
+
+  // Encrypted vault (design §11, T15). The keyguard instance is created on first
+  // use: loading the plugin never reads `vault-key.json` or spawns a protector,
+  // and the vault starts locked (R16a). T16's unlock UI calls into this runtime;
+  // `deps.vaultRuntime` lets the UI (and tests) inject an unlocked one.
+  const vaultEnabled = config.vault.enabled !== false
+  const vaultConfig: VaultConfig = {
+    keyProtector:
+      config.vault.keyProtector === 'auto'
+        ? process.platform === 'win32'
+          ? 'dpapi'
+          : 'passphrase'
+        : config.vault.keyProtector,
+    autoLockMinutes: config.vault.autoLockMinutes,
+  }
+  let keyguardVault: Vault | undefined
+  const keyguard = (): Vault => {
+    if (keyguardVault === undefined) {
+      keyguardVault = createVault(dataDir, vaultConfig, {
+        // Keyfile loss must never silently re-initialize a vault that holds data.
+        hasEntries: () => countVaultEntries(db) > 0,
+        logger: {
+          warn(message: string) {
+            warnExtraction(ctx, message)
+          },
+        },
+      })
+    }
+    return keyguardVault
+  }
+  const lazyVaultRuntime: VaultRuntime = {
+    cfg: config.vault,
+    dataDir,
+    isUnlocked: () => keyguard().isUnlocked(),
+    lock: () => keyguard().lock(),
+    sealEntry: (secret, aad) => keyguard().sealEntry(secret, aad),
+    openEntry: (blob, aad) => keyguard().openEntry(blob, aad),
+    fingerprint: (secret) => keyguard().fingerprint(secret),
+  }
+  const vaultRuntime: VaultRuntime = deps.vaultRuntime ?? lazyVaultRuntime
+  const approval =
+    typeof ctx.get === 'function'
+      ? (ctx.get('approval') as VaultApproval | undefined)
+      : undefined
+  const vaultTools: VaultToolsOptions = vaultEnabled
+    ? {
+        runtime: vaultRuntime,
+        ...(approval === undefined ? {} : { approval }),
+        ...(deps.vaultFetchImpl === undefined ? {} : { fetchImpl: deps.vaultFetchImpl }),
+        ...(deps.vaultScrypt === undefined ? {} : { scrypt: deps.vaultScrypt }),
+      }
+    : { runtime: null }
 
   // Project knowledge index (T13, design §10/§19.1-7). Root registration,
   // background refresh and block rendering live beside the injector because both
@@ -1518,11 +1587,25 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     const extraction = config.extraction
     const generate = createLlmGenerator(ctx, extraction)
     const extractor = createExtractor({ generate, config: extraction })
-    // T15 supplies the real vault hook through `apply`; until then every hit is
-    // redacted. Capture needs both switches: `vault.enabled` turns the vault
-    // feature off, `autoCapture` opts out of hooking extraction only.
-    const captureEnabled = config.vault.enabled && config.vault.autoCapture
-    const autoCaptureHook = captureEnabled ? deps.autoCaptureHook : undefined
+    // Capture needs both switches: `vault.enabled` turns the vault feature off,
+    // `autoCapture` opts out of hooking extraction only. A capture against the
+    // locked default runtime throws `locked`, which the pipeline turns into a
+    // `[REDACTED:<pattern>]` marker (R16a/R16f).
+    const captureEnabled = vaultEnabled && config.vault.autoCapture
+    const realAutoCapture = captureEnabled
+      ? createAutoCapture({
+          db,
+          runtime: vaultRuntime,
+          logger: {
+            warn(message: string) {
+              warnExtraction(ctx, message)
+            },
+          },
+        })
+      : undefined
+    const autoCaptureHook = captureEnabled
+      ? (deps.autoCaptureHook ?? realAutoCapture)
+      : undefined
     const similarityFor = (): SimilarityRuntime | null => {
       if (!isEmbeddingConfigured(config)) return null
       const shared = retrieval()
@@ -1611,5 +1694,6 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       embeddingConfigured: isEmbeddingConfigured(config),
       rerankConfigured: isRerankConfigured(config),
     },
+    vault: vaultTools,
   })
 }

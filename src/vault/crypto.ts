@@ -17,6 +17,7 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
+  createHmac,
   hkdfSync,
   randomBytes as nodeRandomBytes,
   scryptSync,
@@ -164,6 +165,34 @@ export function open(key: Buffer, blob: SealedBlob, aad?: Buffer): Buffer {
     return Buffer.concat([decipher.update(blob.ciphertext), decipher.final()])
   } catch {
     throw new VaultCryptoError('auth-failed')
+  }
+}
+
+/**
+ * Derive the keyed fingerprint of one vault secret.
+ *
+ * Auto-capture and `vault_add` must recognize the same credential twice without
+ * storing it in a form that can be compared offline: a plain hash would let an
+ * attacker holding the database confirm a guessed secret, so the HMAC key is
+ * derived from the vault master key (`HKDF(MK, salt='vault-fingerprint')`) and
+ * never stored. The same master key and secret always give the same hex digest;
+ * another vault gives another digest.
+ *
+ * @param mk 32-byte vault master key.
+ * @param secret Plaintext secret; may be empty.
+ * @returns 64 lowercase hex characters.
+ * @throws {VaultCryptoError} `invalid-params` for a malformed key.
+ */
+export function fingerprintOf(mk: Buffer, secret: string): string {
+  assertKey(mk)
+  if (typeof secret !== 'string') {
+    throw invalidParams('a vault fingerprint input must be a string')
+  }
+  const key = hkdf(mk, Buffer.from('vault-fingerprint', 'utf8'), 'dsh-memory-pro/vault-fingerprint/v1')
+  try {
+    return createHmac('sha256', key).update(secret, 'utf8').digest('hex')
+  } finally {
+    zeroize(key)
   }
 }
 

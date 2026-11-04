@@ -440,3 +440,23 @@ test('replaceSecrets leaves text without hits untouched', async () => {
   assert.deepEqual(result.placeholders, [])
   assert.equal(called, 0)
 })
+
+test('the entropy rule ignores vault placeholders and canonical UUIDs (R16e)', () => {
+  const uuid = '0190a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b'
+  const text = [
+    `captured as {{vault:${ENTROPY_SECRET}}}`,
+    `memory ${uuid}`,
+    `nested {{vault:${uuid}}}`,
+  ].join(' ')
+
+  assert.deepEqual(scanSecrets(text), [], 'placeholders and canonical UUIDs are not secrets')
+  assert.equal(redactSecrets(text), text, 'redaction leaves them byte-identical')
+})
+
+test('a random token beside a placeholder is still detected', () => {
+  const text = `{{vault:key-1}} then ${ENTROPY_SECRET}`
+  const hits = scanSecrets(text)
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].pattern, 'high-entropy')
+  assert.equal(hits[0].value, ENTROPY_SECRET)
+})

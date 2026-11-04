@@ -55,6 +55,7 @@ import {
   VaultCryptoError,
   deviceIdentity,
   deviceIdentityForSource,
+  fingerprintOf,
   hkdf,
   open,
   randomBytes,
@@ -236,6 +237,17 @@ export interface Vault {
   sealEntry(secret: string, aad: Buffer): SealedBlob
   /** Open a sealed vault entry secret with the in-memory master key. */
   openEntry(blob: SealedBlob, aad: Buffer): string
+  /**
+   * Keyed fingerprint of a secret, derived from the in-memory master key.
+   *
+   * Auto-capture uses it to recognize the same credential twice. It exposes a
+   * digest, never key material: `MK` stays in this closure.
+   *
+   * @param secret Plaintext secret.
+   * @returns 64 lowercase hex characters, stable for this vault.
+   * @throws {VaultError} `locked` when the vault is not unlocked.
+   */
+  fingerprint(secret: string): string
 }
 
 /** Optional seams of {@link createVault}. */
@@ -986,6 +998,9 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
       const secret = openEntry(requireMasterKey(), blob, aad)
       touch()
       return secret
+    },
+    fingerprint(secret: string): string {
+      return fingerprintOf(requireMasterKey(), secret)
     },
   }
 }

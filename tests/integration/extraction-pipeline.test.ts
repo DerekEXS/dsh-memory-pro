@@ -12,6 +12,9 @@ import { openDb } from '../../src/store/db.ts'
 import { saveMemory, archiveMemory, setMemoryVector } from '../../src/store/memories.ts'
 import { normalizeProjectKey } from '../../src/util/project-key.ts'
 import type { AutoCaptureHook } from '../../src/util/redact.ts'
+import { randomBytes } from '../../src/vault/crypto.ts'
+import { openEntry, sealEntry } from '../../src/vault/keyguard.ts'
+import type { VaultRuntime } from '../../src/vault/use.ts'
 
 /** Signature the fake embedder reports; seeded vectors must carry it. */
 const EMBEDDING_SIGNATURE = 'openai-compatible|fake-embed|4'
@@ -476,6 +479,89 @@ test('a vault hook captures the secret before the model call', async () => {
     assert.doesNotMatch(sent, new RegExp(SECRET_MARKER))
     const row = queryAll(dataDir, 'SELECT l0, l1 FROM memories')[0]
     assert.match(String(row?.l0), /\{\{vault:entry-1\}\}/)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('a real automatic capture vaults the secret before the model sees it', async () => {
+  const dataDir = makeDataDir()
+  const mk = randomBytes(32)
+  const runtime: VaultRuntime = {
+    cfg: { maxEntryBytes: 65536 },
+    dataDir,
+    isUnlocked: () => true,
+    lock() {},
+    sealEntry: (secret, aad) => sealEntry(mk, secret, aad),
+    openEntry: (blob, aad) => openEntry(mk, blob, aad),
+    openRaw: () => mk,
+  }
+  let placeholder = ''
+  const harness = makeHarness([
+    (options) => {
+      const text = promptText(options)
+      placeholder = /\{\{vault:[A-Za-z0-9_-]{1,64}\}\}/.exec(text)?.[0] ?? '[placeholder-missing]'
+      return extractionResponse([
+        {
+          kind: 'fact',
+          l0: `API key stored at ${placeholder}`,
+          l1: `The turn referenced ${placeholder}.`,
+          importance: 0.8,
+          confidence: 0.9,
+          tags: [],
+        },
+      ])
+    },
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir), { vaultRuntime: runtime })
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', `The key is ${SECRET}.`),
+          message('m2', 'assistant', 'Noted.'),
+        ],
+      }),
+    )
+
+    await waitFor(() => memoryCount(dataDir) === 1, 'one stored memory')
+
+    assert.match(placeholder, /^\{\{vault:[A-Za-z0-9_-]{1,64}\}\}$/)
+    const sent = promptText(harness.requests[0])
+    assert.doesNotMatch(sent, new RegExp(SECRET_MARKER), 'the raw secret never reaches the model')
+    assert.match(sent, /\{\{vault:[A-Za-z0-9_-]{1,64}\}\}/)
+    const row = queryAll(dataDir, 'SELECT l0, l1 FROM memories')[0]
+    assert.match(String(row?.l0), /\{\{vault:[A-Za-z0-9_-]{1,64}\}\}/)
+    assert.doesNotMatch(JSON.stringify(row), new RegExp(SECRET_MARKER))
+
+    const db = openDb(dataDir)
+    try {
+      const vaultRow = db
+        .prepare('SELECT id, ciphertext, nonce, tag FROM vault_entries')
+        .get() as { id: string; ciphertext: Uint8Array; nonce: Uint8Array; tag: Uint8Array } | undefined
+      assert.ok(vaultRow, 'the secret was vaulted before extraction')
+      assert.ok(placeholder.includes(vaultRow.id), 'the memory references the stored entry')
+      assert.equal(
+        openEntry(
+          mk,
+          {
+            ciphertext: Buffer.from(vaultRow.ciphertext),
+            nonce: Buffer.from(vaultRow.nonce),
+            tag: Buffer.from(vaultRow.tag),
+          },
+          Buffer.from(`vault:${vaultRow.id}:v1`, 'utf8'),
+        ),
+        SECRET,
+      )
+    } finally {
+      db.close()
+    }
+
+    const audit = auditText(dataDir)
+    assert.match(audit, /vault_auto_capture/)
+    assert.doesNotMatch(audit, new RegExp(SECRET_MARKER), 'the audit row carries no secret')
   } finally {
     harness.dispose()
   }

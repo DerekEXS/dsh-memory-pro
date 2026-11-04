@@ -1,0 +1,1565 @@
+/**
+ * Vault API tests (T15): schema v6, the entry store, placeholder resolution,
+ * automatic capture, HTTP-only `vault_use`, reveal approval, export/import and
+ * the eight vault tools.
+ *
+ * Every test runs against a real temporary SQLite database. Cryptography is the
+ * real AES-256-GCM implementation; only the network (`fetchImpl`) and the DSH
+ * approval service are test doubles, so no test touches the network or a real
+ * approval prompt.
+ */
+import { after, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { Config } from '../../src/config.ts'
+import { apply } from '../../src/index.ts'
+import { migrate, SCHEMA_VERSION } from '../../src/store/migrations.ts'
+import { openDb } from '../../src/store/db.ts'
+import {
+  addVaultEntry,
+  countVaultEntries,
+  deleteVaultEntry,
+  findByFingerprint,
+  getVaultEntry,
+  listVaultEntries,
+  touchVaultEntry,
+  updateVaultEntry,
+} from '../../src/store/vault.ts'
+import { openEntry, sealEntry, createVault } from '../../src/vault/keyguard.ts'
+import { memoryProtector } from '../../src/vault/keyprotector.ts'
+import { randomBytes, type SealedBlob } from '../../src/vault/crypto.ts'
+import {
+  VaultApprovalError,
+  VaultExportError,
+  VaultUseError,
+  createAutoCapture,
+  exportVault,
+  fingerprintOf,
+  httpVaultUse,
+  importVault,
+  newVaultId,
+  resolvePlaceholders,
+  revealVaultEntry,
+  type VaultApproval,
+  type VaultAuditSink,
+  type VaultRuntime,
+} from '../../src/vault/use.ts'
+
+const FAST_SCRYPT = { N: 16384, r: 8, p: 1 }
+const AAD_PREFIX = 'vault:'
+const TEST_SECRET = 'sk-proj-AbCdEf0123456789xYz'
+
+const createdDirs: string[] = []
+
+function makeDataDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-vault-api-'))
+  createdDirs.push(dir)
+  return dir
+}
+
+after(() => {
+  for (const dir of createdDirs) rmSync(dir, { recursive: true, force: true })
+})
+
+function makeDb(): DatabaseSync {
+  const db = new DatabaseSync(':memory:')
+  migrate(db)
+  return db
+}
+
+function schemaVersionOf(db: DatabaseSync): string | undefined {
+  const row = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as
+    | { value: string }
+    | undefined
+  return row?.value
+}
+
+function tableColumns(db: DatabaseSync, table: string): string[] {
+  return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
+    (column) => column.name,
+  )
+}
+
+/** AAD of one vault entry, as specified by the T14 handoff. */
+function aadOf(id: string): Buffer {
+  return Buffer.from(`${AAD_PREFIX}${id}:v1`, 'utf8')
+}
+
+function sealedOf(mk: Buffer, secret: string, id: string): SealedBlob {
+  return sealEntry(mk, secret, aadOf(id))
+}
+
+interface TestRuntime extends VaultRuntime {
+  readonly mk: Buffer
+  setUnlocked(value: boolean): void
+}
+
+/**
+ * Build an unlocked runtime over a real AES-256-GCM master key.
+ *
+ * This is the runtime-shaped API `apply` receives from the host after unlock.
+ * `openRaw` exposes the raw master key only inside the test, which is how the
+ * spec describes adapters that can provide it.
+ */
+function makeRuntime(overrides: Partial<VaultRuntime> = {}): TestRuntime {
+  const mk = randomBytes(32)
+  let unlocked = true
+  return {
+    cfg: { maxEntryBytes: 65536 },
+    dataDir: makeDataDir(),
+    mk,
+    isUnlocked: () => unlocked,
+    setUnlocked(value: boolean) {
+      unlocked = value
+    },
+    lock() {
+      unlocked = false
+    },
+    sealEntry(secret: string, aad: Buffer): SealedBlob {
+      if (!unlocked) throw new Error('vault is locked')
+      return openEntrySeal(mk, secret, aad)
+    },
+    openEntry(blob: SealedBlob, aad: Buffer): string {
+      if (!unlocked) throw new Error('vault is locked')
+      return openEntry(mk, blob, aad)
+    },
+    openRaw: () => mk,
+    ...overrides,
+  }
+}
+
+function openEntrySeal(mk: Buffer, secret: string, aad: Buffer): SealedBlob {
+  return sealEntry(mk, secret, aad)
+}
+
+/** Audit sink that records what the vault wrote, for no-secret assertions. */
+function makeAuditSink(): { sink: VaultAuditSink; rows: Array<Parameters<VaultAuditSink>[0]> } {
+  const rows: Array<Parameters<VaultAuditSink>[0]> = []
+  return {
+    sink(entry) {
+      rows.push(entry)
+    },
+    rows,
+  }
+}
+
+function auditRows(db: DatabaseSync, action: string): Array<{ actor: string; action: string; detail: string | null }> {
+  return db
+    .prepare('SELECT actor, action, detail FROM audit_log WHERE action = ? ORDER BY id')
+    .all(action) as Array<{ actor: string; action: string; detail: string | null }>
+}
+
+// ---------------------------------------------------------------------------
+// Schema v6 and the entry store
+// ---------------------------------------------------------------------------
+
+test('schema v6 adds vault entry metadata columns and keeps v5 rows', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    assert.equal(SCHEMA_VERSION, 6)
+    migrate(db, 5)
+    assert.equal(schemaVersionOf(db), '5')
+    assert.deepEqual(
+      ['fingerprint', 'allowlist', 'auto'].filter((column) =>
+        tableColumns(db, 'vault_entries').includes(column),
+      ),
+      [],
+      'v5 has none of the v6 metadata columns',
+    )
+
+    db.prepare(
+      `INSERT INTO vault_entries
+         (id, name, ciphertext, nonce, tag, created_at, updated_at, last_used_at, uses, meta)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'legacy-1',
+      'Legacy entry',
+      Buffer.from([1, 2, 3]),
+      Buffer.alloc(12, 1),
+      Buffer.alloc(16, 2),
+      1000,
+      2000,
+      3000,
+      4,
+      '{"legacy":true}',
+    )
+
+    migrate(db)
+    assert.equal(schemaVersionOf(db), String(SCHEMA_VERSION))
+    const columns = tableColumns(db, 'vault_entries')
+    for (const column of ['fingerprint', 'allowlist', 'auto']) {
+      assert.ok(columns.includes(column), `missing vault_entries column ${column}`)
+    }
+    const index = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_vault_entries_fingerprint'",
+      )
+      .get()
+    assert.ok(index, 'the fingerprint index exists')
+
+    const row = db
+      .prepare(
+        `SELECT name, created_at, updated_at, last_used_at, uses, meta, auto, allowlist, fingerprint
+           FROM vault_entries WHERE id = ?`,
+      )
+      .get('legacy-1') as {
+      name: string
+      created_at: number
+      updated_at: number
+      last_used_at: number
+      uses: number
+      meta: string
+      auto: number
+      allowlist: string | null
+      fingerprint: string | null
+    }
+    assert.equal(row.name, 'Legacy entry', 'the v5 row survives the upgrade')
+    assert.equal(row.created_at, 1000)
+    assert.equal(row.updated_at, 2000)
+    assert.equal(row.last_used_at, 3000)
+    assert.equal(row.uses, 4)
+    assert.equal(row.meta, '{"legacy":true}')
+    assert.equal(row.auto, 0, 'legacy rows are not auto-captured')
+    assert.equal(row.allowlist, null)
+    assert.equal(row.fingerprint, null)
+
+    // Idempotent: repeating the migration changes nothing and keeps one row.
+    migrate(db)
+    migrate(db)
+    const count = db.prepare('SELECT COUNT(*) AS n FROM vault_entries').get() as { n: number }
+    assert.equal(count.n, 1)
+  } finally {
+    db.close()
+  }
+})
+
+test('addVaultEntry and getVaultEntry round-trip typed fields', () => {
+  const db = makeDb()
+  try {
+    const id = 'entry-1'
+    addVaultEntry(db, {
+      id,
+      name: 'Deploy token',
+      ciphertext: Buffer.from([1, 2, 3]),
+      nonce: Buffer.alloc(12, 4),
+      tag: Buffer.alloc(16, 5),
+      allowlist: ['api.example.com', 'API.Example.COM:8443'],
+      auto: false,
+      fingerprint: 'fp-1',
+      meta: { source: 'manual' },
+      createdAt: 1000,
+      updatedAt: 2000,
+    })
+
+    const row = getVaultEntry(db, id)
+    assert.ok(row)
+    assert.equal(row.id, id)
+    assert.equal(row.name, 'Deploy token')
+    assert.deepEqual(row.ciphertext, Buffer.from([1, 2, 3]))
+    assert.deepEqual(row.nonce, Buffer.alloc(12, 4))
+    assert.deepEqual(row.tag, Buffer.alloc(16, 5))
+    assert.deepEqual(row.allowlist, ['api.example.com', 'API.Example.COM:8443'])
+    assert.equal(row.auto, false)
+    assert.equal(row.fingerprint, 'fp-1')
+    assert.deepEqual(row.meta, { source: 'manual' })
+    assert.equal(row.createdAt, 1000)
+    assert.equal(row.updatedAt, 2000)
+    assert.equal(row.lastUsedAt, null)
+    assert.equal(row.uses, 0)
+
+    assert.equal(getVaultEntry(db, 'missing'), null)
+  } finally {
+    db.close()
+  }
+})
+
+test('the entry store tolerates a corrupt allowlist and meta without failing', () => {
+  const db = makeDb()
+  try {
+    db.prepare(
+      `INSERT INTO vault_entries
+         (id, name, ciphertext, nonce, tag, created_at, updated_at, allowlist, meta)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'broken',
+      'Broken row',
+      Buffer.from([1]),
+      Buffer.alloc(12),
+      Buffer.alloc(16),
+      1,
+      2,
+      'not-json',
+      '{broken',
+    )
+    const row = getVaultEntry(db, 'broken')!
+    assert.deepEqual(row.allowlist, [])
+    assert.equal(row.meta, null)
+  } finally {
+    db.close()
+  }
+})
+
+test('listVaultEntries returns every row and findByFingerprint finds one', () => {
+  const db = makeDb()
+  try {
+    for (const [id, fingerprint] of [
+      ['a', null],
+      ['b', 'fp-b'],
+      ['c', 'fp-c'],
+    ] as const) {
+      addVaultEntry(db, {
+        id,
+        name: `Entry ${id}`,
+        ciphertext: Buffer.from([1]),
+        nonce: Buffer.alloc(12),
+        tag: Buffer.alloc(16),
+        fingerprint,
+        createdAt: 1000 + id.charCodeAt(0),
+        updatedAt: 1000,
+      })
+    }
+    assert.deepEqual(
+      listVaultEntries(db).map((row) => row.id),
+      ['a', 'b', 'c'],
+      'rows are ordered by creation time',
+    )
+    assert.equal(countVaultEntries(db), 3)
+    assert.equal(findByFingerprint(db, 'fp-b')?.id, 'b')
+    assert.equal(findByFingerprint(db, 'missing'), null)
+  } finally {
+    db.close()
+  }
+})
+
+test('updateVaultEntry, touchVaultEntry and deleteVaultEntry change only their fields', () => {
+  const db = makeDb()
+  try {
+    addVaultEntry(db, {
+      id: 'entry-1',
+      name: 'Old',
+      ciphertext: Buffer.from([1]),
+      nonce: Buffer.alloc(12, 1),
+      tag: Buffer.alloc(16, 1),
+      allowlist: [],
+      meta: { a: 1 },
+      createdAt: 100,
+      updatedAt: 100,
+    })
+
+    assert.equal(
+      updateVaultEntry(db, 'entry-1', {
+        name: 'New',
+        ciphertext: Buffer.from([2, 2]),
+        nonce: Buffer.alloc(12, 2),
+        tag: Buffer.alloc(16, 2),
+        allowlist: ['api.example.com'],
+        meta: { b: 2 },
+        updatedAt: 200,
+      }),
+      true,
+    )
+    const updated = getVaultEntry(db, 'entry-1')!
+    assert.equal(updated.name, 'New')
+    assert.deepEqual(updated.ciphertext, Buffer.from([2, 2]))
+    assert.deepEqual(updated.allowlist, ['api.example.com'])
+    assert.deepEqual(updated.meta, { b: 2 })
+    assert.equal(updated.updatedAt, 200)
+    assert.equal(updated.createdAt, 100, 'the creation time never changes')
+
+    touchVaultEntry(db, 'entry-1', 300)
+    const touched = getVaultEntry(db, 'entry-1')!
+    assert.equal(touched.lastUsedAt, 300)
+    assert.equal(touched.uses, 1)
+    touchVaultEntry(db, 'entry-1', 400)
+    assert.equal(getVaultEntry(db, 'entry-1')!.uses, 2)
+
+    assert.equal(updateVaultEntry(db, 'missing', { updatedAt: 1 }), false)
+    assert.equal(deleteVaultEntry(db, 'entry-1'), true)
+    assert.equal(deleteVaultEntry(db, 'entry-1'), false)
+    assert.equal(getVaultEntry(db, 'entry-1'), null)
+  } finally {
+    db.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Fingerprints and automatic capture
+// ---------------------------------------------------------------------------
+
+test('fingerprintOf is a stable keyed fingerprint, never the secret itself', () => {
+  const mk = randomBytes(32)
+  const other = randomBytes(32)
+  const first = fingerprintOf(mk, TEST_SECRET)
+  assert.match(first, /^[0-9a-f]{64}$/)
+  assert.equal(fingerprintOf(mk, TEST_SECRET), first, 'the same key and secret repeat')
+  assert.notEqual(fingerprintOf(other, TEST_SECRET), first, 'another key gives another fingerprint')
+  assert.notEqual(fingerprintOf(mk, `${TEST_SECRET}x`), first)
+  assert.ok(!first.includes(TEST_SECRET))
+})
+
+test('the keyguard vault fingerprints secrets without exposing the master key', async () => {
+  const vault = createVault(
+    makeDataDir(),
+    { keyProtector: 'memory', autoLockMinutes: 0 },
+    {
+      device: { source: 'host-fallback', secret: randomBytes(32) },
+      protector: memoryProtector(),
+      scrypt: FAST_SCRYPT,
+      hasEntries: () => false,
+      logger: { warn() {} },
+    },
+  )
+  await vault.unlock('test-passphrase')
+  const fingerprint = vault.fingerprint(TEST_SECRET)
+  assert.match(fingerprint, /^[0-9a-f]{64}$/)
+  assert.equal(vault.fingerprint(TEST_SECRET), fingerprint, 'the same secret repeats')
+  assert.notEqual(vault.fingerprint(`${TEST_SECRET}x`), fingerprint)
+  assert.ok(!fingerprint.includes(TEST_SECRET), 'the fingerprint is not the secret')
+  vault.lock()
+  assert.throws(() => vault.fingerprint(TEST_SECRET), /locked/i)
+})
+
+test('createAutoCapture stores a new secret and reuses the id on capture again', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  try {
+    const capture = createAutoCapture({ db, runtime, now: () => 1000 })
+    const placeholder = await capture.capture({
+      value: TEST_SECRET,
+      pattern: 'openai-key',
+      context: '{"sessionId":"s1"}',
+    })
+    assert.match(placeholder, /^\{\{vault:[A-Za-z0-9_-]{1,64}\}\}$/)
+    const id = placeholder.slice('{{vault:'.length, -2)
+    assert.equal(listVaultEntries(db).length, 1)
+
+    const row = getVaultEntry(db, id)!
+    assert.equal(row.name, 'auto:openai-key')
+    assert.equal(row.auto, true)
+    assert.deepEqual(row.allowlist, [])
+    assert.equal(row.fingerprint, fingerprintOf(runtime.mk, TEST_SECRET))
+    assert.equal(runtime.openEntry({ ciphertext: row.ciphertext, nonce: row.nonce, tag: row.tag }, aadOf(id)), TEST_SECRET)
+    assert.deepEqual(row.meta, {
+      source: 'auto-capture',
+      pattern: 'openai-key',
+      context: '{"sessionId":"s1"}',
+    })
+
+    const again = await capture.capture({ value: TEST_SECRET, pattern: 'openai-key' })
+    assert.equal(again, placeholder, 'the same secret reuses its entry')
+    assert.equal(countVaultEntries(db), 1)
+    assert.equal(getVaultEntry(db, id)!.uses, 1, 'a deduplicated capture counts as a use')
+
+    const rows = auditRows(db, 'vault_auto_capture')
+    assert.equal(rows.length, 2)
+    assert.doesNotMatch(JSON.stringify(rows), new RegExp(TEST_SECRET.slice(0, 12)))
+  } finally {
+    db.close()
+  }
+})
+
+test('createAutoCapture does not store anything while the vault is locked', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  runtime.setUnlocked(false)
+  try {
+    const capture = createAutoCapture({ db, runtime })
+    await assert.rejects(
+      () => capture.capture({ value: TEST_SECRET, pattern: 'openai-key' }),
+      /locked/i,
+    )
+    assert.equal(countVaultEntries(db), 0)
+  } finally {
+    db.close()
+  }
+})
+
+test('a capture with a fingerprint-less runtime still deduplicates by plaintext', async () => {
+  const db = makeDb()
+  const base = makeRuntime()
+  const runtime: VaultRuntime = {
+    cfg: base.cfg,
+    dataDir: base.dataDir,
+    isUnlocked: base.isUnlocked,
+    lock: base.lock,
+    sealEntry: base.sealEntry,
+    openEntry: base.openEntry,
+  }
+  try {
+    const capture = createAutoCapture({ db, runtime })
+    const first = await capture.capture({ value: TEST_SECRET, pattern: 'openai-key' })
+    const second = await capture.capture({ value: TEST_SECRET, pattern: 'openai-key' })
+    assert.equal(second, first)
+    assert.equal(countVaultEntries(db), 1)
+  } finally {
+    db.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Placeholders
+// ---------------------------------------------------------------------------
+
+test('resolvePlaceholders never expands text in either mode and reports ids', () => {
+  const text = 'key {{vault:key-1}} and again {{vault:key-1}} plus {{vault:key_2}}'
+  assert.deepEqual(resolvePlaceholders(text), {
+    text,
+    ids: ['key-1', 'key-1', 'key_2'],
+  })
+  assert.deepEqual(resolvePlaceholders(text, { mode: 'inject' }), {
+    text,
+    ids: ['key-1', 'key-1', 'key_2'],
+  })
+  assert.equal(resolvePlaceholders('no placeholders').text, 'no placeholders')
+  assert.deepEqual(resolvePlaceholders('no placeholders').ids, [])
+})
+
+// ---------------------------------------------------------------------------
+// HTTP-only vault_use
+// ---------------------------------------------------------------------------
+
+/** Add one sealed entry for the HTTP/reveal tests. */
+function addSealedEntry(
+  db: DatabaseSync,
+  runtime: VaultRuntime,
+  id: string,
+  secret: string,
+  options: { allowlist?: string[]; auto?: boolean; meta?: unknown } = {},
+): void {
+  const blob = runtime.sealEntry(secret, aadOf(id))
+  const mk = runtime.openRaw?.()
+  assert.ok(mk, 'the test runtime exposes its master key')
+  addVaultEntry(db, {
+    id,
+    name: `entry ${id}`,
+    ciphertext: blob.ciphertext,
+    nonce: blob.nonce,
+    tag: blob.tag,
+    allowlist: options.allowlist ?? [],
+    auto: options.auto ?? false,
+    fingerprint: fingerprintOf(mk, secret),
+    meta: options.meta ?? null,
+  })
+}
+
+interface FetchCall {
+  url: string
+  init: RequestInit
+}
+
+/** Fake fetch that records the call and serves one scripted response. */
+function fakeFetch(
+  handler: (call: FetchCall) => Response | Promise<Response>,
+): { fetchImpl: typeof fetch; calls: FetchCall[] } {
+  const calls: FetchCall[] = []
+  const fetchImpl = (async (input: unknown, init?: RequestInit) => {
+    const call = { url: String(input), init: init ?? {} }
+    calls.push(call)
+    return await handler(call)
+  }) as unknown as typeof fetch
+  return { fetchImpl, calls }
+}
+
+test('newVaultId returns a URL-safe random id', () => {
+  const first = newVaultId()
+  const second = newVaultId()
+  assert.match(first, /^[A-Za-z0-9_-]{22}$/)
+  assert.notEqual(first, second)
+})
+
+test('httpVaultUse rejects non-HTTP protocols, malformed URLs and unknown entries', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const { sink } = makeAuditSink()
+  try {
+    addSealedEntry(db, runtime, 'entry-1', TEST_SECRET, { allowlist: ['api.example.com'] })
+    const { fetchImpl, calls } = fakeFetch(() => new Response('ok'))
+    const deps = { db, runtime, fetchImpl, audit: sink }
+
+    await assert.rejects(
+      () => httpVaultUse(deps, { id: 'entry-1', url: 'ftp://api.example.com/x' }),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'unsupported-protocol',
+    )
+    await assert.rejects(
+      () => httpVaultUse(deps, { id: 'entry-1', url: 'not a url' }),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'invalid-url',
+    )
+    await assert.rejects(
+      () => httpVaultUse(deps, { id: 'missing', url: 'https://api.example.com/x' }),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'not-found',
+    )
+    assert.equal(calls.length, 0, 'no request leaves the process for a rejected call')
+  } finally {
+    db.close()
+  }
+})
+
+test('httpVaultUse enforces the per-entry host allowlist and the method whitelist', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const { sink } = makeAuditSink()
+  try {
+    addSealedEntry(db, runtime, 'empty', TEST_SECRET)
+    addSealedEntry(db, runtime, 'listed', TEST_SECRET, { allowlist: ['API.Example.com'] })
+    const { fetchImpl, calls } = fakeFetch(() => new Response('ok'))
+    const deps = { db, runtime, fetchImpl, audit: sink }
+
+    await assert.rejects(
+      () => httpVaultUse(deps, { id: 'empty', url: 'https://api.example.com/x' }),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'host-not-allowed',
+      'an empty allowlist refuses every host',
+    )
+    await assert.rejects(
+      () => httpVaultUse(deps, { id: 'listed', url: 'https://evil.example.com/x' }),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'host-not-allowed',
+    )
+    await assert.rejects(
+      () => httpVaultUse(deps, { id: 'listed', url: 'https://api.example.com:8443/x' }),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'host-not-allowed',
+      'the port is part of the host',
+    )
+    await assert.rejects(
+      () => httpVaultUse(deps, { id: 'listed', url: 'https://api.example.com/x', method: 'TRACE' }),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'invalid-method',
+    )
+    assert.equal(calls.length, 0, 'a denied host is never contacted')
+  } finally {
+    db.close()
+  }
+})
+
+test('httpVaultUse injects the secret into the URL and headers of a manual-redirect request', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const audit = makeAuditSink()
+  try {
+    addSealedEntry(db, runtime, 'entry-1', TEST_SECRET, { allowlist: ['api.example.com'] })
+    const { fetchImpl, calls } = fakeFetch(
+      () => new Response(`{"echo":"${TEST_SECRET}"}`, {
+        status: 201,
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    const result = await httpVaultUse(
+      { db, runtime, fetchImpl, audit: audit.sink, now: () => 5000 },
+      {
+        id: 'entry-1',
+        url: 'https://api.example.com/v1/items?token={{secret}}',
+        method: 'post',
+        headers: { authorization: 'Bearer {{secret}}' },
+      },
+    )
+
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].url, `https://api.example.com/v1/items?token=${TEST_SECRET}`)
+    const headers = calls[0].init.headers as Record<string, string>
+    assert.equal(headers.authorization, `Bearer ${TEST_SECRET}`)
+    assert.ok(headers['user-agent'], 'a default user agent is sent')
+    assert.equal(calls[0].init.redirect, 'manual', '3xx responses are never followed')
+    assert.equal(calls[0].init.method, 'POST')
+
+    assert.equal(result.status, 201)
+    assert.equal(result.host, 'api.example.com')
+    assert.equal(result.contentType, 'application/json')
+    assert.equal(result.truncated, false)
+    assert.ok(!result.bodyExcerpt.includes(TEST_SECRET), 'the response excerpt never carries the secret')
+
+    const row = getVaultEntry(db, 'entry-1')!
+    assert.equal(row.uses, 1)
+    assert.equal(row.lastUsedAt, 5000)
+
+    const audits = audit.rows.filter((entry) => entry.action === 'vault_use')
+    assert.equal(audits.length, 1)
+    assert.deepEqual(audits[0].detail, {
+      id: 'entry-1',
+      host: 'api.example.com',
+      method: 'POST',
+      status: 201,
+      ok: true,
+    })
+    assert.doesNotMatch(JSON.stringify(audits[0]), new RegExp(TEST_SECRET.slice(0, 12)))
+  } finally {
+    db.close()
+  }
+})
+
+test('httpVaultUse returns 3xx/4xx/5xx statuses as data and audits failures', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const audit = makeAuditSink()
+  try {
+    addSealedEntry(db, runtime, 'entry-1', TEST_SECRET, { allowlist: ['api.example.com'] })
+    const { fetchImpl } = fakeFetch(() => new Response('missing', { status: 404 }))
+    const result = await httpVaultUse(
+      { db, runtime, fetchImpl, audit: audit.sink },
+      { id: 'entry-1', url: 'https://api.example.com/x' },
+    )
+    assert.equal(result.status, 404)
+    assert.equal(result.bodyExcerpt, 'missing')
+    const row = audit.rows.find((entry) => entry.action === 'vault_use')
+    assert.equal((row?.detail as { ok?: boolean } | undefined)?.ok, false)
+    assert.equal((row?.detail as { status?: number } | undefined)?.status, 404)
+  } finally {
+    db.close()
+  }
+})
+
+test('httpVaultUse truncates the response body at 64 KiB', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const audit = makeAuditSink()
+  try {
+    addSealedEntry(db, runtime, 'entry-1', TEST_SECRET, { allowlist: ['api.example.com'] })
+    const body = 'a'.repeat(100_000)
+    const { fetchImpl } = fakeFetch(() => new Response(body))
+    const result = await httpVaultUse(
+      { db, runtime, fetchImpl, audit: audit.sink },
+      { id: 'entry-1', url: 'https://api.example.com/x' },
+    )
+    assert.equal(result.truncated, true)
+    assert.equal(Buffer.byteLength(result.bodyExcerpt), 64 * 1024)
+  } finally {
+    db.close()
+  }
+})
+
+test('httpVaultUse classifies a timeout and an external cancellation', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const audit = makeAuditSink()
+  const hangingFetch = (async (_input: unknown, init?: RequestInit) => {
+    return await new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal as AbortSignal | null | undefined
+      const fail = (): void => reject(new Error('aborted'))
+      if (signal?.aborted) fail()
+      else signal?.addEventListener('abort', fail, { once: true })
+    })
+  }) as unknown as typeof fetch
+  try {
+    addSealedEntry(db, runtime, 'entry-1', TEST_SECRET, { allowlist: ['api.example.com'] })
+    await assert.rejects(
+      () =>
+        httpVaultUse(
+          { db, runtime, fetchImpl: hangingFetch, audit: audit.sink, timeoutMs: 20 },
+          { id: 'entry-1', url: 'https://api.example.com/x' },
+        ),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'timeout',
+    )
+
+    const controller = new AbortController()
+    controller.abort()
+    await assert.rejects(
+      () =>
+        httpVaultUse(
+          { db, runtime, fetchImpl: hangingFetch, audit: audit.sink, timeoutMs: 10_000 },
+          { id: 'entry-1', url: 'https://api.example.com/x', signal: controller.signal },
+        ),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'cancelled',
+    )
+    assert.equal(audit.rows.filter((entry) => entry.action === 'vault_use').length, 2)
+  } finally {
+    db.close()
+  }
+})
+
+test('httpVaultUse reports a fetch failure without echoing the injected URL', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const audit = makeAuditSink()
+  try {
+    addSealedEntry(db, runtime, 'entry-1', TEST_SECRET, { allowlist: ['api.example.com'] })
+    const { fetchImpl } = fakeFetch(() => {
+      throw new Error(`connect failed for ${TEST_SECRET}`)
+    })
+    await assert.rejects(
+      () =>
+        httpVaultUse(
+          { db, runtime, fetchImpl, audit: audit.sink },
+          { id: 'entry-1', url: 'https://api.example.com/{{secret}}' },
+        ),
+      (error: unknown) =>
+        error instanceof VaultUseError &&
+        error.code === 'fetch-failed' &&
+        !error.message.includes(TEST_SECRET),
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('httpVaultUse refuses to run against a locked vault', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const audit = makeAuditSink()
+  try {
+    addSealedEntry(db, runtime, 'entry-1', TEST_SECRET, { allowlist: ['api.example.com'] })
+    runtime.setUnlocked(false)
+    const { fetchImpl, calls } = fakeFetch(() => new Response('ok'))
+    await assert.rejects(
+      () =>
+        httpVaultUse(
+          { db, runtime, fetchImpl, audit: audit.sink },
+          { id: 'entry-1', url: 'https://api.example.com/x' },
+        ),
+      /locked/i,
+    )
+    assert.equal(calls.length, 0)
+  } finally {
+    db.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Reveal approval
+// ---------------------------------------------------------------------------
+
+/** Approval double that records every request and returns a fixed outcome. */
+function fakeApproval(outcome: string | (() => Promise<string>)): {
+  approval: VaultApproval
+  requests: Array<Record<string, unknown>>
+} {
+  const requests: Array<Record<string, unknown>> = []
+  return {
+    requests,
+    approval: {
+      async request(req) {
+        requests.push(req as unknown as Record<string, unknown>)
+        return typeof outcome === 'function' ? await outcome() : outcome
+      },
+    },
+  }
+}
+
+test('revealVaultEntry requires an approval service and audits the refusal', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const audit = makeAuditSink()
+  try {
+    addSealedEntry(db, runtime, 'entry-1', TEST_SECRET)
+    await assert.rejects(
+      () =>
+        revealVaultEntry(
+          { db, runtime, toolName: 'vault_reveal', agent: {}, audit: audit.sink },
+          'entry-1',
+        ),
+      (error: unknown) =>
+        error instanceof VaultApprovalError && error.code === 'approval-unavailable',
+    )
+    const audits = audit.rows.filter((entry) => entry.action === 'vault_reveal')
+    assert.equal(audits.length, 1)
+    assert.doesNotMatch(JSON.stringify(audits[0]), new RegExp(TEST_SECRET.slice(0, 12)))
+  } finally {
+    db.close()
+  }
+})
+
+test('revealVaultEntry denies the plaintext unless the answer is exactly allowed-once', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const audit = makeAuditSink()
+  try {
+    addSealedEntry(db, runtime, 'entry-1', TEST_SECRET)
+    for (const outcome of ['rejected', 'cancelled', 'unavailable']) {
+      await assert.rejects(
+        () =>
+          revealVaultEntry(
+            {
+              db,
+              runtime,
+              approval: fakeApproval(outcome).approval,
+              agent: {},
+              toolName: 'vault_reveal',
+              callId: 'call-1',
+              audit: audit.sink,
+            },
+            'entry-1',
+          ),
+        (error: unknown) =>
+          error instanceof VaultApprovalError && error.code === 'approval-denied',
+        `outcome ${outcome} is not a grant`,
+      )
+    }
+    assert.equal(audit.rows.filter((entry) => entry.action === 'vault_reveal').length, 3)
+  } finally {
+    db.close()
+  }
+})
+
+test('revealVaultEntry asks on every call and returns the secret on allowed-once', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const audit = makeAuditSink()
+  const { approval, requests } = fakeApproval('allowed-once')
+  try {
+    // An auto-captured entry with an allowlist is still not auto-revealable.
+    addSealedEntry(db, runtime, 'entry-1', TEST_SECRET, {
+      allowlist: ['api.example.com'],
+      auto: true,
+    })
+    const deps = {
+      db,
+      runtime,
+      approval,
+      agent: { id: 'agent-1' },
+      toolName: 'vault_reveal',
+      callId: 'call-9',
+      now: () => 7000,
+      audit: audit.sink,
+    }
+    assert.equal(await revealVaultEntry(deps, 'entry-1'), TEST_SECRET)
+    assert.equal(await revealVaultEntry(deps, 'entry-1'), TEST_SECRET)
+    assert.equal(requests.length, 2, 'every reveal asks, even for the same entry')
+    assert.equal(requests[0].toolName, 'vault_reveal')
+    assert.equal(requests[0].callId, 'call-9')
+    assert.deepEqual(requests[0].agent, { id: 'agent-1' })
+
+    const row = getVaultEntry(db, 'entry-1')!
+    assert.equal(row.uses, 2)
+    assert.equal(row.lastUsedAt, 7000)
+    const audits = audit.rows.filter((entry) => entry.action === 'vault_reveal')
+    assert.equal(audits.length, 2)
+    assert.deepEqual(audits[0].detail, { id: 'entry-1', outcome: 'allowed-once', ok: true })
+    assert.doesNotMatch(JSON.stringify(audits), new RegExp(TEST_SECRET.slice(0, 12)))
+  } finally {
+    db.close()
+  }
+})
+
+test('revealVaultEntry fails closed when the approval service throws or the vault is locked', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const audit = makeAuditSink()
+  try {
+    addSealedEntry(db, runtime, 'entry-1', TEST_SECRET)
+    await assert.rejects(
+      () =>
+        revealVaultEntry(
+          {
+            db,
+            runtime,
+            approval: fakeApproval(async () => {
+              throw new Error('no open turn')
+            }).approval,
+            agent: {},
+            toolName: 'vault_reveal',
+            audit: audit.sink,
+          },
+          'entry-1',
+        ),
+      (error: unknown) =>
+        error instanceof VaultApprovalError && error.code === 'approval-unavailable',
+    )
+    runtime.setUnlocked(false)
+    const { approval, requests } = fakeApproval('allowed-once')
+    await assert.rejects(
+      () =>
+        revealVaultEntry(
+          { db, runtime, approval, agent: {}, toolName: 'vault_reveal', audit: audit.sink },
+          'entry-1',
+        ),
+      /locked/i,
+    )
+    assert.equal(requests.length, 0, 'a locked vault asks nobody')
+  } finally {
+    db.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Export / import
+// ---------------------------------------------------------------------------
+
+function decodeExportBlob(blob: string): Record<string, unknown> {
+  return JSON.parse(Buffer.from(blob, 'base64').toString('utf8')) as Record<string, unknown>
+}
+
+test('exportVault encrypts plaintext entries under a fresh passphrase key', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  try {
+    addSealedEntry(db, runtime, 'entry-1', TEST_SECRET, {
+      allowlist: ['api.example.com'],
+      auto: true,
+      meta: { source: 'auto-capture', pattern: 'openai-key' },
+    })
+    addSealedEntry(db, runtime, 'entry-2', 'second-secret-value', { allowlist: [] })
+
+    const result = await exportVault({
+      db,
+      runtime,
+      passphrase: 'export-pass',
+      now: () => 9000,
+      scrypt: FAST_SCRYPT,
+    })
+    assert.equal(result.entries, 2)
+    const envelope = decodeExportBlob(result.blob)
+    for (const field of ['salt', 'nonce', 'tag', 'ciphertext']) {
+      assert.equal(typeof envelope[field], 'string', `the envelope carries ${field}`)
+    }
+    assert.equal(envelope.N, FAST_SCRYPT.N)
+    assert.equal(envelope.r, FAST_SCRYPT.r)
+    assert.equal(envelope.p, FAST_SCRYPT.p)
+    assert.ok(!result.blob.includes(TEST_SECRET), 'the blob never contains plaintext')
+    assert.ok(!JSON.stringify(envelope).includes(TEST_SECRET))
+
+    const audits = auditRows(db, 'vault_export')
+    assert.equal(audits.length, 1)
+    assert.doesNotMatch(JSON.stringify(audits), new RegExp(TEST_SECRET.slice(0, 12)))
+  } finally {
+    db.close()
+  }
+})
+
+test('export and import round-trip entries while preserving allowlist, auto and meta', async () => {
+  const source = makeDb()
+  const sourceRuntime = makeRuntime()
+  const target = makeDb()
+  const targetRuntime = makeRuntime()
+  try {
+    addSealedEntry(source, sourceRuntime, 'entry-1', TEST_SECRET, {
+      allowlist: ['api.example.com', 'API.Example.COM:8443'],
+      auto: true,
+      meta: { source: 'auto-capture', pattern: 'openai-key' },
+    })
+    const exported = await exportVault({
+      db: source,
+      runtime: sourceRuntime,
+      passphrase: 'export-pass',
+      scrypt: FAST_SCRYPT,
+    })
+
+    const imported = await importVault({
+      db: target,
+      runtime: targetRuntime,
+      passphrase: 'export-pass',
+      blob: exported.blob,
+      now: () => 10_000,
+      scrypt: FAST_SCRYPT,
+    })
+    assert.deepEqual(imported, { imported: 1, skipped: 0 })
+
+    const row = getVaultEntry(target, 'entry-1')!
+    assert.deepEqual(row.allowlist, ['api.example.com', 'API.Example.COM:8443'])
+    assert.equal(row.auto, true)
+    assert.deepEqual(row.meta, { source: 'auto-capture', pattern: 'openai-key' })
+    assert.equal(
+      targetRuntime.openEntry({ ciphertext: row.ciphertext, nonce: row.nonce, tag: row.tag }, aadOf('entry-1')),
+      TEST_SECRET,
+    )
+    assert.equal(row.fingerprint, fingerprintOf(targetRuntime.mk, TEST_SECRET))
+
+    const audits = auditRows(target, 'vault_import')
+    assert.equal(audits.length, 1)
+    assert.doesNotMatch(JSON.stringify(audits), new RegExp(TEST_SECRET.slice(0, 12)))
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('importVault skips ids and fingerprints it already holds', async () => {
+  const source = makeDb()
+  const sourceRuntime = makeRuntime()
+  const target = makeDb()
+  const targetRuntime = makeRuntime()
+  try {
+    addSealedEntry(source, sourceRuntime, 'entry-1', TEST_SECRET, { allowlist: [] })
+    addSealedEntry(source, sourceRuntime, 'entry-2', 'another-secret-value', { allowlist: [] })
+    const exported = await exportVault({
+      db: source,
+      runtime: sourceRuntime,
+      passphrase: 'pass',
+      scrypt: FAST_SCRYPT,
+    })
+    const deps = {
+      db: target,
+      runtime: targetRuntime,
+      passphrase: 'pass',
+      blob: exported.blob,
+      scrypt: FAST_SCRYPT,
+    }
+    // The target already holds the same secret under a different id: that entry
+    // is skipped by fingerprint, while the unseen secret is imported once.
+    addSealedEntry(target, targetRuntime, 'existing', TEST_SECRET, { allowlist: [] })
+    const firstImport = await importVault(deps)
+    assert.deepEqual(firstImport, { imported: 1, skipped: 1 })
+    assert.deepEqual(await importVault(deps), { imported: 0, skipped: 2 })
+    assert.equal(getVaultEntry(target, 'entry-1'), null, 'the duplicate fingerprint is not stored')
+    assert.equal(countVaultEntries(target), 2)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('importVault separates a wrong passphrase from a corrupt export blob', async () => {
+  const source = makeDb()
+  const sourceRuntime = makeRuntime()
+  const target = makeDb()
+  const targetRuntime = makeRuntime()
+  try {
+    addSealedEntry(source, sourceRuntime, 'entry-1', TEST_SECRET)
+    const exported = await exportVault({
+      db: source,
+      runtime: sourceRuntime,
+      passphrase: 'right-pass',
+      scrypt: FAST_SCRYPT,
+    })
+    await assert.rejects(
+      () =>
+        importVault({
+          db: target,
+          runtime: targetRuntime,
+          passphrase: 'wrong-pass',
+          blob: exported.blob,
+          scrypt: FAST_SCRYPT,
+        }),
+      (error: unknown) =>
+        error instanceof VaultExportError && error.code === 'wrong-export-passphrase',
+    )
+    await assert.rejects(
+      () =>
+        importVault({
+          db: target,
+          runtime: targetRuntime,
+          passphrase: 'right-pass',
+          blob: 'not-a-blob',
+          scrypt: FAST_SCRYPT,
+        }),
+      (error: unknown) => error instanceof VaultExportError && error.code === 'corrupt-export',
+    )
+    const envelope = decodeExportBlob(exported.blob)
+    envelope.nonce = 'AAAA'
+    await assert.rejects(
+      () =>
+        importVault({
+          db: target,
+          runtime: targetRuntime,
+          passphrase: 'right-pass',
+          blob: Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64'),
+          scrypt: FAST_SCRYPT,
+        }),
+      (error: unknown) => error instanceof VaultExportError && error.code === 'corrupt-export',
+    )
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('exportVault and importVault require an unlocked vault', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  try {
+    runtime.setUnlocked(false)
+    await assert.rejects(
+      () => exportVault({ db, runtime, passphrase: 'p', scrypt: FAST_SCRYPT }),
+      /locked/i,
+    )
+    await assert.rejects(
+      () => importVault({ db, runtime, passphrase: 'p', blob: 'x', scrypt: FAST_SCRYPT }),
+      /locked/i,
+    )
+  } finally {
+    db.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// The eight vault tools, wired through `apply`
+// ---------------------------------------------------------------------------
+
+interface RegisteredVaultTool {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  output: unknown
+  execute(args: unknown, exec?: unknown): Promise<unknown>
+}
+
+interface VaultToolHarness {
+  ctx: unknown
+  tools: Map<string, RegisteredVaultTool>
+  warnings: string[]
+  dispose(): void
+}
+
+/** Minimal host around `apply` for the vault tools. */
+function makeToolHarness(options: { approval?: VaultApproval; logger?: boolean } = {}): VaultToolHarness {
+  const tools = new Map<string, RegisteredVaultTool>()
+  const warnings: string[] = []
+  const disposers: Array<() => void> = []
+  const ctx = {
+    effect(effect: () => () => void) {
+      const dispose = effect()
+      disposers.push(dispose)
+      return () => {}
+    },
+    get(name: string) {
+      if (name === 'approval') return options.approval
+      if (name === 'credentials') return { get: async () => 'fake-key' }
+      return undefined
+    },
+    on() {
+      return () => {}
+    },
+    systemPrompt: { section: () => () => {} },
+    tools: {
+      register(tool: RegisteredVaultTool) {
+        tools.set(tool.name, tool)
+        return () => tools.delete(tool.name)
+      },
+    },
+    ...(options.logger === false
+      ? {}
+      : {
+          logger: {
+            warn(message: string) {
+              warnings.push(message)
+            },
+            info() {},
+            error() {},
+            debug() {},
+          },
+        }),
+  }
+  return {
+    ctx,
+    tools,
+    warnings,
+    dispose() {
+      while (disposers.length > 0) disposers.pop()!()
+    },
+  }
+}
+
+const VAULT_TOOL_NAMES = [
+  'vault_add',
+  'vault_delete',
+  'vault_export',
+  'vault_import',
+  'vault_list',
+  'vault_reveal',
+  'vault_rotate',
+  'vault_use',
+]
+
+function vaultTool(harness: VaultToolHarness, name: string): RegisteredVaultTool {
+  const tool = harness.tools.get(name)
+  assert.ok(tool, `tool ${name} is registered`)
+  return tool
+}
+
+function applyTools(
+  harness: VaultToolHarness,
+  options: { dataDir?: string; runtime?: VaultRuntime | null; config?: Record<string, unknown>; fetchImpl?: typeof fetch } = {},
+): void {
+  const dataDir = options.dataDir ?? makeDataDir()
+  const config: Record<string, unknown> = { dataDir, ...(options.config ?? {}) }
+  apply(
+    harness.ctx as never,
+    Config(config as never),
+    {
+      ...(options.runtime === undefined ? {} : { vaultRuntime: options.runtime ?? undefined }),
+      ...(options.fetchImpl === undefined ? {} : { vaultFetchImpl: options.fetchImpl }),
+      vaultScrypt: FAST_SCRYPT,
+    } as never,
+  )
+}
+
+test('apply registers all eight vault tools and reports a disabled vault', async () => {
+  const dataDir = makeDataDir()
+  const runtime = makeRuntime()
+  const harness = makeToolHarness()
+  try {
+    applyTools(harness, { dataDir, runtime })
+    for (const name of VAULT_TOOL_NAMES) assert.ok(harness.tools.has(name), `missing tool ${name}`)
+    assert.equal(harness.tools.size, 15, 'seven memory tools plus eight vault tools')
+
+    const disabled = makeToolHarness()
+    try {
+      applyTools(disabled, { dataDir: makeDataDir(), runtime: null, config: { vault: { enabled: false } } })
+      const result = await vaultTool(disabled, 'vault_list').execute({})
+      assert.deepEqual(result, { ok: false, error: 'vault-disabled' })
+    } finally {
+      disabled.dispose()
+    }
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('every vault tool fails closed while the vault is locked', async () => {
+  const dataDir = makeDataDir()
+  const runtime = makeRuntime()
+  runtime.setUnlocked(false)
+  const harness = makeToolHarness()
+  try {
+    applyTools(harness, { dataDir, runtime })
+    const calls: Array<[string, unknown]> = [
+      ['vault_add', { label: 'x', secret: TEST_SECRET }],
+      ['vault_list', {}],
+      ['vault_rotate', { id: 'entry-1' }],
+      ['vault_delete', { id: 'entry-1' }],
+      ['vault_use', { id: 'entry-1', url: 'https://api.example.com/' }],
+      ['vault_reveal', { id: 'entry-1' }],
+      ['vault_export', { passphrase: 'p' }],
+      ['vault_import', { blob: 'x', passphrase: 'p' }],
+    ]
+    for (const [name, args] of calls) {
+      const result = (await vaultTool(harness, name).execute(args, { agent: {} })) as { ok: boolean; error?: string }
+      assert.equal(result.ok, false, `${name} fails while locked`)
+      assert.equal(result.error, 'vault-locked', `${name} reports vault-locked`)
+    }
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('vault_add stores the secret without returning it and vault_list stays metadata-only', async () => {
+  const dataDir = makeDataDir()
+  const runtime = makeRuntime()
+  const harness = makeToolHarness()
+  try {
+    applyTools(harness, { dataDir, runtime })
+    const added = (await vaultTool(harness, 'vault_add').execute({
+      label: 'Deploy token',
+      secret: TEST_SECRET,
+      allowlist: ['API.Example.COM', ' api.example.com:8443 '],
+      meta: { owner: 'ops' },
+    })) as { ok: boolean; id: string; placeholder: string }
+    assert.equal(added.ok, true)
+    assert.match(added.placeholder, /^\{\{vault:[A-Za-z0-9_-]{1,64}\}\}$/)
+    assert.equal(added.placeholder, `{{vault:${added.id}}}`)
+    assert.ok(!JSON.stringify(added).includes(TEST_SECRET), 'the result never echoes the secret')
+
+    const db = openDb(dataDir)
+    try {
+      const row = getVaultEntry(db, added.id)!
+      assert.equal(row.name, 'Deploy token')
+      assert.deepEqual(row.allowlist, ['api.example.com', 'api.example.com:8443'])
+      assert.deepEqual(row.meta, { owner: 'ops' })
+      assert.equal(runtime.openEntry({ ciphertext: row.ciphertext, nonce: row.nonce, tag: row.tag }, aadOf(added.id)), TEST_SECRET)
+
+      const listed = (await vaultTool(harness, 'vault_list').execute({})) as {
+        ok: boolean
+        entries: Array<Record<string, unknown>>
+      }
+      assert.equal(listed.ok, true)
+      assert.equal(listed.entries.length, 1)
+      const entry = listed.entries[0]
+      assert.equal(entry.id, added.id)
+      assert.equal(entry.name, 'Deploy token')
+      assert.deepEqual(entry.allowlist, ['api.example.com', 'api.example.com:8443'])
+      assert.equal(entry.auto, false)
+      assert.deepEqual(entry.meta, { owner: 'ops' })
+      assert.equal(entry.uses, 0)
+      assert.equal(entry.lastUsedAt, null)
+      assert.ok(!('ciphertext' in entry), 'list never exposes the ciphertext')
+      assert.ok(!('secret' in entry), 'list never exposes a secret')
+      assert.ok(!JSON.stringify(listed).includes(TEST_SECRET))
+    } finally {
+      db.close()
+    }
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('vault_rotate re-encrypts with a new nonce and vault_delete removes the entry', async () => {
+  const dataDir = makeDataDir()
+  const runtime = makeRuntime()
+  const harness = makeToolHarness()
+  try {
+    applyTools(harness, { dataDir, runtime })
+    const added = (await vaultTool(harness, 'vault_add').execute({
+      label: 'Rotate me',
+      secret: TEST_SECRET,
+      allowlist: ['api.example.com'],
+    })) as { id: string }
+
+    const db = openDb(dataDir)
+    try {
+      const before = getVaultEntry(db, added.id)!
+      const rotated = (await vaultTool(harness, 'vault_rotate').execute({ id: added.id })) as {
+        ok: boolean
+        id: string
+        placeholder: string
+      }
+      assert.equal(rotated.ok, true)
+      assert.equal(rotated.placeholder, `{{vault:${added.id}}}`)
+      const after = getVaultEntry(db, added.id)!
+      assert.notDeepEqual(after.nonce, before.nonce, 'rotate uses a fresh nonce')
+      assert.notDeepEqual(after.ciphertext, before.ciphertext)
+      assert.equal(runtime.openEntry({ ciphertext: after.ciphertext, nonce: after.nonce, tag: after.tag }, aadOf(added.id)), TEST_SECRET)
+      assert.deepEqual(after.allowlist, ['api.example.com'])
+
+      const deleted = (await vaultTool(harness, 'vault_delete').execute({ id: added.id })) as {
+        ok: boolean
+        deleted: boolean
+        id: string
+      }
+      assert.deepEqual(deleted, { ok: true, deleted: true, id: added.id })
+      assert.equal(getVaultEntry(db, added.id), null)
+      const again = (await vaultTool(harness, 'vault_delete').execute({ id: added.id })) as {
+        ok: boolean
+        deleted: boolean
+      }
+      assert.deepEqual(again, { ok: true, deleted: false, id: added.id })
+    } finally {
+      db.close()
+    }
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('vault_use injects the secret and returns a redacted summary through the tool', async () => {
+  const dataDir = makeDataDir()
+  const runtime = makeRuntime()
+  const harness = makeToolHarness()
+  const { fetchImpl, calls } = fakeFetch(
+    () => new Response(`{"echo":"${TEST_SECRET}"}`, { status: 200 }),
+  )
+  try {
+    applyTools(harness, { dataDir, runtime, fetchImpl })
+    const added = (await vaultTool(harness, 'vault_add').execute({
+      label: 'Use me',
+      secret: TEST_SECRET,
+      allowlist: ['api.example.com'],
+    })) as { id: string }
+
+    const used = (await vaultTool(harness, 'vault_use').execute({
+      id: added.id,
+      url: 'https://api.example.com/v1?key={{secret}}',
+      method: 'get',
+      headers: { 'x-api-key': '{{secret}}' },
+    })) as Record<string, unknown>
+    assert.equal(used.ok, true)
+    assert.equal(used.status, 200)
+    assert.equal(used.host, 'api.example.com')
+    assert.equal(used.truncated, false)
+    assert.ok(!JSON.stringify(used).includes(TEST_SECRET), 'the tool summary never carries the secret')
+
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].url, new RegExp(TEST_SECRET))
+    const headers = calls[0].init.headers as Record<string, string>
+    assert.equal(headers['x-api-key'], TEST_SECRET)
+
+    assert.deepEqual(
+      (await vaultTool(harness, 'vault_use').execute({
+        id: added.id,
+        url: 'https://evil.example.com/',
+      })) as { ok: boolean; error: string },
+      { ok: false, error: 'host-not-allowed' },
+    )
+    assert.deepEqual(
+      (await vaultTool(harness, 'vault_use').execute({
+        id: added.id,
+        url: 'https://api.example.com/',
+        method: 'TRACE',
+      })) as { ok: boolean; error: string },
+      { ok: false, error: 'invalid-method' },
+    )
+    assert.equal(calls.length, 1, 'only the accepted request was sent')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('vault_reveal goes through the approval service on every call', async () => {
+  const dataDir = makeDataDir()
+  const runtime = makeRuntime()
+  const db = openDb(dataDir)
+  try {
+    addSealedEntry(db, runtime, 'entry-1', TEST_SECRET)
+  } finally {
+    db.close()
+  }
+
+  const { approval, requests } = fakeApproval('allowed-once')
+  const harness = makeToolHarness({ approval })
+  try {
+    applyTools(harness, { dataDir, runtime })
+    const result = (await vaultTool(harness, 'vault_reveal').execute(
+      { id: 'entry-1' },
+      { agent: { id: 'agent-1' }, callId: 'call-7' },
+    )) as { ok: boolean; secret: string }
+    assert.deepEqual(result, { ok: true, secret: TEST_SECRET })
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].toolName, 'vault_reveal')
+    assert.equal(requests[0].callId, 'call-7')
+
+    // A second call asks again; a denial is an error, not a secret.
+    const deniedHarness = makeToolHarness({ approval: fakeApproval('rejected').approval })
+    try {
+      applyTools(deniedHarness, { dataDir, runtime })
+      assert.deepEqual(
+        (await vaultTool(deniedHarness, 'vault_reveal').execute(
+          { id: 'entry-1' },
+          { agent: { id: 'agent-1' } },
+        )) as { ok: boolean; error: string },
+        { ok: false, error: 'approval-denied' },
+      )
+    } finally {
+      deniedHarness.dispose()
+    }
+
+    const noAgentHarness = makeToolHarness({ approval: fakeApproval('allowed-once').approval })
+    try {
+      applyTools(noAgentHarness, { dataDir, runtime })
+      assert.deepEqual(
+        (await vaultTool(noAgentHarness, 'vault_reveal').execute({ id: 'entry-1' }, {})) as {
+          ok: boolean
+          error: string
+        },
+        { ok: false, error: 'approval-unavailable' },
+      )
+    } finally {
+      noAgentHarness.dispose()
+    }
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('vault_export and vault_import round-trip entries through the tools', async () => {
+  const dataDir = makeDataDir()
+  const runtime = makeRuntime()
+  const harness = makeToolHarness()
+  try {
+    applyTools(harness, { dataDir, runtime })
+    await vaultTool(harness, 'vault_add').execute({
+      label: 'Exported',
+      secret: TEST_SECRET,
+      allowlist: ['api.example.com'],
+    })
+
+    const exported = (await vaultTool(harness, 'vault_export').execute({
+      passphrase: 'tool-pass',
+    })) as { ok: boolean; blob: string; entries: number }
+    assert.equal(exported.ok, true)
+    assert.equal(exported.entries, 1)
+    assert.ok(!exported.blob.includes(TEST_SECRET))
+
+    const imported = (await vaultTool(harness, 'vault_import').execute({
+      blob: exported.blob,
+      passphrase: 'tool-pass',
+    })) as { ok: boolean; imported: number; skipped: number }
+    assert.deepEqual(imported, { ok: true, imported: 0, skipped: 1 })
+
+    assert.deepEqual(
+      (await vaultTool(harness, 'vault_import').execute({
+        blob: exported.blob,
+        passphrase: 'wrong-pass',
+      })) as { ok: boolean; error: string },
+      { ok: false, error: 'wrong-export-passphrase' },
+    )
+  } finally {
+    harness.dispose()
+  }
+})
+

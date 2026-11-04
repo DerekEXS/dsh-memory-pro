@@ -1157,15 +1157,15 @@ test('injection text keeps placeholders while a resolver can reveal them', () =>
 })
 
 // ---------------------------------------------------------------------------
-// Schema v5
+// Schema v5/v6
 // ---------------------------------------------------------------------------
 
-test('schema v5 gives vault_entries its final columns on a fresh database', () => {
+test('schema v6 gives vault_entries its final columns on a fresh database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 5)
+    assert.equal(SCHEMA_VERSION, 6)
     migrate(db)
-    assert.equal(schemaVersionOf(db), '5')
+    assert.equal(schemaVersionOf(db), '6')
     const columns = tableColumns(db, 'vault_entries')
     for (const column of [
       'id',
@@ -1178,16 +1178,19 @@ test('schema v5 gives vault_entries its final columns on a fresh database', () =
       'last_used_at',
       'uses',
       'meta',
+      'fingerprint',
+      'allowlist',
+      'auto',
     ]) {
       assert.ok(columns.includes(column), `missing vault_entries column ${column}`)
     }
     assert.ok(!columns.includes('label'), 'the legacy label column is replaced by name')
-    const index = db
-      .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_vault_entries_name'",
-      )
-      .get()
-    assert.ok(index, 'the name index exists')
+    for (const indexName of ['idx_vault_entries_name', 'idx_vault_entries_fingerprint']) {
+      const index = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+        .get(indexName)
+      assert.ok(index, `the ${indexName} index exists`)
+    }
   } finally {
     db.close()
   }
@@ -1222,7 +1225,7 @@ test('migrating v4 to v5 rebuilds the legacy vault table and keeps memory data',
     })
 
     migrate(db)
-    assert.equal(schemaVersionOf(db), '5')
+    assert.equal(schemaVersionOf(db), String(SCHEMA_VERSION))
     const columns = tableColumns(db, 'vault_entries')
     assert.ok(columns.includes('name'))
     assert.ok(!columns.includes('label'))
@@ -1253,7 +1256,7 @@ test('migrating v4 to v5 rebuilds the legacy vault table and keeps memory data',
     // Repeating the migration is a no-op and keeps exactly one row.
     migrate(db)
     migrate(db)
-    assert.equal(schemaVersionOf(db), '5')
+    assert.equal(schemaVersionOf(db), String(SCHEMA_VERSION))
     const count = db.prepare('SELECT COUNT(*) AS n FROM vault_entries').get() as { n: number }
     assert.equal(count.n, 1)
   } finally {
