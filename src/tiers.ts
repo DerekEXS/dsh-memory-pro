@@ -1,0 +1,352 @@
+/**
+ * The three-tier memory state machine (design §7).
+ *
+ * Every memory sits in one of three tiers:
+ *
+ * - **L1** is a candidate for automatic injection into the system prompt.
+ * - **L2** is the working set searched by the memory tools.
+ * - **L3** is the cold pool consulted only when L2 has no relevant result.
+ *
+ * Transitions are evaluated in batch by the dream task instead of on every
+ * request (design §7.3), so this module is pure state arithmetic over the rows
+ * of one database: {@link evaluateTiers} reads and decides, and
+ * {@link applyTierChanges} writes the decision plus one audit row per change.
+ * Neither function opens a transaction — the caller (the mechanical dream run)
+ * owns the transaction so a batch commits or rolls back as a unit.
+ *
+ * "Last activity" is `last_hit_at ?? updated_at` (design §7.1). Hits are the
+ * only evidence that matters: a memory that was never hit ages from its last
+ * content update, which keeps a freshly written memory in its tier until the
+ * configured idle window has passed. Background maintenance never counts as a
+ * hit, so a tier change deliberately does not touch `updated_at`; only
+ * forgetting (archiving) records its timestamp.
+ *
+ * Pinned memories (`memories.pinned = 1`) are exempt from every automatic
+ * transition: the pin is an explicit user decision and only
+ * {@link unpinMemory} releases it.
+ */
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import { recordAudit } from './store/audit.ts'
+import { nowMs } from './util/time.ts'
+
+/** Tier transition thresholds, all resolved from `config.tiers` (design §7.2). */
+export interface TierConfig {
+  /** Days without a hit after which an L1 memory drops to L2. */
+  l1IdleDays: number
+  /** Days without a hit after which an L2 memory drops to L3. */
+  l2IdleDays: number
+  /** Hits inside `promoteWindowDays` that promote an L2 memory to L1. */
+  promoteHits: number
+  /** Window, in days, in which promotion hits are counted. */
+  promoteWindowDays: number
+  /** Window, in days, in which one hit revives an L3 memory to L2. */
+  l3ReviveWindowDays: number
+  /** Days without a hit after which an L3 memory is archived (forgotten). */
+  forgetAfterDays: number
+}
+
+/** Why one memory changed tier. */
+export type TierReason = 'l1-idle' | 'l2-idle' | 'promote' | 'revive' | 'forget'
+
+/** One resolved transition. `forget` keeps `to = 3` and archives the row. */
+export interface TierChange {
+  /** Memory id. */
+  id: string
+  /** Tier before the change. */
+  from: number
+  /** Tier after the change. */
+  to: number
+  /** Rule that produced the change. */
+  reason: TierReason
+}
+
+/** Audit actor recorded for automatic transitions. */
+const AUDIT_ACTOR_TIERS = 'tiers'
+
+/** Audit actor recorded for explicit pin/unpin decisions. */
+const AUDIT_ACTOR_MANUAL = 'manual'
+
+/** Milliseconds in one day; configuration and store timestamps are in ms. */
+const DAY_MS = 86_400_000
+
+/**
+ * Coerce one SQLite value to a number.
+ *
+ * @param value Raw column value.
+ * @param fallback Value to use when the column is not numeric.
+ * @returns The numeric value.
+ */
+function numberOr(value: SQLOutputValue, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'bigint') return Number(value)
+  return fallback
+}
+
+/**
+ * Resolve an event time, falling back to the wall clock.
+ *
+ * @param at Caller-supplied event time.
+ * @returns A finite epoch-millisecond timestamp.
+ */
+function timeOf(at: number): number {
+  return typeof at === 'number' && Number.isFinite(at) ? at : nowMs()
+}
+
+/**
+ * The oldest timestamp that still counts as inside a day window.
+ *
+ * @param now Event time in epoch milliseconds.
+ * @param days Window length in days; non-positive values mean "no history".
+ * @returns `now - days * DAY_MS`.
+ */
+function windowStart(now: number, days: number): number {
+  const windowDays = Number.isFinite(days) ? Math.max(0, days) : 0
+  return now - windowDays * DAY_MS
+}
+
+/**
+ * Summarize the last activity of a memory (design §7.1).
+ *
+ * @param lastHitAt Raw `last_hit_at` column value.
+ * @param updatedAt Raw `updated_at` column value.
+ * @returns The hit time when one exists, otherwise the update time.
+ */
+function lastActivityOf(lastHitAt: SQLOutputValue, updatedAt: SQLOutputValue): number {
+  return typeof lastHitAt === 'number' && Number.isFinite(lastHitAt)
+    ? lastHitAt
+    : numberOr(updatedAt, 0)
+}
+
+/**
+ * Evaluate every active, unpinned memory against the tier thresholds.
+ *
+ * Hit windows are read in two grouped queries instead of one query per memory,
+ * so the cost stays linear in the number of hits inside the largest window.
+ * L2 is checked for idleness before promotion — a memory with recent hits can
+ * never be idle, so the order only disambiguates malformed history. L3 is
+ * checked for revival before forgetting for the same reason. The result is
+ * ordered by memory id so a batch is deterministic and easy to audit.
+ *
+ * @param db Open database.
+ * @param now Event time in epoch milliseconds.
+ * @param cfg Resolved tier thresholds.
+ * @returns The transitions to apply, possibly empty.
+ */
+export function evaluateTiers(db: DatabaseSync, now: number, cfg: TierConfig): TierChange[] {
+  const at = timeOf(now)
+  const promoteStart = windowStart(at, cfg.promoteWindowDays)
+  const reviveStart = windowStart(at, cfg.l3ReviveWindowDays)
+
+  const promoteCounts = new Map<string, number>()
+  for (const row of db
+    .prepare(
+      `SELECT memory_id AS id, COUNT(*) AS hits
+         FROM memory_hits
+        WHERE at >= ?
+        GROUP BY memory_id`,
+    )
+    .all(promoteStart)) {
+    promoteCounts.set(String(row.id), Number(row.hits))
+  }
+
+  const recentlyHit = new Set<string>()
+  for (const row of db
+    .prepare('SELECT DISTINCT memory_id AS id FROM memory_hits WHERE at >= ?')
+    .all(reviveStart)) {
+    recentlyHit.add(String(row.id))
+  }
+
+  const requiredPromoteHits = Number.isFinite(cfg.promoteHits)
+    ? Math.floor(cfg.promoteHits)
+    : 0
+
+  const changes: TierChange[] = []
+  const rows = db
+    .prepare(
+      `SELECT id, tier, last_hit_at, updated_at
+         FROM memories
+        WHERE status = 'active' AND pinned = 0
+        ORDER BY id`,
+    )
+    .all()
+
+  for (const row of rows) {
+    const id = String(row.id)
+    const tier = numberOr(row.tier, 2)
+    const lastActivity = lastActivityOf(row.last_hit_at, row.updated_at)
+
+    if (tier === 1) {
+      if (lastActivity < windowStart(at, cfg.l1IdleDays)) {
+        changes.push({ id, from: 1, to: 2, reason: 'l1-idle' })
+      }
+      continue
+    }
+
+    if (tier === 2) {
+      if (lastActivity < windowStart(at, cfg.l2IdleDays)) {
+        changes.push({ id, from: 2, to: 3, reason: 'l2-idle' })
+      } else if (requiredPromoteHits > 0 && (promoteCounts.get(id) ?? 0) >= requiredPromoteHits) {
+        changes.push({ id, from: 2, to: 1, reason: 'promote' })
+      }
+      continue
+    }
+
+    if (tier === 3) {
+      if (recentlyHit.has(id)) {
+        changes.push({ id, from: 3, to: 2, reason: 'revive' })
+      } else if (lastActivity < windowStart(at, cfg.forgetAfterDays)) {
+        // `to = 3` means "stays cold"; the row is archived instead of moved.
+        changes.push({ id, from: 3, to: 3, reason: 'forget' })
+      }
+    }
+  }
+
+  return changes
+}
+
+/**
+ * Apply evaluated transitions and append one audit row per written change.
+ *
+ * The caller owns the transaction (the mechanical dream run wraps the whole
+ * batch). Each statement re-checks `status`/`pinned` so a memory pinned or
+ * archived between evaluation and application is skipped rather than moved
+ * against the user's decision; a skipped change writes no audit row. Forgetting
+ * archives the row, which is reversible per design §7.3.
+ *
+ * @param db Open database.
+ * @param changes Transitions to apply, normally from {@link evaluateTiers}.
+ * @param now Event time in epoch milliseconds.
+ */
+export function applyTierChanges(db: DatabaseSync, changes: readonly TierChange[], now: number): void {
+  const at = timeOf(now)
+  for (const change of changes) {
+    if (change.reason === 'forget') {
+      const result = db
+        .prepare(
+          `UPDATE memories
+              SET status = 'archived', updated_at = ?
+            WHERE id = ? AND status = 'active' AND pinned = 0`,
+        )
+        .run(at, change.id)
+      if (Number(result.changes) === 0) continue
+      recordAudit(db, {
+        actor: AUDIT_ACTOR_TIERS,
+        action: 'forget',
+        memoryId: change.id,
+        detail: { from: change.from, to: change.to },
+        at,
+      })
+      continue
+    }
+
+    const result = db
+      .prepare(
+        `UPDATE memories
+            SET tier = ?
+          WHERE id = ? AND status = 'active' AND pinned = 0`,
+      )
+      .run(change.to, change.id)
+    if (Number(result.changes) === 0) continue
+    recordAudit(db, {
+      actor: AUDIT_ACTOR_TIERS,
+      action: change.reason,
+      memoryId: change.id,
+      detail: { from: change.from, to: change.to },
+      at,
+    })
+  }
+}
+
+/**
+ * Promote the L3 memories a search just revived back to L2.
+ *
+ * The retrieval pipeline records the hit and reports the cold-pool ids it
+ * answered with (design §7.1/R10); revival is immediate rather than waiting for
+ * the next dream run. `tier = 2` is written only for an active, unpinned L3 row,
+ * which makes the call idempotent and safe when a row moved meanwhile. The
+ * caller owns any transaction.
+ *
+ * @param db Open database.
+ * @param ids Memory ids from `diagnostics.revivedFromL3`.
+ * @param now Event time in epoch milliseconds.
+ * @returns The transitions actually applied, one per revived id.
+ */
+export function applyRevivals(db: DatabaseSync, ids: readonly string[], now: number): TierChange[] {
+  const at = timeOf(now)
+  const changes: TierChange[] = []
+  const seen = new Set<string>()
+
+  for (const id of ids) {
+    if (typeof id !== 'string' || id === '' || seen.has(id)) continue
+    seen.add(id)
+    const result = db
+      .prepare(
+        `UPDATE memories
+            SET tier = 2
+          WHERE id = ? AND tier = 3 AND status = 'active' AND pinned = 0`,
+      )
+      .run(id)
+    if (Number(result.changes) === 0) continue
+    recordAudit(db, {
+      actor: AUDIT_ACTOR_TIERS,
+      action: 'revive',
+      memoryId: id,
+      detail: { from: 3, to: 2 },
+      at,
+    })
+    changes.push({ id, from: 3, to: 2, reason: 'revive' })
+  }
+
+  return changes
+}
+
+/**
+ * Pin one memory: force it to L1 and exempt it from automatic transitions.
+ *
+ * Pinning an already pinned memory is a no-op transition but still reports
+ * `true`; audit rows are append-only, so the manual decision is recorded either
+ * way. An unknown id reports `false` and writes nothing.
+ *
+ * @param db Open database.
+ * @param id Memory id.
+ * @param now Event time in epoch milliseconds.
+ * @returns `true` when a memory row matched.
+ */
+export function pinMemory(db: DatabaseSync, id: string, now: number): boolean {
+  const at = timeOf(now)
+  const result = db.prepare('UPDATE memories SET pinned = 1, tier = 1 WHERE id = ?').run(id)
+  if (Number(result.changes) === 0) return false
+  recordAudit(db, {
+    actor: AUDIT_ACTOR_MANUAL,
+    action: 'pin',
+    memoryId: id,
+    detail: { tier: 1 },
+    at,
+  })
+  return true
+}
+
+/**
+ * Release the pin of one memory.
+ *
+ * The manual tier is kept: an unpinned L1 memory drops to L2 only through the
+ * next evaluation, once its idle window has passed. An unknown id reports
+ * `false` and writes nothing.
+ *
+ * @param db Open database.
+ * @param id Memory id.
+ * @param now Event time in epoch milliseconds.
+ * @returns `true` when a memory row matched.
+ */
+export function unpinMemory(db: DatabaseSync, id: string, now: number): boolean {
+  const at = timeOf(now)
+  const result = db.prepare('UPDATE memories SET pinned = 0 WHERE id = ?').run(id)
+  if (Number(result.changes) === 0) return false
+  recordAudit(db, {
+    actor: AUDIT_ACTOR_MANUAL,
+    action: 'unpin',
+    memoryId: id,
+    at,
+  })
+  return true
+}

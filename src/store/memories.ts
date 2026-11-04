@@ -82,6 +82,8 @@ export interface MemoryRow {
   projectKey: string | null
   tier: number
   status: string
+  /** Manually pinned: exempt from automatic tier transitions (design §7.3). */
+  pinned: boolean
   l0: string
   l1: string
   l2: string | null
@@ -268,6 +270,7 @@ export function toMemoryRow(row: Record<string, SQLOutputValue>): MemoryRow {
     projectKey: asNullableText(row.project_key),
     tier: asNumber(row.tier, 2),
     status: asText(row.status),
+    pinned: asNumber(row.pinned, 0) === 1,
     l0: asText(row.l0),
     l1: asText(row.l1),
     l2: asNullableText(row.l2),

@@ -127,9 +127,11 @@ test('save three memories, search one, record hits and report stats', async () =
     assert.deepEqual([...harness.registered.keys()].sort(), [
       'memory_delete',
       'memory_get',
+      'memory_pin',
       'memory_save',
       'memory_search',
       'memory_stats',
+      'memory_unpin',
     ])
 
     const save = harness.registered.get('memory_save')!

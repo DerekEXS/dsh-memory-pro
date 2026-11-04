@@ -162,7 +162,8 @@ export const Config = z.object({
       dailyAt: z.string().default('04:00'),
       idleMinutes: z.natural().default(15),
       hitRetentionDays: z.natural().default(180),
-      vacuumDays: z.natural().default(30),
+      /** Days between two VACUUM runs; 0 vacuums on every dream run. */
+      vacuumEveryDays: z.natural().default(7),
       llmMaxCalls: z.natural().default(20),
       llmMaxTokens: z.natural().default(4000),
     })

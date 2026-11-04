@@ -192,12 +192,13 @@ test('saveMemory maintains search_text and the FTS index', () => {
   }
 })
 
-test('migrate creates the full v1 schema and is idempotent on an empty database', () => {
+test('migrate creates the full current schema and is idempotent on an empty database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    migrate(db, 1)
-    migrate(db, 1)
-    migrate(db, 1)
+    assert.equal(SCHEMA_VERSION, 2)
+    migrate(db)
+    migrate(db)
+    migrate(db)
 
     const version = db
       .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
@@ -223,9 +224,53 @@ test('migrate creates the full v1 schema and is idempotent on an empty database'
     const columns = (
       db.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>
     ).map((column) => column.name)
-    for (const column of ['l2', 'last_injected_at', 'search_text', 'embedding_signature', 'vector']) {
+    for (const column of [
+      'l2',
+      'last_injected_at',
+      'search_text',
+      'embedding_signature',
+      'vector',
+      'pinned',
+    ]) {
       assert.ok(columns.includes(column), `missing memories column ${column}`)
     }
+  } finally {
+    db.close()
+  }
+})
+
+test('migrate upgrades a v1 database to v2 without losing memories', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    migrate(db, 1)
+    assert.equal(schemaVersionOf(db), '1')
+
+    const before = (
+      db.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>
+    ).map((column) => column.name)
+    assert.ok(!before.includes('pinned'), 'v1 has no pinned column yet')
+
+    const id = saveMemory(db, {
+      scope: 'user',
+      kind: 'fact',
+      l0: 'Survives the migration',
+      l1: 'Rows written before the v2 migration keep their content.',
+    })
+
+    migrate(db)
+    assert.equal(schemaVersionOf(db), '2', 'the v1 to v2 migration bumps the version')
+
+    const row = db.prepare('SELECT pinned, l0 FROM memories WHERE id = ?').get(id) as
+      | { pinned: number; l0: string }
+      | undefined
+    assert.ok(row, 'the v1 row survives the upgrade')
+    assert.equal(row.pinned, 0, 'pinned defaults to 0 for existing rows')
+    assert.equal(row.l0, 'Survives the migration')
+    assert.equal(getMemory(db, id)!.pinned, false, 'the decoded row reports the default')
+
+    migrate(db)
+    migrate(db, 2)
+    assert.equal(schemaVersionOf(db), '2', 'repeating the migration is a no-op')
   } finally {
     db.close()
   }

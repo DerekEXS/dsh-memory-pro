@@ -1,0 +1,218 @@
+/**
+ * The mechanical (LLM-free) phase of the dream maintenance task (design §12.2).
+ *
+ * One run performs the cheap, deterministic upkeep of the memory database:
+ *
+ * 1. checkpoint and truncate the write-ahead log so a quiet database really is
+ *    one file on disk;
+ * 2. merge the FTS5 b-tree segments (`optimize`) so search stays fast after many
+ *    extractions;
+ * 3. prune `memory_hits` rows older than `dream.hitRetentionDays`, because hit
+ *    history exists to evaluate the tier windows, not as a permanent log;
+ * 4. evaluate and apply the three-tier transitions of design §7 in one
+ *    transaction, so a batch is atomic and one failure cannot leave half the
+ *    memories moved;
+ * 5. run `EXPLAIN QUERY PLAN` over the tier/status scans the plugin depends on
+ *    and record a warning when one degrades to a full table scan — warnings are
+ *    observability, not failures;
+ * 6. `VACUUM` at most once per `dream.vacuumEveryDays`, tracked in the `meta`
+ *    table so the schedule survives restarts.
+ *
+ * The semantic phase (dedupe, supersede, rewriting — T12) is layered on top of
+ * this by the caller; this module never calls a model and never needs a network.
+ * Errors are thrown: the dream runner records them on the `dream_runs` row and
+ * releases the cross-process lock.
+ */
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import { applyTierChanges, evaluateTiers, type TierConfig } from '../tiers.ts'
+import { nowMs } from '../util/time.ts'
+
+/** Mechanical knobs resolved from the `dream` configuration group. */
+export interface DreamMechConfig {
+  /** Days of hit history to keep; defaults to 180. */
+  hitRetentionDays?: number
+  /** Days between `VACUUM` runs; defaults to 7. */
+  vacuumEveryDays?: number
+}
+
+/** Report of one mechanical run, stored on the `dream_runs` row. */
+export interface DreamStats {
+  /** Event time of the run in Unix epoch milliseconds. */
+  ranAt: number
+  /** Number of tier transitions applied. */
+  tierChanges: number
+  /** Number of transitions that archived a memory. */
+  forgotten: number
+  /** Number of expired hit rows deleted. */
+  hitsPruned: number
+  /** Whether this run performed a `VACUUM`. */
+  vacuumed: boolean
+  /** Non-fatal findings, chiefly query-plan self-check warnings. */
+  warnings: string[]
+}
+
+/** Everything one mechanical run reads. */
+export interface MechanicalConfig {
+  /** Resolved tier thresholds. */
+  tiers: TierConfig
+  /** Mechanical maintenance limits. */
+  dream: DreamMechConfig
+  /** Event time override; defaults to now. */
+  now?: number
+}
+
+/** Milliseconds in one day; the database stores epoch milliseconds. */
+const DAY_MS = 86_400_000
+
+/** Default hit retention from design §7.2. */
+const DEFAULT_HIT_RETENTION_DAYS = 180
+
+/** Default vacuum interval from design §12.2. */
+const DEFAULT_VACUUM_EVERY_DAYS = 7
+
+/** Key of the persisted vacuum timestamp in the `meta` table. */
+const LAST_VACUUM_KEY = 'last_vacuum_at'
+
+/**
+ * Queries whose execution plan must stay index-backed.
+ *
+ * The tier/status scans outside maintenance always filter by scope (the index
+ * is `(scope, project_key, tier, status)`), so a `SCAN memories` here means the
+ * index is missing and retrieval/injection would degrade with table growth.
+ * The deliberately unscoped maintenance scan is not checked: it is a bounded
+ * batch by design.
+ */
+const PLAN_CHECKS: readonly { label: string; sql: string; params: readonly SQLOutputValue[] }[] = [
+  {
+    label: 'tier/status scan by scope',
+    sql: 'SELECT id FROM memories WHERE scope = ? AND tier = ? AND status = ?',
+    params: ['global', 2, 'active'],
+  },
+  {
+    label: 'tier/status scan by scope and project',
+    sql: 'SELECT id FROM memories WHERE scope = ? AND project_key = ? AND tier = ? AND status = ?',
+    params: ['project', '', 2, 'active'],
+  },
+]
+
+/**
+ * Coerce a configured day count to a non-negative number.
+ *
+ * @param value Configured value, possibly missing.
+ * @param fallback Value to use when the configuration is unusable.
+ * @returns A finite non-negative day count.
+ */
+function daysOf(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
+/**
+ * Record one warning per dependent query that has degraded to a table scan.
+ *
+ * `EXPLAIN QUERY PLAN` never mutates the database and cannot fail a run: a
+ * missing table is a schema problem the run itself will already report, so a
+ * failing plan query is ignored rather than masking the real error.
+ *
+ * @param db Open database.
+ * @param warnings Warning sink.
+ */
+function checkQueryPlans(db: DatabaseSync, warnings: string[]): void {
+  for (const check of PLAN_CHECKS) {
+    let rows: Record<string, SQLOutputValue>[]
+    try {
+      rows = db
+        .prepare(`EXPLAIN QUERY PLAN ${check.sql}`)
+        .all(...check.params) as Record<string, SQLOutputValue>[]
+    } catch {
+      continue
+    }
+    const scanned = rows.some((row) => String(row.detail ?? '').trim() === 'SCAN memories')
+    if (scanned) warnings.push(`query plan self-check: ${check.label} falls back to SCAN memories`)
+  }
+}
+
+/**
+ * Run `VACUUM` when the configured interval has elapsed and persist the time.
+ *
+ * The timestamp is written only after the vacuum succeeds, so a failed vacuum is
+ * retried on the next run instead of silently skipping a week. `meta` is
+ * written with an upsert because the key is absent on a fresh database.
+ *
+ * @param db Open database.
+ * @param now Event time in epoch milliseconds.
+ * @param intervalDays Minimum days between two vacuums.
+ * @returns `true` when this run vacuumed.
+ */
+function maybeVacuum(db: DatabaseSync, now: number, intervalDays: number): boolean {
+  const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(LAST_VACUUM_KEY)
+  const last = row === undefined ? Number.NaN : Number(row.value)
+  if (Number.isFinite(last) && now - last < intervalDays * DAY_MS) return false
+
+  db.exec('VACUUM')
+  db.prepare(
+    `INSERT INTO meta (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  ).run(LAST_VACUUM_KEY, String(now))
+  return true
+}
+
+/**
+ * Run the mechanical maintenance phase once.
+ *
+ * The FTS optimize and the tier batch run against the database handed in; the
+ * caller owns the connection (and the cross-process lock, from the dream
+ * runner). The WAL checkpoint is deliberately first: it releases WAL space
+ * before the pruning and tier writes add their own frames.
+ *
+ * @param db Open database.
+ * @param cfg Tier thresholds, mechanical limits and event time.
+ * @returns The run report.
+ * @throws {Error} whatever SQLite reports; the caller records it on `dream_runs`.
+ */
+export async function runMechanical(db: DatabaseSync, cfg: MechanicalConfig): Promise<DreamStats> {
+  const now = typeof cfg.now === 'number' && Number.isFinite(cfg.now) ? cfg.now : nowMs()
+  const warnings: string[] = []
+  const hitRetentionDays = daysOf(cfg.dream.hitRetentionDays, DEFAULT_HIT_RETENTION_DAYS)
+  const vacuumEveryDays = daysOf(cfg.dream.vacuumEveryDays, DEFAULT_VACUUM_EVERY_DAYS)
+
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  db.exec("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
+
+  const pruned = db
+    .prepare('DELETE FROM memory_hits WHERE at < ?')
+    .run(now - hitRetentionDays * DAY_MS)
+
+  let tierChanges = 0
+  let forgotten = 0
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const changes = evaluateTiers(db, now, cfg.tiers)
+    applyTierChanges(db, changes, now)
+    db.exec('COMMIT')
+    tierChanges = changes.length
+    forgotten = changes.filter((change) => change.reason === 'forget').length
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // The original failure is the one to report.
+    }
+    throw error
+  }
+
+  checkQueryPlans(db, warnings)
+
+  const vacuumed = maybeVacuum(db, now, vacuumEveryDays)
+  // The run's own prune/tier/VACUUM writes went through the WAL after the
+  // opening checkpoint; truncate once more so the file left on disk is compact.
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+
+  return {
+    ranAt: now,
+    tierChanges,
+    forgotten,
+    hitsPruned: Number(pruned.changes),
+    vacuumed,
+    warnings,
+  }
+}

@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 1
+export const SCHEMA_VERSION = 2
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -111,8 +111,21 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 `
 
+/**
+ * Schema v2: `memories.pinned`.
+ *
+ * A pinned memory is exempt from every automatic tier transition and is
+ * reported by the UI as manually promoted to L1 (design §7.3). The column is
+ * added with a constant default, which is what lets `ALTER TABLE` fill existing
+ * rows without a table rewrite on SQLite.
+ */
+const V2_DDL = `
+ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+`
+
 const MIGRATIONS: Readonly<Record<number, string>> = {
   1: V1_DDL,
+  2: V2_DDL,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {

@@ -4,9 +4,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { DatabaseSync } from 'node:sqlite'
+import { join } from 'node:path'
 import type { PluginConfig } from './config.ts'
+import type { DreamStats } from './dream/mechanical.ts'
+import { createDreamRunner, createDreamScheduler, type DreamTimer } from './dream/scheduler.ts'
 import { createTurnCollector, createTurnQueue, readAgentMessages, type TurnPayload } from './events.ts'
-import { MEMORY_USAGE_TEXT, createInjector } from './inject.ts'
+import { MEMORY_USAGE_TEXT, createInjector, type PreStepDecision } from './inject.ts'
 import { createEmbedder, type Embedder } from './model/embedding.ts'
 import { decideAdmission, decideDedup, type CandidateRef, type DedupDecision } from './model/dedupe.ts'
 import {
@@ -41,6 +44,7 @@ import {
   type SaveMemoryInput,
 } from './store/memories.ts'
 import { registerMemoryTools } from './tools.ts'
+import { applyRevivals } from './tiers.ts'
 import { redactSecrets, replaceSecrets, scanSecrets, type AutoCaptureHook } from './util/redact.ts'
 import { nowMs } from './util/time.ts'
 
@@ -302,6 +306,158 @@ function warnExtraction(ctx: Context, message: string, error?: unknown): void {
   } catch {
     // Logging must never become the failure it reports.
   }
+}
+
+/**
+ * Structural view of one host slash-command registration (design §7 UI, M4).
+ *
+ * The commands service belongs to the interactive host and is not one of this
+ * plugin's required injections, so it is discovered through `ctx.get` and its
+ * shape is declared locally; a DSH build without it simply has no `/memory`.
+ */
+interface CommandInvocation {
+  /** Everything the user typed after `/memory`. */
+  rawInput?: string
+}
+
+/** What a command handler returns to the adapter. */
+interface CommandResult {
+  /** `success` renders as a confirmation, `error` as a failure. */
+  kind: 'success' | 'error'
+  /** Text the adapter shows outside model history. */
+  text: string
+}
+
+/** One slash command definition. */
+interface CommandDefinition {
+  /** Lowercase command name without the slash. */
+  name: string
+  /** Discovery description. */
+  description: string
+  /** Optional input hint. */
+  input?: { hint?: string }
+  /** Runs against the receiving agent; no model message is created. */
+  handler(invocation: CommandInvocation): CommandResult | Promise<CommandResult>
+}
+
+/** The subset of the host `commands` service this plugin uses. */
+interface CommandService {
+  register(definition: CommandDefinition): () => void
+}
+
+/** Structural view of the host timer service (`ctx.timer`). */
+interface HostTimerService {
+  setTimeout?: (callback: () => void, delay: number) => unknown
+}
+
+/**
+ * Resolve the host command service without requiring it.
+ *
+ * @param ctx Plugin context.
+ * @returns The service when the host mounted one, otherwise `undefined`.
+ */
+function commandServiceOf(ctx: Context): CommandService | undefined {
+  try {
+    const service =
+      typeof ctx.get === 'function'
+        ? (ctx.get('commands') as CommandService | undefined)
+        : undefined
+    if (service !== undefined && typeof service.register === 'function') return service
+  } catch {
+    // A missing commands service is the same as no interactive UI.
+  }
+  return undefined
+}
+
+/**
+ * Adapt the host timer service to the `setTimeout`/`clearTimeout` pair the
+ * dream scheduler expects.
+ *
+ * `ctx.timer.setTimeout` returns a disposer rather than a Node handle, which is
+ * actually better here: clearing a timer means calling its disposer, and the
+ * fiber disposed it automatically if the plugin unloads first.
+ *
+ * @param ctx Plugin context.
+ * @returns A timer pair, or `undefined` when the host has no timer service.
+ */
+function hostTimerOf(ctx: Context): DreamTimer | undefined {
+  let service: HostTimerService | undefined
+  try {
+    service = typeof ctx.get === 'function' ? (ctx.get('timer') as HostTimerService | undefined) : undefined
+  } catch {
+    return undefined
+  }
+  if (service === undefined || service === null || typeof service.setTimeout !== 'function') {
+    return undefined
+  }
+  const host = service
+  return {
+    setTimeout: ((callback: () => void, delay: number) =>
+      host.setTimeout!(callback, Math.min(delay, 2_147_483_647))) as unknown as typeof setTimeout,
+    clearTimeout: ((handle: unknown) => {
+      if (typeof handle === 'function') (handle as () => void)()
+      else if (handle !== undefined && handle !== null) clearTimeout(handle as NodeJS.Timeout)
+    }) as unknown as typeof clearTimeout,
+  }
+}
+
+/**
+ * Coerce a SQLite counter to a number.
+ *
+ * @param value Raw column value.
+ * @returns The numeric value, or `0`.
+ */
+function countOf(value: unknown): number {
+  const parsed = Number(value ?? 0)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+/**
+ * One-line store summary printed by `/memory` (design §7.3 report surface).
+ *
+ * @param db Open memory database.
+ * @returns Active memory totals by tier plus the latest dream run.
+ */
+function memorySummary(db: DatabaseSync): string {
+  const tiers: Record<number, number> = { 1: 0, 2: 0, 3: 0 }
+  let total = 0
+  for (const row of db
+    .prepare(
+      `SELECT tier AS tier, COUNT(*) AS total
+         FROM memories
+        WHERE status = 'active'
+        GROUP BY tier`,
+    )
+    .all()) {
+    const count = countOf(row.total)
+    total += count
+    tiers[countOf(row.tier)] = count
+  }
+
+  const last = db
+    .prepare('SELECT started_at, trigger FROM dream_runs ORDER BY id DESC LIMIT 1')
+    .get()
+  const lastDream =
+    last === undefined
+      ? 'no dream runs yet'
+      : `last dream ${new Date(countOf(last.started_at)).toISOString()} (${String(last.trigger)})`
+
+  return `memories: ${total} active (L1 ${tiers[1]}, L2 ${tiers[2]}, L3 ${tiers[3]}) · ${lastDream}`
+}
+
+/**
+ * One-line dream report printed by `/memory dream`.
+ *
+ * @param stats Report returned by the mechanical run.
+ * @param trigger Trigger name for the header.
+ * @returns A compact human-readable summary.
+ */
+function dreamSummary(stats: DreamStats, trigger: string): string {
+  const warnings =
+    stats.warnings.length === 0 ? '' : ` · warnings: ${stats.warnings.join('; ')}`
+  return `dream (${trigger}) at ${new Date(stats.ranAt).toISOString()}: ${stats.tierChanges} tier change(s), ${stats.forgotten} forgotten, ${stats.hitsPruned} hit(s) pruned, ${
+    stats.vacuumed ? 'vacuumed' : 'no vacuum'
+  }${warnings}`
 }
 
 /**
@@ -896,6 +1052,13 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
 export interface ApplyDeps {
   /** Vault capture used to store detected secrets before extraction sees them. */
   autoCaptureHook?: AutoCaptureHook
+  /**
+   * Timer primitives for the dream scheduler. Production resolves the host
+   * timer service (`ctx.timer`); tests inject a fake timer or omit both, in
+   * which case the daily/idle schedule stays off and manual dream runs still
+   * work.
+   */
+  schedulerTimer?: DreamTimer
 }
 
 /**
@@ -912,11 +1075,26 @@ export interface ApplyDeps {
  * @param deps Optional injected dependencies; production loads without any.
  */
 export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}): void {
-  const db = openDb(resolveDataDir(config.dataDir))
+  const dataDir = resolveDataDir(config.dataDir)
+  const db = openDb(dataDir)
+  const lockPath = join(dataDir, 'memory.lock')
 
   let runtime: RetrievalRuntime | null = null
   const retrieval = (): RetrievalRuntime => (runtime ??= createRetrievalRuntime(db, config, ctx))
-  const search = (input: SearchInput): Promise<SearchOutput> => retrieval().pipeline.search(input)
+  const search = async (input: SearchInput): Promise<SearchOutput> => {
+    const output = await retrieval().pipeline.search(input)
+    // An L3 answer revives its memories immediately (design §7.1/R10): the
+    // pipeline already recorded the hit, this moves the tier back to L2. The
+    // answer exists by now, so a failed revival is a warning, never a failure.
+    if (output.diagnostics.revivedFromL3.length > 0) {
+      try {
+        applyRevivals(db, output.diagnostics.revivedFromL3, nowMs())
+      } catch (error) {
+        warnExtraction(ctx, 'memory revival after an L3 search failed', error)
+      }
+    }
+    return output
+  }
 
   const injector = createInjector(
     {
@@ -942,6 +1120,87 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     () => ctx.on('agent/pre-step', injector.handlePreStep),
     'dsh-memory-pro: inject l1 memories',
   )
+
+  // Dream maintenance (M4, design §12): the mechanical phase runs behind a
+  // cross-process lock, triggered daily, after an idle window, or manually via
+  // `/memory dream`. The scheduler only arms timers when the host exposes a
+  // timer service (or a test injects one); the manual trigger always works.
+  const dreamLogger = { warn: (message: string) => warnExtraction(ctx, message) }
+  const runDream = createDreamRunner({
+    db,
+    lockPath,
+    tiers: config.tiers,
+    dream: config.dream,
+    now: nowMs,
+    logger: dreamLogger,
+  })
+  const dreamTimer = deps.schedulerTimer ?? hostTimerOf(ctx)
+  const dreamScheduler = createDreamScheduler({
+    run: runDream,
+    lockPath,
+    dailyAt: config.dream.dailyAt,
+    idleMinutes: config.dream.idleMinutes,
+    enabled: config.dream.enabled,
+    ...(dreamTimer === undefined ? {} : { timer: dreamTimer }),
+    now: nowMs,
+    logger: dreamLogger,
+  })
+  ctx.effect(() => () => dreamScheduler.stop(), 'dsh-memory-pro: stop the dream scheduler')
+  if (config.dream.enabled && dreamTimer !== undefined) dreamScheduler.start()
+  // Any agent step is activity: it postpones the idle trigger. This is a
+  // waterfall listener, so it reports the activity and delegates the step.
+  ctx.effect(
+    () =>
+      ctx.on(
+        'agent/pre-step',
+        (payload: unknown, next: () => Promise<PreStepDecision>) => {
+          dreamScheduler.notifyActivity()
+          return next()
+        },
+      ),
+    'dsh-memory-pro: track dream-scheduler activity',
+  )
+
+  // `/memory` reports the store and `/memory dream` runs maintenance now. The
+  // commands service is optional: a non-interactive host simply gets no command.
+  const commands = commandServiceOf(ctx)
+  if (commands !== undefined) {
+    ctx.effect(
+      () =>
+        commands.register({
+          name: 'memory',
+          description:
+            'Show long-term memory statistics, or run the dream maintenance task now with /memory dream.',
+          input: { hint: '[dream]' },
+          async handler(invocation: CommandInvocation): Promise<CommandResult> {
+            const raw =
+              typeof invocation?.rawInput === 'string' ? invocation.rawInput.trim() : ''
+            if (raw === '') return { kind: 'success', text: memorySummary(db) }
+            if (raw === 'dream') {
+              if (!config.dream.enabled) {
+                return {
+                  kind: 'error',
+                  text: 'dream is disabled: set dream.enabled = true to run maintenance',
+                }
+              }
+              const stats = await dreamScheduler.runNow()
+              if (stats === null) {
+                return {
+                  kind: 'error',
+                  text: 'dream did not run: another run is in progress or the run failed; see the plugin log',
+                }
+              }
+              return { kind: 'success', text: dreamSummary(stats, 'manual') }
+            }
+            return {
+              kind: 'error',
+              text: `unknown /memory argument "${raw}" (supported: dream)`,
+            }
+          },
+        }),
+      'dsh-memory-pro: /memory command',
+    )
+  }
 
   // Extraction (M3): collect the last exchange of a finished turn, debounce it
   // per session, redact secrets before the model sees the fragment, ask the

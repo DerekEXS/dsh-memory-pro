@@ -1,0 +1,352 @@
+import { after, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
+import { openDb } from '../../src/store/db.ts'
+import { recordHit } from '../../src/store/hits.ts'
+import { getMemory, saveMemory } from '../../src/store/memories.ts'
+import {
+  applyRevivals,
+  applyTierChanges,
+  evaluateTiers,
+  pinMemory,
+  unpinMemory,
+  type TierConfig,
+} from '../../src/tiers.ts'
+
+const createdDirs: string[] = []
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-tiers-'))
+  createdDirs.push(dir)
+  return dir
+}
+
+after(() => {
+  for (const dir of createdDirs) rmSync(dir, { recursive: true, force: true })
+})
+
+/** Fixed clock so every day offset is exact. */
+const NOW = 1_800_000_000_000
+const DAY = 86_400_000
+
+const CFG: TierConfig = {
+  l1IdleDays: 7,
+  l2IdleDays: 30,
+  promoteHits: 3,
+  promoteWindowDays: 30,
+  l3ReviveWindowDays: 30,
+  forgetAfterDays: 90,
+}
+
+function withDb(run: (db: DatabaseSync) => void): void {
+  const db = openDb(makeTempDir())
+  try {
+    run(db)
+  } finally {
+    db.close()
+  }
+}
+
+function makeMemory(db: DatabaseSync, l0: string): string {
+  return saveMemory(db, { scope: 'global', kind: 'fact', l0, l1: `${l0} details` })
+}
+
+/** Set the row's tier and activity timestamps directly, as history would. */
+function place(
+  db: DatabaseSync,
+  id: string,
+  fields: { tier: number; updatedAt?: number; lastHitAt?: number | null; pinned?: number },
+): void {
+  db.prepare(
+    `UPDATE memories
+        SET tier = ?, pinned = ?, updated_at = COALESCE(?, updated_at),
+            last_hit_at = ?
+      WHERE id = ?`,
+  ).run(
+    fields.tier,
+    fields.pinned ?? 0,
+    fields.updatedAt ?? null,
+    fields.lastHitAt === undefined ? null : fields.lastHitAt,
+    id,
+  )
+}
+
+/** Insert a hit row without touching the memory row's activity columns. */
+function rawHit(db: DatabaseSync, id: string, at: number, kind = 'tool'): void {
+  db.prepare('INSERT INTO memory_hits (memory_id, at, kind) VALUES (?, ?, ?)').run(id, at, kind)
+}
+
+function auditRows(db: DatabaseSync, id: string): { actor: string; action: string; detail: string | null }[] {
+  return db
+    .prepare('SELECT actor, action, detail FROM audit_log WHERE memory_id = ? ORDER BY id')
+    .all(id)
+    .map((row) => ({
+      actor: String(row.actor),
+      action: String(row.action),
+      detail: row.detail === null ? null : String(row.detail),
+    }))
+}
+
+test('evaluateTiers demotes an idle L1 memory to L2', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'idle l1')
+    place(db, id, { tier: 1, updatedAt: NOW - 8 * DAY })
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [
+      { id, from: 1, to: 2, reason: 'l1-idle' },
+    ])
+  })
+})
+
+test('evaluateTiers keeps an L1 memory inside the idle window', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'fresh l1')
+    place(db, id, { tier: 1, updatedAt: NOW - 6 * DAY })
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [])
+  })
+})
+
+test('evaluateTiers uses last_hit_at as last activity when it is set', () => {
+  withDb((db) => {
+    // An old content update does not demote a memory that was hit yesterday.
+    const hit = makeMemory(db, 'recently hit l1')
+    place(db, hit, { tier: 1, updatedAt: NOW - 60 * DAY, lastHitAt: NOW - DAY })
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [])
+
+    // A fresh content update does not rescue a memory whose last hit is old.
+    const stale = makeMemory(db, 'stale l1')
+    place(db, stale, { tier: 1, updatedAt: NOW - DAY, lastHitAt: NOW - 10 * DAY })
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [
+      { id: stale, from: 1, to: 2, reason: 'l1-idle' },
+    ])
+  })
+})
+
+test('evaluateTiers demotes an idle L2 memory to L3', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'idle l2')
+    place(db, id, { tier: 2, updatedAt: NOW - 31 * DAY })
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [
+      { id, from: 2, to: 3, reason: 'l2-idle' },
+    ])
+  })
+})
+
+test('evaluateTiers promotes an L2 memory with enough hits inside the window', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'popular l2')
+    place(db, id, { tier: 2, updatedAt: NOW - 60 * DAY })
+    recordHit(db, id, 'tool', { now: NOW - 20 * DAY })
+    recordHit(db, id, 'inject', { now: NOW - 10 * DAY })
+    recordHit(db, id, 'manual', { now: NOW - DAY })
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [
+      { id, from: 2, to: 1, reason: 'promote' },
+    ])
+  })
+})
+
+test('evaluateTiers does not promote an L2 memory below the hit threshold', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'quiet l2')
+    place(db, id, { tier: 2, updatedAt: NOW - 60 * DAY })
+    recordHit(db, id, 'tool', { now: NOW - 20 * DAY })
+    recordHit(db, id, 'tool', { now: NOW - DAY })
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [])
+  })
+})
+
+test('evaluateTiers ignores hits older than the promote window', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'old hits l2')
+    place(db, id, { tier: 2, updatedAt: NOW - DAY })
+    rawHit(db, id, NOW - 31 * DAY)
+    rawHit(db, id, NOW - 40 * DAY)
+    rawHit(db, id, NOW - 50 * DAY)
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [])
+  })
+})
+
+test('evaluateTiers revives an L3 memory hit inside the revive window', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'revived l3')
+    place(db, id, { tier: 3, updatedAt: NOW - 60 * DAY })
+    recordHit(db, id, 'tool', { now: NOW - 5 * DAY })
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [
+      { id, from: 3, to: 2, reason: 'revive' },
+    ])
+  })
+})
+
+test('evaluateTiers does not revive an L3 hit older than the revive window', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'stale l3')
+    place(db, id, { tier: 3, updatedAt: NOW - 60 * DAY })
+    recordHit(db, id, 'tool', { now: NOW - 31 * DAY })
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [])
+  })
+})
+
+test('evaluateTiers forgets an L3 memory idle past forgetAfterDays', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'forgotten l3')
+    place(db, id, { tier: 3, updatedAt: NOW - 91 * DAY })
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [
+      { id, from: 3, to: 3, reason: 'forget' },
+    ])
+  })
+})
+
+test('evaluateTiers skips pinned memories entirely', () => {
+  withDb((db) => {
+    const pinnedL1 = makeMemory(db, 'pinned l1')
+    place(db, pinnedL1, { tier: 1, updatedAt: NOW - 60 * DAY, pinned: 1 })
+    const pinnedL3 = makeMemory(db, 'pinned l3')
+    place(db, pinnedL3, { tier: 3, updatedAt: NOW - 200 * DAY, pinned: 1 })
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [])
+  })
+})
+
+test('applyTierChanges moves tiers, archives forgotten rows and appends audit rows', () => {
+  withDb((db) => {
+    const promoted = makeMemory(db, 'promote me')
+    place(db, promoted, { tier: 2, updatedAt: NOW })
+    const demoted = makeMemory(db, 'demote me')
+    place(db, demoted, { tier: 1, updatedAt: NOW })
+    const forgotten = makeMemory(db, 'forget me')
+    place(db, forgotten, { tier: 3, updatedAt: NOW })
+
+    applyTierChanges(
+      db,
+      [
+        { id: promoted, from: 2, to: 1, reason: 'promote' },
+        { id: demoted, from: 1, to: 2, reason: 'l1-idle' },
+        { id: forgotten, from: 3, to: 3, reason: 'forget' },
+      ],
+      NOW,
+    )
+
+    assert.equal(getMemory(db, promoted)!.tier, 1)
+    assert.equal(getMemory(db, demoted)!.tier, 2)
+    const archived = getMemory(db, forgotten)!
+    assert.equal(archived.tier, 3)
+    assert.equal(archived.status, 'archived')
+
+    assert.deepEqual(
+      auditRows(db, promoted).map((row) => [row.actor, row.action]),
+      [['tiers', 'promote']],
+    )
+    assert.deepEqual(
+      auditRows(db, demoted).map((row) => [row.actor, row.action]),
+      [['tiers', 'l1-idle']],
+    )
+    assert.deepEqual(
+      auditRows(db, forgotten).map((row) => [row.actor, row.action]),
+      [['tiers', 'forget']],
+    )
+    assert.deepEqual(JSON.parse(auditRows(db, forgotten)[0].detail!), { from: 3, to: 3 })
+  })
+})
+
+test('applyTierChanges runs inside the caller transaction instead of opening one', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'batch target')
+    place(db, id, { tier: 1, updatedAt: NOW })
+
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      // A nested BEGIN IMMEDIATE would throw; this call must only write rows.
+      applyTierChanges(db, [{ id, from: 1, to: 2, reason: 'l1-idle' }], NOW)
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+
+    assert.equal(getMemory(db, id)!.tier, 2)
+    assert.equal(auditRows(db, id).length, 1)
+  })
+})
+
+test('applyTierChanges leaves a pinned row untouched and writes no audit', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'pinned target')
+    place(db, id, { tier: 1, updatedAt: NOW, pinned: 1 })
+
+    applyTierChanges(db, [{ id, from: 1, to: 2, reason: 'l1-idle' }], NOW)
+
+    assert.equal(getMemory(db, id)!.tier, 1)
+    assert.deepEqual(auditRows(db, id), [])
+  })
+})
+
+test('applyRevivals promotes L3 memories and is idempotent', () => {
+  withDb((db) => {
+    const first = makeMemory(db, 'revive first')
+    place(db, first, { tier: 3, updatedAt: NOW - 40 * DAY })
+    const second = makeMemory(db, 'revive second')
+    place(db, second, { tier: 3, updatedAt: NOW - 40 * DAY })
+    const l2 = makeMemory(db, 'already l2')
+    place(db, l2, { tier: 2, updatedAt: NOW })
+
+    const changes = applyRevivals(db, [first, second, l2, first], NOW)
+
+    assert.deepEqual(
+      changes,
+      [
+        { id: first, from: 3, to: 2, reason: 'revive' },
+        { id: second, from: 3, to: 2, reason: 'revive' },
+      ],
+      'only L3 rows change, each once',
+    )
+    assert.equal(getMemory(db, first)!.tier, 2)
+    assert.equal(getMemory(db, second)!.tier, 2)
+    assert.deepEqual(
+      auditRows(db, first).map((row) => [row.actor, row.action]),
+      [['tiers', 'revive']],
+    )
+    assert.deepEqual(applyRevivals(db, [first, second], NOW), [], 'a second revival is a no-op')
+  })
+})
+
+test('pinMemory forces tier 1, records audit and unpinMemory releases it', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'pin me')
+    place(db, id, { tier: 3, updatedAt: NOW - 100 * DAY })
+
+    assert.equal(pinMemory(db, id, NOW), true)
+    const pinned = getMemory(db, id)!
+    assert.equal(pinned.pinned, true)
+    assert.equal(pinned.tier, 1)
+    assert.deepEqual(
+      auditRows(db, id).map((row) => [row.actor, row.action]),
+      [['manual', 'pin']],
+    )
+
+    assert.equal(unpinMemory(db, id, NOW), true)
+    const released = getMemory(db, id)!
+    assert.equal(released.pinned, false)
+    assert.equal(released.tier, 1, 'unpin keeps the manual tier until the next evaluation')
+    assert.deepEqual(
+      auditRows(db, id).map((row) => [row.actor, row.action]),
+      [
+        ['manual', 'pin'],
+        ['manual', 'unpin'],
+      ],
+    )
+
+    assert.equal(pinMemory(db, 'missing-id', NOW), false)
+    assert.equal(unpinMemory(db, 'missing-id', NOW), false)
+  })
+})

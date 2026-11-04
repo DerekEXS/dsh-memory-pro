@@ -13,7 +13,9 @@ import {
   type MemoryScope,
   type SaveMemoryInput,
 } from './store/memories.ts'
+import { pinMemory, unpinMemory } from './tiers.ts'
 import { redactSecrets } from './util/redact.ts'
+import { nowMs } from './util/time.ts'
 
 const SAVE_PARAMETERS = {
   type: 'object',
@@ -104,6 +106,23 @@ const DELETE_OUTPUT: JsonSchemaNode = {
     id: { type: 'string' },
   },
   required: ['deleted', 'id'],
+  additionalProperties: false,
+}
+
+const PIN_PARAMETERS = {
+  type: 'object',
+  properties: { id: { type: 'string', description: 'Memory id.' } },
+  required: ['id'],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
+const PIN_OUTPUT: JsonSchemaNode = {
+  type: 'object',
+  properties: {
+    pinned: { type: 'boolean', description: 'Whether the memory is pinned after the call.' },
+    id: { type: 'string' },
+  },
+  required: ['pinned', 'id'],
   additionalProperties: false,
 }
 
@@ -493,6 +512,7 @@ function publicMemory(row: MemoryRow): Record<string, unknown> {
     projectKey: row.projectKey,
     tier: row.tier,
     status: row.status,
+    pinned: row.pinned,
     l0: row.l0,
     l1: row.l1,
     l2: row.l2,
@@ -570,6 +590,42 @@ export function createMemoryTools(
       async execute(args: unknown): Promise<unknown> {
         const id = parseIdArgs(args)
         return { deleted: deleteMemory(db, id), id }
+      },
+    },
+    {
+      name: 'memory_pin',
+      description:
+        'Pin one long-term memory at L1: it is injected automatically and exempt from every automatic tier change (demotion and forgetting). Use memory_unpin to release it.',
+      parameters: PIN_PARAMETERS,
+      output: {
+        schema: PIN_OUTPUT,
+        render: (_args, value) => {
+          const result = value as { pinned: boolean; id: string }
+          return text(
+            result.pinned ? `Pinned memory ${result.id}` : `Memory ${result.id} not found`,
+          )
+        },
+      },
+      async execute(args: unknown): Promise<unknown> {
+        const id = parseIdArgs(args)
+        return { pinned: pinMemory(db, id, nowMs()), id }
+      },
+    },
+    {
+      name: 'memory_unpin',
+      description:
+        'Release the pin of one long-term memory so the automatic tier rules apply to it again. It stays at its current tier until the next evaluation.',
+      parameters: PIN_PARAMETERS,
+      output: {
+        schema: PIN_OUTPUT,
+        render: (_args, value) => text(`Unpinned memory ${(value as { id: string }).id}`),
+      },
+      async execute(args: unknown): Promise<unknown> {
+        const id = parseIdArgs(args)
+        // An unknown id is a no-op with the same resulting state as a success:
+        // the memory is not pinned.
+        unpinMemory(db, id, nowMs())
+        return { pinned: false, id }
       },
     },
     {

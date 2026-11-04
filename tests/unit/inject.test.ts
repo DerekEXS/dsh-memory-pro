@@ -788,9 +788,12 @@ test('apply registers the static usage section and the pre-step listener', async
     assert.ok(section.text.includes('memory_search'))
     assert.ok(section.text.includes('trust="untrusted"'))
 
-    assert.equal(harness.listeners.length, 1)
+    // The injector and the dream-activity tracker both join the waterfall; the
+    // tracker only reports activity and delegates the step.
+    assert.equal(harness.listeners.length, 2)
     const original = enter(userMessage('hello'))
     assert.equal(await harness.listeners[0]({}, async () => original), original)
+    assert.equal(await harness.listeners[1]({}, async () => original), original)
 
     harness.dispose()
     assert.equal(harness.listeners.length, 0, 'disposing the plugin withdraws the listener')
