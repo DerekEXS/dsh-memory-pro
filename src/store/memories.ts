@@ -38,6 +38,37 @@ export interface SaveMemoryInput {
   provenance?: unknown
 }
 
+/** Fresh evidence appended to a merged memory's provenance. */
+export interface MergeProvenanceAppend {
+  /** Session the new evidence came from; kept only when none is stored yet. */
+  sessionId?: string
+  /** Message ids of the new evidence; unioned with the stored ids. */
+  messageIds?: readonly string[]
+  /** Verbatim quote supporting the merge; kept only when none is stored yet. */
+  grounding?: string
+}
+
+/**
+ * Fields a merge may rewrite.
+ *
+ * The caller resolves every value before opening the extraction transaction, so
+ * this patch is applied as one statement with no read-modify-write window.
+ */
+export interface MergePatch {
+  /** New one-line summary. */
+  l0: string
+  /** New structured overview. */
+  l1: string
+  /** Complete replacement tag set. */
+  tags: readonly string[]
+  /** New usefulness score in [0, 1]. */
+  importance: number
+  /** Provenance of the merge evidence; appended to the stored provenance. */
+  provenanceAppend?: MergeProvenanceAppend
+  /** Event time written to `updated_at`. */
+  updatedAt: number
+}
+
 /** One memory row, with JSON columns decoded into JavaScript values. */
 export interface MemoryRow {
   id: string
@@ -89,6 +120,51 @@ export function buildSearchText(input: { l0: string; l1: string; tags?: string[]
  * @returns The generated UUID v7 id.
  */
 export function saveMemory(db: DatabaseSync, input: SaveMemoryInput): string {
+  return insertMemory(db, input, null, null)
+}
+
+/**
+ * Insert one memory together with its embedding.
+ *
+ * The vector and its signature land in the same `INSERT`, so a reader can never
+ * observe a row whose bytes belong to another model (design §8.2). The caller
+ * normally runs inside the extraction transaction; this function never opens a
+ * transaction of its own.
+ *
+ * @param db Open database.
+ * @param input Memory fields; `l2` is optional and defaults to NULL.
+ * @param vector Little-endian float32 bytes, normally from `encodeVector`.
+ * @param signature `${protocol}|${model}|${dim}` of the producing model.
+ * @returns The generated UUID v7 id.
+ * @throws {Error} when the vector is empty or the memory fields are invalid.
+ */
+export function saveMemoryWithVector(
+  db: DatabaseSync,
+  input: SaveMemoryInput,
+  vector: Uint8Array,
+  signature: string | null,
+): string {
+  if (!(vector instanceof Uint8Array) || vector.byteLength === 0) {
+    throw new Error('memory vector must be a non-empty Uint8Array')
+  }
+  return insertMemory(db, input, vector, signature)
+}
+
+/**
+ * Shared insert used by {@link saveMemory} and {@link saveMemoryWithVector}.
+ *
+ * @param db Open database.
+ * @param input Memory fields.
+ * @param vector Encoded vector, or `null` to store none.
+ * @param signature Signature of the producing model, or `null`.
+ * @returns The generated id.
+ */
+function insertMemory(
+  db: DatabaseSync,
+  input: SaveMemoryInput,
+  vector: Uint8Array | null,
+  signature: string | null,
+): string {
   const id = newId()
   const now = nowMs()
   const scope = input.scope
@@ -116,7 +192,7 @@ export function saveMemory(db: DatabaseSync, input: SaveMemoryInput): string {
        id, scope, kind, project_key, tier, status, l0, l1, l2, category,
        importance, confidence, tags, provenance, search_text, created_at, updated_at,
        last_hit_at, last_injected_at, hit_count, promote_score, embedding_signature, vector
-     ) VALUES (?, ?, ?, ?, 2, 'active', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, NULL, NULL)`,
+     ) VALUES (?, ?, ?, ?, 2, 'active', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?)`,
   ).run(
     id,
     scope,
@@ -132,6 +208,8 @@ export function saveMemory(db: DatabaseSync, input: SaveMemoryInput): string {
     buildSearchText({ l0: input.l0, l1: input.l1, tags: [...tags] }),
     now,
     now,
+    signature,
+    vector,
   )
 
   return id
@@ -263,4 +341,182 @@ export function clearMemoryVector(db: DatabaseSync, id: string): void {
 export function deleteMemory(db: DatabaseSync, id: string): boolean {
   const result = db.prepare('DELETE FROM memories WHERE id = ?').run(id)
   return Number(result.changes) > 0
+}
+
+/** Whether a value is a plain object. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Decode a provenance column into a mutable record, tolerating anything.
+ *
+ * @param raw Raw `provenance` column value.
+ * @returns The stored object, or an empty record when there is none.
+ */
+function provenanceRecordOf(raw: SQLOutputValue): Record<string, unknown> {
+  if (typeof raw !== 'string') return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return isRecord(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * Merge fresh evidence into a stored provenance value.
+ *
+ * Message ids are unioned in order, while the session id and the grounding quote
+ * are kept from the first evidence that supplied them: both identify where the
+ * memory originally came from, and a later restatement is not better evidence.
+ * A stored value that is not a JSON object is left untouched when there is
+ * nothing to append.
+ *
+ * @param raw Raw stored column value.
+ * @param append New evidence, when the caller has any.
+ * @returns The serialized provenance, or `null` when there is none.
+ */
+function mergeProvenance(
+  raw: SQLOutputValue,
+  append: MergeProvenanceAppend | undefined,
+): string | null {
+  if (append === undefined) return typeof raw === 'string' ? raw : null
+
+  const base = provenanceRecordOf(raw)
+  const merged: Record<string, unknown> = { ...base }
+
+  const messageIds: string[] = []
+  const pushId = (value: unknown): void => {
+    if (typeof value !== 'string' || value === '' || messageIds.includes(value)) return
+    messageIds.push(value)
+  }
+  for (const id of Array.isArray(base.messageIds) ? base.messageIds : []) pushId(id)
+  for (const id of append.messageIds ?? []) pushId(id)
+  if (messageIds.length > 0) merged.messageIds = messageIds
+
+  const storedSession = typeof base.sessionId === 'string' ? base.sessionId : ''
+  const sessionId = storedSession !== '' ? storedSession : append.sessionId
+  if (typeof sessionId === 'string' && sessionId !== '') merged.sessionId = sessionId
+
+  const storedGrounding = typeof base.grounding === 'string' ? base.grounding : ''
+  const grounding = storedGrounding !== '' ? storedGrounding : append.grounding
+  if (typeof grounding === 'string' && grounding !== '') merged.grounding = grounding
+
+  return JSON.stringify(merged)
+}
+
+/**
+ * Apply a merge to one memory: new text, tags, importance and provenance.
+ *
+ * `search_text` is rebuilt in the same statement, so the `memories_au` trigger
+ * keeps the FTS index in sync and no stale text is searchable. The caller owns
+ * the surrounding transaction; an unknown id reports `false` instead of
+ * throwing so a decision made a moment earlier can degrade to `CREATE`.
+ *
+ * @param db Open database.
+ * @param id Memory id to merge into.
+ * @param patch Resolved merged fields.
+ * @returns `true` when a row was updated, `false` when the id is unknown.
+ * @throws {Error} when the merged text or tags are unusable.
+ */
+export function applyMerge(db: DatabaseSync, id: string, patch: MergePatch): boolean {
+  if (typeof patch.l0 !== 'string' || patch.l0.trim() === '') {
+    throw new Error('memory l0 must be a non-empty string')
+  }
+  if (typeof patch.l1 !== 'string' || patch.l1.trim() === '') {
+    throw new Error('memory l1 must be a non-empty string')
+  }
+  if (!Array.isArray(patch.tags) || patch.tags.some((tag) => typeof tag !== 'string' || tag.trim() === '')) {
+    throw new Error('memory tags must be a list of non-empty strings')
+  }
+  const tags = patch.tags.map((tag) => tag.trim())
+  const importance =
+    typeof patch.importance === 'number' && Number.isFinite(patch.importance) ? patch.importance : 0.5
+  const updatedAt =
+    typeof patch.updatedAt === 'number' && Number.isFinite(patch.updatedAt)
+      ? patch.updatedAt
+      : nowMs()
+
+  const existing = db.prepare('SELECT provenance FROM memories WHERE id = ?').get(id)
+  if (existing === undefined) return false
+
+  const provenance = mergeProvenance(existing.provenance, patch.provenanceAppend)
+  const result = db
+    .prepare(
+      `UPDATE memories
+          SET l0 = ?, l1 = ?, tags = ?, importance = ?, provenance = ?,
+              search_text = ?, updated_at = ?
+        WHERE id = ?`,
+    )
+    .run(
+      patch.l0.trim(),
+      patch.l1.trim(),
+      JSON.stringify(tags),
+      importance,
+      provenance,
+      buildSearchText({ l0: patch.l0.trim(), l1: patch.l1.trim(), tags }),
+      updatedAt,
+      id,
+    )
+  return Number(result.changes) > 0
+}
+
+/**
+ * Archive one memory without deleting it (design §7.3: forgetting is reversible).
+ *
+ * Only an active row is archived, so a repeated call reports `false` and cannot
+ * move the `updated_at` timestamp of an already archived memory.
+ *
+ * @param db Open database.
+ * @param id Memory id.
+ * @param at Event time written to `updated_at`.
+ * @returns `true` when an active row was archived.
+ */
+export function archiveMemory(db: DatabaseSync, id: string, at: number): boolean {
+  if (typeof id !== 'string' || id === '') return false
+  const updatedAt = typeof at === 'number' && Number.isFinite(at) ? at : nowMs()
+  const result = db
+    .prepare("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ? AND status = 'active'")
+    .run(updatedAt, id)
+  return Number(result.changes) > 0
+}
+
+/**
+ * Record one typed edge between two memories.
+ *
+ * Links are append-only: `SUPERSEDE` writes `from_id = new memory`,
+ * `to_id = archived memory`, `rel = 'supersedes'`, which is what the timeline
+ * view reads. The caller owns the surrounding transaction.
+ *
+ * @param db Open database.
+ * @param fromId Source memory id.
+ * @param toId Target memory id.
+ * @param rel Relation name, e.g. `supersedes`.
+ * @param at Event time written to `created_at`.
+ * @throws {Error} on an empty id or relation name.
+ */
+export function addMemoryLink(
+  db: DatabaseSync,
+  fromId: string,
+  toId: string,
+  rel: string,
+  at: number,
+): void {
+  if (typeof fromId !== 'string' || fromId === '') {
+    throw new Error('memory link fromId must be a non-empty string')
+  }
+  if (typeof toId !== 'string' || toId === '') {
+    throw new Error('memory link toId must be a non-empty string')
+  }
+  if (typeof rel !== 'string' || rel.trim() === '') {
+    throw new Error('memory link rel must be a non-empty string')
+  }
+  const createdAt = typeof at === 'number' && Number.isFinite(at) ? at : nowMs()
+  db.prepare('INSERT INTO memory_links (from_id, to_id, rel, created_at) VALUES (?, ?, ?, ?)').run(
+    fromId,
+    toId,
+    rel,
+    createdAt,
+  )
 }

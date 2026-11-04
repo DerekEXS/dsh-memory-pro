@@ -1,0 +1,770 @@
+import { after, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { SQLOutputValue } from 'node:sqlite'
+import type { Context } from '@deepseek-ai/cordis'
+import { Config } from '../../src/config.ts'
+import { apply } from '../../src/index.ts'
+import { encodeVector } from '../../src/retrieval/vectors.ts'
+import { openDb } from '../../src/store/db.ts'
+import { saveMemory, setMemoryVector } from '../../src/store/memories.ts'
+import type { AutoCaptureHook } from '../../src/util/redact.ts'
+
+/** Signature the fake embedder reports; seeded vectors must carry it. */
+const EMBEDDING_SIGNATURE = 'openai-compatible|fake-embed|4'
+
+/** Marker asserted absent from every model request and audit row. */
+const SECRET_MARKER = 'SECRET_MARKER'
+
+/** A conversation secret that must never reach the model or the store. */
+const SECRET = `sk-proj-${SECRET_MARKER}_0123456789`
+
+/** Redaction marker the pipeline substitutes when no vault hook exists. */
+const REDACTED = '[REDACTED:openai-key]'
+
+/** One model request the fake `ctx.llm` received. */
+interface RecordedRequest {
+  provider: string
+  model: string
+  system?: string
+  messages: Array<{ role: string; content: Array<{ type: string; text?: string }> }>
+  temperature?: number
+  signal?: AbortSignal
+}
+
+/** One scripted model response: fixed text or a function of the request. */
+type LlmStep = string | ((options: RecordedRequest) => string)
+
+/** A plugin context that captures `agent/turn-stopping` and serves a fake LLM. */
+interface Harness {
+  ctx: Context
+  listeners: Map<string, unknown[]>
+  requests: RecordedRequest[]
+  warnings: unknown[]
+  events: string[]
+  dispose(): void
+}
+
+const createdDirs: string[] = []
+
+/** Fresh database directory for one test. */
+function makeDataDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-pipeline-'))
+  createdDirs.push(dir)
+  return dir
+}
+
+after(() => {
+  for (const dir of createdDirs) rmSync(dir, { recursive: true, force: true })
+})
+
+/**
+ * Build a minimal host around `apply`.
+ *
+ * @param steps Model responses in call order.
+ * @returns The context, recorded listeners/requests/warnings and a disposer.
+ */
+function makeHarness(steps: readonly LlmStep[]): Harness {
+  const listeners = new Map<string, unknown[]>()
+  const requests: RecordedRequest[] = []
+  const warnings: unknown[] = []
+  const events: string[] = []
+  const disposers: Array<() => void> = []
+
+  const llm = {
+    async *stream(options: RecordedRequest) {
+      requests.push(options)
+      events.push(`llm:${requests.length}`)
+      const step = steps[requests.length - 1]
+      if (step === undefined) throw new Error(`fake LLM has no step for call ${requests.length}`)
+      const response = typeof step === 'function' ? step(options) : step
+      yield { type: 'text-delta', index: 0, text: response }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+
+  const ctx = {
+    effect(effect: () => () => void) {
+      disposers.push(effect())
+      return () => {}
+    },
+    get(name: string) {
+      if (name === 'agentDefaultModel') {
+        return { currentSelection: () => ({ provider: 'fake-provider', model: 'fake-model' }) }
+      }
+      if (name === 'llm') return llm
+      if (name === 'credentials') return { get: async () => 'fake-key' }
+      return undefined
+    },
+    on(event: string, handler: unknown) {
+      listeners.set(event, [...(listeners.get(event) ?? []), handler])
+      return () => {}
+    },
+    llm,
+    logger: {
+      warn(...args: unknown[]) {
+        warnings.push(args)
+      },
+      info() {},
+      error() {},
+      debug() {},
+    },
+    systemPrompt: {
+      section() {
+        return () => {}
+      },
+    },
+    tools: {
+      register() {
+        return () => {}
+      },
+    },
+  }
+
+  return {
+    ctx: ctx as unknown as Context,
+    listeners,
+    requests,
+    warnings,
+    events,
+    dispose() {
+      while (disposers.length > 0) disposers.pop()!()
+    },
+  }
+}
+
+/** Text of the first user message the model received. */
+function promptText(options: RecordedRequest): string {
+  return options.messages[0]?.content[0]?.text ?? ''
+}
+
+/** One derived session message in the shape `lib/types` documents. */
+function message(id: string, role: string, text: string): unknown {
+  return { id, role, content: [{ type: 'text', text }] }
+}
+
+/** A structurally valid live agent with a fake session log. */
+function fakeAgent(options: { sessionId: string; messages: unknown[] }): unknown {
+  return {
+    id: 'agent-1',
+    session: {
+      id: options.sessionId,
+      header: {},
+      deriveMessages: () => options.messages,
+    },
+  }
+}
+
+/** Fire the registered turn-stopping listener. */
+function stopTurn(harness: Harness, agent: unknown): void {
+  const handlers = harness.listeners.get('agent/turn-stopping') ?? []
+  assert.equal(handlers.length, 1, 'apply must subscribe exactly one turn-stopping handler')
+  ;(handlers[0] as (payload: unknown) => unknown)({
+    agent,
+    turn: 1,
+    signal: new AbortController().signal,
+  })
+}
+
+/** Poll a predicate until it holds or the deadline passes. */
+async function waitFor(predicate: () => boolean, label: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
+/** Read rows through a separate connection. */
+function queryAll(
+  dataDir: string,
+  sql: string,
+  ...params: Array<string | number | null>
+): Array<Record<string, SQLOutputValue>> {
+  const db = openDb(dataDir)
+  try {
+    return db.prepare(sql).all(...params) as Array<Record<string, SQLOutputValue>>
+  } finally {
+    db.close()
+  }
+}
+
+/** Count memory rows through a separate connection. */
+function memoryCount(dataDir: string): number {
+  const row = queryAll(dataDir, 'SELECT COUNT(*) AS n FROM memories')[0]
+  return typeof row?.n === 'number' ? row.n : 0
+}
+
+/** Count audit rows through a separate connection. */
+function auditCount(dataDir: string, action?: string): number {
+  const row =
+    action === undefined
+      ? queryAll(dataDir, 'SELECT COUNT(*) AS n FROM audit_log')[0]
+      : queryAll(dataDir, 'SELECT COUNT(*) AS n FROM audit_log WHERE action = ?', action)[0]
+  return typeof row?.n === 'number' ? row.n : 0
+}
+
+/** Every audit row joined into one string, for secret assertions. */
+function auditText(dataDir: string): string {
+  return JSON.stringify(queryAll(dataDir, 'SELECT * FROM audit_log'))
+}
+
+/** Seed one memory with a vector the fake embedder will match. */
+function seedMemory(
+  dataDir: string,
+  input: Parameters<typeof saveMemory>[1],
+  vector: number[] = [1, 0, 0, 0],
+): string {
+  const db = openDb(dataDir)
+  try {
+    const id = saveMemory(db, input)
+    setMemoryVector(db, id, encodeVector(vector), EMBEDDING_SIGNATURE)
+    return id
+  } finally {
+    db.close()
+  }
+}
+
+/** Configuration with a fake, reachable embedding provider. */
+function embeddingConfig(dataDir: string) {
+  return Config({
+    dataDir,
+    embedding: {
+      enabled: true,
+      protocol: 'openai-compatible',
+      baseURL: 'http://fake.local/v1',
+      model: 'fake-embed',
+      dimensions: 4,
+      apiKeyRef: 'fake-key',
+    },
+    rerank: { enabled: false },
+    extraction: { debounceMs: 5 },
+  })
+}
+
+/** Configuration without any embedding provider. */
+function plainConfig(dataDir: string) {
+  return Config({
+    dataDir,
+    embedding: { enabled: false },
+    rerank: { enabled: false },
+    extraction: { debounceMs: 5 },
+  })
+}
+
+/** Install a fake global `fetch` that answers embedding requests. */
+function installEmbeddingFetch(vectorFor: (text: string) => number[]): {
+  inputs: string[]
+  calls: () => number
+  restore: () => void
+} {
+  const original = globalThis.fetch
+  const inputs: string[] = []
+  let calls = 0
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    calls += 1
+    const raw = typeof init?.body === 'string' ? init.body : '{}'
+    const body = JSON.parse(raw) as { input?: unknown }
+    const texts: string[] = Array.isArray(body.input)
+      ? body.input.filter((text): text is string => typeof text === 'string')
+      : []
+    inputs.push(...texts)
+    const data = texts.map((text) => ({ embedding: vectorFor(text) }))
+    return new Response(JSON.stringify({ data }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }) as typeof fetch
+  return {
+    inputs,
+    calls: () => calls,
+    restore: () => {
+      globalThis.fetch = original
+    },
+  }
+}
+
+/** Install a fake global `fetch` that always fails, simulating an outage. */
+function installFailingFetch(message: string): { restore: () => void } {
+  const original = globalThis.fetch
+  globalThis.fetch = (async () => {
+    throw new Error(message)
+  }) as typeof fetch
+  return {
+    restore: () => {
+      globalThis.fetch = original
+    },
+  }
+}
+
+/** Render one extraction response. */
+function extractionResponse(candidates: unknown[]): string {
+  return JSON.stringify({ memories: candidates })
+}
+
+/** Render one dedupe response. */
+function dedupResponse(payload: Record<string, unknown>): string {
+  return JSON.stringify(payload)
+}
+
+/** One ordinary extracted candidate used by the dedupe tests. */
+function pnpmCandidate() {
+  return {
+    kind: 'preference',
+    l0: 'Prefers pnpm over npm',
+    l1: 'The user prefers pnpm for package management.',
+    importance: 0.9,
+    confidence: 0.8,
+    tags: ['pnpm', 'tooling'],
+    grounding: 'we use pnpm here',
+  }
+}
+
+/** The user turn that produces {@link pnpmCandidate}. */
+function pnpmTurn(harness: Harness): void {
+  stopTurn(
+    harness,
+    fakeAgent({
+      sessionId: 'session-1',
+      messages: [
+        message('m1', 'user', 'We use pnpm here, not npm.'),
+        message('m2', 'assistant', 'Noted, pnpm it is.'),
+      ],
+    }),
+  )
+}
+
+test('a secret in the conversation never reaches the model or the store', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    (options) => {
+      const text = promptText(options)
+      const marker = text.includes(REDACTED) ? REDACTED : '[redaction-missing]'
+      return extractionResponse([
+        {
+          kind: 'fact',
+          l0: `API key recorded as ${marker}`,
+          l1: `The turn contained a credential that was stored as ${marker}.`,
+          importance: 0.8,
+          confidence: 0.9,
+          tags: [],
+        },
+      ])
+    },
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', `My API key is ${SECRET}, remember the location.`),
+          message('m2', 'assistant', 'I will remember where the key lives.'),
+        ],
+      }),
+    )
+
+    await waitFor(() => memoryCount(dataDir) === 1, 'one stored memory')
+
+    assert.equal(harness.requests.length, 1)
+    const sent = promptText(harness.requests[0])
+    assert.doesNotMatch(sent, new RegExp(SECRET_MARKER), 'the raw secret never reaches the model')
+    assert.match(sent, /\[REDACTED:openai-key\]/, 'the model sees the redaction marker')
+
+    const row = queryAll(dataDir, 'SELECT l0, l1 FROM memories')[0]
+    assert.match(String(row?.l0), /\[REDACTED:openai-key\]/)
+    assert.match(String(row?.l1), /\[REDACTED:openai-key\]/)
+    assert.doesNotMatch(JSON.stringify(row), new RegExp(SECRET_MARKER))
+
+    const audit = auditText(dataDir)
+    assert.match(audit, /"action":"create"/)
+    assert.doesNotMatch(audit, new RegExp(SECRET_MARKER), 'audit rows never carry the secret')
+    assert.deepEqual(harness.warnings, [])
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('a vault hook captures the secret before the model call', async () => {
+  const dataDir = makeDataDir()
+  const captured: Array<{ value: string; pattern: string }> = []
+  const harness = makeHarness([
+    (options) => {
+      const text = promptText(options)
+      const marker = text.includes('{{vault:entry-1}}') ? '{{vault:entry-1}}' : '[hook-missing]'
+      return extractionResponse([
+        {
+          kind: 'fact',
+          l0: `API key stored at ${marker}`,
+          l1: `The turn referenced ${marker}.`,
+          importance: 0.8,
+          confidence: 0.9,
+          tags: [],
+        },
+      ])
+    },
+  ])
+  const hook: AutoCaptureHook = {
+    async capture(secret) {
+      captured.push({ value: secret.value, pattern: secret.pattern })
+      harness.events.push(`hook:${secret.pattern}`)
+      return '{{vault:entry-1}}'
+    },
+  }
+  try {
+    apply(harness.ctx, plainConfig(dataDir), { autoCaptureHook: hook })
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', `The key is ${SECRET}.`),
+          message('m2', 'assistant', 'Noted.'),
+        ],
+      }),
+    )
+
+    await waitFor(() => memoryCount(dataDir) === 1, 'one stored memory')
+
+    assert.deepEqual(harness.events, ['hook:openai-key', 'llm:1'])
+    assert.equal(captured.length, 1)
+    assert.equal(captured[0].value, SECRET)
+    assert.equal(captured[0].pattern, 'openai-key')
+
+    const sent = promptText(harness.requests[0])
+    assert.match(sent, /\{\{vault:entry-1\}\}/)
+    assert.doesNotMatch(sent, new RegExp(SECRET_MARKER))
+    const row = queryAll(dataDir, 'SELECT l0, l1 FROM memories')[0]
+    assert.match(String(row?.l0), /\{\{vault:entry-1\}\}/)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('autoCapture disabled keeps the vault hook unused', async () => {
+  const dataDir = makeDataDir()
+  let captured = 0
+  const hook: AutoCaptureHook = {
+    async capture() {
+      captured += 1
+      return '{{vault:unused}}'
+    },
+  }
+  const harness = makeHarness([extractionResponse([])])
+  try {
+    apply(
+      harness.ctx,
+      Config({
+        dataDir,
+        embedding: { enabled: false },
+        rerank: { enabled: false },
+        extraction: { debounceMs: 5 },
+        vault: { autoCapture: false },
+      }),
+      { autoCaptureHook: hook },
+    )
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', `The key is ${SECRET}.`),
+          message('m2', 'assistant', 'Noted.'),
+        ],
+      }),
+    )
+
+    await waitFor(() => harness.requests.length === 1, 'one extraction request')
+    assert.equal(captured, 0)
+    assert.match(promptText(harness.requests[0]), /\[REDACTED:openai-key\]/)
+    assert.doesNotMatch(promptText(harness.requests[0]), new RegExp(SECRET_MARKER))
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('a similar memory is merged instead of duplicated', async () => {
+  const dataDir = makeDataDir()
+  const seededId = seedMemory(dataDir, {
+    scope: 'user',
+    kind: 'preference',
+    l0: 'Uses npm',
+    l1: 'The user uses npm for package management.',
+    tags: ['npm'],
+    importance: 0.5,
+    confidence: 0.6,
+    provenance: { sessionId: 'old-session', messageIds: ['old-1'] },
+  })
+  const dedup = dedupResponse({
+    action: 'MERGE',
+    targetId: seededId,
+    mergedL0: 'Prefers pnpm',
+    mergedL1: 'The user prefers pnpm for package management.',
+    tags: ['pnpm', 'tooling'],
+    reason: 'same package manager preference',
+  })
+  const harness = makeHarness([extractionResponse([pnpmCandidate()]), dedup])
+  const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    pnpmTurn(harness)
+
+    await waitFor(() => auditCount(dataDir, 'merge') === 1, 'one merge audit row')
+
+    assert.equal(memoryCount(dataDir), 1, 'a merge updates the existing row')
+    const row = queryAll(dataDir, 'SELECT * FROM memories')[0]
+    assert.equal(row?.id, seededId)
+    assert.equal(row?.status, 'active')
+    assert.equal(row?.l0, 'Prefers pnpm')
+    assert.equal(row?.l1, 'The user prefers pnpm for package management.')
+    assert.equal(row?.importance, 0.9)
+    assert.deepEqual(JSON.parse(String(row?.tags)), ['npm', 'pnpm', 'tooling'])
+    assert.deepEqual(JSON.parse(String(row?.provenance)), {
+      sessionId: 'old-session',
+      messageIds: ['old-1', 'm1', 'm2'],
+      grounding: 'we use pnpm here',
+    })
+    assert.notEqual(row?.vector, null)
+    assert.equal(row?.embedding_signature, EMBEDDING_SIGNATURE)
+
+    assert.equal(harness.requests.length, 2, 'one extraction and one dedupe call')
+    assert.match(harness.requests[1].system ?? '', /deduplicat/i)
+    assert.match(promptText(harness.requests[1]), new RegExp(seededId))
+    assert.ok(
+      fetch.inputs.some((text) => text.includes('Prefers pnpm over npm')),
+      'the candidate summary and overview are embedded',
+    )
+
+    const audit = queryAll(dataDir, 'SELECT * FROM audit_log')[0]
+    assert.equal(audit?.action, 'merge')
+    assert.equal(audit?.memory_id, seededId)
+    assert.equal(audit?.actor, 'extraction')
+    const detail = JSON.parse(String(audit?.detail))
+    assert.equal(detail.targetId, seededId)
+    assert.equal(detail.reason, 'same package manager preference')
+  } finally {
+    fetch.restore()
+    harness.dispose()
+  }
+})
+
+test('a skipped candidate leaves the existing memory untouched', async () => {
+  const dataDir = makeDataDir()
+  const seededId = seedMemory(dataDir, {
+    scope: 'user',
+    kind: 'preference',
+    l0: 'Uses npm',
+    l1: 'The user uses npm for package management.',
+    tags: ['npm'],
+    importance: 0.5,
+    confidence: 0.6,
+    provenance: { sessionId: 'old-session', messageIds: ['old-1'] },
+  })
+  const dedup = dedupResponse({ action: 'SKIP', targetId: seededId, reason: 'duplicate' })
+  const harness = makeHarness([extractionResponse([pnpmCandidate()]), dedup])
+  const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    pnpmTurn(harness)
+
+    await waitFor(() => auditCount(dataDir, 'skip') === 1, 'one skip audit row')
+
+    assert.equal(memoryCount(dataDir), 1)
+    const row = queryAll(dataDir, 'SELECT l0, l1 FROM memories')[0]
+    assert.equal(row?.l0, 'Uses npm')
+    assert.equal(row?.l1, 'The user uses npm for package management.')
+
+    const audit = queryAll(dataDir, 'SELECT * FROM audit_log')[0]
+    assert.equal(audit?.action, 'skip')
+    assert.equal(audit?.memory_id, seededId)
+    assert.equal(JSON.parse(String(audit?.detail)).reason, 'duplicate')
+  } finally {
+    fetch.restore()
+    harness.dispose()
+  }
+})
+
+test('a superseded memory is archived and linked to its replacement', async () => {
+  const dataDir = makeDataDir()
+  const seededId = seedMemory(dataDir, {
+    scope: 'user',
+    kind: 'preference',
+    l0: 'Uses npm',
+    l1: 'The user uses npm for package management.',
+    tags: ['npm'],
+    importance: 0.5,
+    confidence: 0.6,
+    provenance: { sessionId: 'old-session', messageIds: ['old-1'] },
+  })
+  const dedup = dedupResponse({
+    action: 'SUPERSEDE',
+    targetId: seededId,
+    reason: 'the preference changed',
+  })
+  const harness = makeHarness([extractionResponse([pnpmCandidate()]), dedup])
+  const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    pnpmTurn(harness)
+
+    await waitFor(() => auditCount(dataDir, 'supersede') === 1, 'one supersede audit row')
+
+    assert.equal(memoryCount(dataDir), 2, 'the replacement is a new row')
+    const rows = queryAll(dataDir, 'SELECT id, status, l0 FROM memories ORDER BY l0')
+    const archived = rows.find((row) => row.id === seededId)
+    const replacement = rows.find((row) => row.id !== seededId)
+    assert.equal(archived?.status, 'archived')
+    assert.equal(replacement?.status, 'active')
+    assert.equal(replacement?.l0, pnpmCandidate().l0)
+
+    const links = queryAll(dataDir, 'SELECT from_id, to_id, rel FROM memory_links')
+    assert.equal(links.length, 1)
+    assert.equal(links[0]?.from_id, replacement?.id)
+    assert.equal(links[0]?.to_id, seededId)
+    assert.equal(links[0]?.rel, 'supersedes')
+
+    const audit = queryAll(dataDir, 'SELECT * FROM audit_log')[0]
+    assert.equal(audit?.action, 'supersede')
+    assert.equal(audit?.memory_id, replacement?.id)
+    assert.equal(JSON.parse(String(audit?.detail)).targetId, seededId)
+  } finally {
+    fetch.restore()
+    harness.dispose()
+  }
+})
+
+test('a low-utility candidate is rejected by admission', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        kind: 'fact',
+        l0: 'A weak and unimportant observation',
+        l1: 'This observation is too weak to keep.',
+        importance: 0.1,
+        confidence: 0.9,
+        tags: [],
+      },
+      {
+        kind: 'fact',
+        l0: 'Uses pnpm for installs',
+        l1: 'The repository installs dependencies with pnpm.',
+        importance: 0.8,
+        confidence: 0.8,
+        tags: ['pnpm'],
+      },
+    ]),
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', 'We use pnpm.'),
+          message('m2', 'assistant', 'Understood.'),
+        ],
+      }),
+    )
+
+    await waitFor(() => memoryCount(dataDir) === 1, 'one admitted memory')
+
+    const rows = queryAll(dataDir, 'SELECT l0 FROM memories')
+    assert.equal(rows[0]?.l0, 'Uses pnpm for installs')
+    assert.equal(harness.requests.length, 1, 'no dedupe call is made without a similar memory')
+    assert.equal(auditCount(dataDir), 1)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('a failure mid-batch rolls every write back', async () => {
+  const dataDir = makeDataDir()
+  const db = openDb(dataDir)
+  try {
+    db.exec(
+      `CREATE TRIGGER fail_boom BEFORE INSERT ON memories
+         WHEN NEW.l0 LIKE 'BOOM%'
+       BEGIN
+         SELECT RAISE(ABORT, 'injected failure');
+       END`,
+    )
+  } finally {
+    db.close()
+  }
+
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        kind: 'fact',
+        l0: 'A perfectly valid first memory',
+        l1: 'This candidate would be stored on its own.',
+        importance: 0.8,
+        confidence: 0.8,
+        tags: [],
+      },
+      {
+        kind: 'fact',
+        l0: 'BOOM this insert fails by trigger',
+        l1: 'The injected trigger aborts this batch.',
+        importance: 0.8,
+        confidence: 0.8,
+        tags: [],
+      },
+    ]),
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', 'Remember these two things.'),
+          message('m2', 'assistant', 'Noted both.'),
+        ],
+      }),
+    )
+
+    await waitFor(() => harness.warnings.length > 0, 'a batch failure warning')
+    assert.equal(memoryCount(dataDir), 0, 'the whole batch is rolled back')
+    assert.equal(auditCount(dataDir), 0, 'audit rows are rolled back with the memories')
+    const logged = harness.warnings
+      .map((entry) => (Array.isArray(entry) ? entry.join(' ') : String(entry)))
+      .join('\n')
+    assert.match(logged, /memory extraction failed/i)
+    assert.match(logged, /injected failure/i, 'the rollback reason reaches the log')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('an unavailable embedder degrades to creation without a vector', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([extractionResponse([pnpmCandidate()])])
+  const fetch = installFailingFetch('embedding provider is down')
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    pnpmTurn(harness)
+
+    await waitFor(() => memoryCount(dataDir) === 1, 'one stored memory')
+
+    const row = queryAll(dataDir, 'SELECT l0, vector FROM memories')[0]
+    assert.equal(row?.l0, 'Prefers pnpm over npm')
+    assert.equal(row?.vector, null, 'no vector is stored when embedding failed')
+    assert.equal(harness.requests.length, 1, 'without similarity the dedupe model is not asked')
+
+    const logged = harness.warnings
+      .map((entry) => (Array.isArray(entry) ? entry.join(' ') : String(entry)))
+      .join('\n')
+    assert.match(logged, /similarity/i)
+  } finally {
+    fetch.restore()
+    harness.dispose()
+  }
+})

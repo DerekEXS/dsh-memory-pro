@@ -114,6 +114,23 @@ export const Config = z.object({
       maxInputTokens: z.natural().default(6000),
       minNewMessages: z.natural().default(2),
       dedupThreshold: z.percent().default(0.7),
+      /** Similar memories considered by the dedupe model per candidate. */
+      dedupTopK: z.natural().default(3),
+      /**
+       * Admission thresholds a candidate must meet before it may be stored.
+       * `minTextLength` counts the trimmed `l0` characters.
+       */
+      admission: z
+        .object({
+          /** Minimum usefulness score in [0, 1]. */
+          minImportance: z.percent().default(0.35),
+          /** Minimum certainty score in [0, 1]. */
+          minConfidence: z.percent().default(0.3),
+          /** Minimum trimmed `l0` length; short fragments are noise. */
+          minTextLength: z.natural().default(8),
+        })
+        .description('Admission thresholds applied to extracted candidates.')
+        .default({}),
       /**
        * Quiet period that merges the turn-stopping events of one session into a
        * single extraction call. `0` extracts immediately after each turn.

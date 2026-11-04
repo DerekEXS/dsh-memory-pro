@@ -8,7 +8,14 @@ import type { PluginConfig } from './config.ts'
 import { createTurnCollector, createTurnQueue, readAgentMessages, type TurnPayload } from './events.ts'
 import { MEMORY_USAGE_TEXT, createInjector } from './inject.ts'
 import { createEmbedder, type Embedder } from './model/embedding.ts'
-import { createExtractor, type Candidate, type LlmJsonGenerator } from './model/extractor.ts'
+import { decideAdmission, decideDedup, type CandidateRef, type DedupDecision } from './model/dedupe.ts'
+import {
+  createExtractor,
+  MAX_TAG_CHARS,
+  MAX_TAGS,
+  type Candidate,
+  type LlmJsonGenerator,
+} from './model/extractor.ts'
 import { createReranker } from './model/rerank.ts'
 import {
   createPipeline,
@@ -16,11 +23,26 @@ import {
   type SearchInput,
   type SearchOutput,
 } from './retrieval/pipeline.ts'
-import { createBruteForceIndex, type VectorIndex } from './retrieval/vectors.ts'
+import { createBruteForceIndex, encodeVector, type VectorIndex } from './retrieval/vectors.ts'
+import { recordAudit } from './store/audit.ts'
 import { openDb, resolveDataDir } from './store/db.ts'
 import { searchFts } from './store/fts.ts'
-import { saveMemory } from './store/memories.ts'
+import { loadMemoriesByIds } from './store/hits.ts'
+import {
+  addMemoryLink,
+  applyMerge,
+  archiveMemory,
+  getMemory,
+  saveMemory,
+  saveMemoryWithVector,
+  setMemoryVector,
+  type MemoryRow,
+  type MemoryScope,
+  type SaveMemoryInput,
+} from './store/memories.ts'
 import { registerMemoryTools } from './tools.ts'
+import { replaceSecrets, scanSecrets, type AutoCaptureHook } from './util/redact.ts'
+import { nowMs } from './util/time.ts'
 
 /** Plugin name shown by the Harness. */
 export const name = 'dsh-memory-pro'
@@ -279,20 +301,20 @@ function warnExtraction(ctx: Context, message: string, error: unknown): void {
 }
 
 /**
- * Build the JSON generator used by the extractor.
+ * Build the JSON generator used by extraction and dedupe.
  *
  * The call is a hand-built one-shot: a system prompt, one user message holding
- * the transcript fragment, `temperature` from configuration and the caller's
- * cancellation signal. Chunks are accumulated from `text-delta` only; a
- * terminal `error`/`aborted` finish becomes a thrown error, so the extractor
- * never parses a partial response as if it were complete.
+ * the transcript fragment (or the dedupe payload), `temperature` from
+ * configuration and the caller's cancellation signal. Chunks are accumulated
+ * from `text-delta` only; a terminal `error`/`aborted` finish becomes a thrown
+ * error, so the caller never parses a partial response as if it were complete.
  *
  * `GenerateOptions` has no thinking toggle; `extraction.thinking` therefore
  * belongs to a dedicated provider adapter, not to this route.
  *
  * @param ctx Plugin context, which may expose `llm`.
  * @param extraction Validated extraction configuration.
- * @returns A generator suitable for {@link createExtractor}.
+ * @returns A generator suitable for {@link createExtractor} and `decideDedup`.
  */
 function createLlmGenerator(
   ctx: Context,
@@ -338,57 +360,505 @@ function createLlmGenerator(
   }
 }
 
+/** Similarity primitives shared with retrieval. */
+interface SimilarityRuntime {
+  /** Embedder whose vectors are stored next to memories. */
+  embedder: Embedder
+  /** Index over the same vector space, used for the dedupe prefilter. */
+  vectorIndex: VectorIndex
+}
+
+/** One candidate whose dedupe decision has been resolved. */
+interface PreparedWrite {
+  /** Candidate that passed admission. */
+  candidate: Candidate
+  /** Action to apply, already validated against the store. */
+  decision: DedupDecision
+  /** Candidate embedding, when the embedder produced one. */
+  vector: Float32Array | undefined
+  /** Existing row a `MERGE`/`SUPERSEDE` targets, when it still exists. */
+  target: MemoryRow | undefined
+}
+
+/** Everything one extracted batch needs to be written. */
+interface PersistDeps {
+  /** Open memory database. */
+  db: DatabaseSync
+  /** Plugin context, for logging and lifecycle. */
+  ctx: Context
+  /** The flushed turn, for scope and provenance. */
+  payload: TurnPayload
+  /** Candidates returned by the extractor. */
+  candidates: readonly Candidate[]
+  /** Resolved extraction tuning. */
+  extraction: PluginConfig['extraction']
+  /** Similarity search, or `null` when embedding is unavailable. */
+  similarity: SimilarityRuntime | null
+  /** Generator used for dedupe decisions (the extraction route). */
+  generate: LlmJsonGenerator
+}
+
+/** Audit actor recorded for every automatic write. */
+const AUDIT_ACTOR = 'extraction'
+
 /**
- * Persist the candidates of one finished turn.
+ * Hard cap on the similar memories one candidate is compared with.
  *
- * This is the temporary M3 write path: candidates are stored directly with
- * their provenance, and T10 replaces it with the dedupe/merge/admission
- * pipeline. A project-scoped turn is stored under the session cwd; a delegated
- * turn without a usable cwd falls back to `user` scope rather than failing.
- * Every candidate is written independently so one bad row cannot cost the
- * others, and every failure is logged only.
- *
- * @param db Open memory database.
- * @param ctx Plugin context, for the logger.
- * @param payload The flushed turn payload.
- * @param candidates Validated candidates from the extractor.
+ * `extraction.dedupTopK` is a preference, not a promise: the value bounds both
+ * the prompt size and the bound-parameter count of the id lookup, so a
+ * misconfigured large value cannot break a turn.
  */
-function persistCandidates(
-  db: DatabaseSync,
-  ctx: Context,
+const MAX_DEDUP_TOP_K = 10
+
+/**
+ * Resolve the memory scope of one flushed turn.
+ *
+ * A project-scoped turn needs a usable key; anything else falls back to `user`
+ * scope rather than failing, which is the contract the collector has always had.
+ *
+ * @param payload The flushed turn payload.
+ * @returns The scope and (for a project) its key.
+ */
+function scopeOf(payload: TurnPayload): { scope: MemoryScope; projectKey: string | undefined } {
+  const projectKey = payload.scopeHint === 'project' ? payload.projectKey : undefined
+  return projectKey === undefined
+    ? { scope: 'user', projectKey: undefined }
+    : { scope: 'project', projectKey }
+}
+
+/**
+ * Build the provenance of a newly created memory.
+ *
+ * @param candidate Candidate that produced the memory.
+ * @param payload The flushed turn.
+ * @returns The provenance object stored in the JSON column.
+ */
+function provenanceOf(candidate: Candidate, payload: TurnPayload): Record<string, unknown> {
+  return {
+    sessionId: payload.sessionId,
+    messageIds: payload.messageIds,
+    ...(candidate.grounding === undefined ? {} : { grounding: candidate.grounding }),
+  }
+}
+
+/**
+ * Build the insert input of one candidate.
+ *
+ * @param candidate Candidate to store.
+ * @param payload The flushed turn, for provenance.
+ * @param scope Resolved memory scope.
+ * @param projectKey Resolved project key, for a project-scoped turn.
+ * @returns The fields handed to the store.
+ */
+function memoryInputOf(
+  candidate: Candidate,
   payload: TurnPayload,
-  candidates: readonly Candidate[],
-): void {
-  const projectKey =
-    payload.scopeHint === 'project' && payload.projectKey !== undefined
-      ? payload.projectKey
-      : undefined
-  for (const candidate of candidates) {
-    try {
-      saveMemory(db, {
-        scope: projectKey === undefined ? 'user' : 'project',
-        kind: candidate.kind,
-        l0: candidate.l0,
-        l1: candidate.l1,
-        ...(candidate.l2 === undefined ? {} : { l2: candidate.l2 }),
-        ...(projectKey === undefined ? {} : { projectKey }),
-        tags: candidate.tags,
-        importance: candidate.importance,
-        confidence: candidate.confidence,
-        // T10 owns dedupe/admission; the provenance carries what the review UI
-        // needs to jump back to the source messages. `grounding` is kept when the
-        // model quoted a source line, so an audit view can show the evidence
-        // without re-running extraction.
-        provenance: {
-          sessionId: payload.sessionId,
-          messageIds: payload.messageIds,
-          ...(candidate.grounding === undefined ? {} : { grounding: candidate.grounding }),
-        },
-      })
-    } catch (error) {
-      warnExtraction(ctx, 'failed to store an extracted memory', error)
+  scope: MemoryScope,
+  projectKey: string | undefined,
+): SaveMemoryInput {
+  return {
+    scope,
+    kind: candidate.kind,
+    l0: candidate.l0,
+    l1: candidate.l1,
+    ...(candidate.l2 === undefined ? {} : { l2: candidate.l2 }),
+    ...(projectKey === undefined ? {} : { projectKey }),
+    tags: candidate.tags,
+    importance: candidate.importance,
+    confidence: candidate.confidence,
+    provenance: provenanceOf(candidate, payload),
+  }
+}
+
+/**
+ * Insert one candidate, with its embedding when one was computed.
+ *
+ * @param db Open database.
+ * @param write Resolved candidate.
+ * @param payload The flushed turn.
+ * @param scope Resolved memory scope.
+ * @param projectKey Resolved project key.
+ * @param signature Embedding signature of the stored vector.
+ * @returns The new memory id.
+ */
+function createMemoryRow(
+  db: DatabaseSync,
+  write: PreparedWrite,
+  payload: TurnPayload,
+  scope: MemoryScope,
+  projectKey: string | undefined,
+  signature: string,
+): string {
+  const input = memoryInputOf(write.candidate, payload, scope, projectKey)
+  if (write.vector === undefined) return saveMemory(db, input)
+  return saveMemoryWithVector(db, input, encodeVector(write.vector), signature)
+}
+
+/**
+ * Keep only the similar memories at or above the configured prefilter threshold.
+ *
+ * A hit whose row disappeared between the vector scan and this load is dropped;
+ * the remaining refs are what the model may target.
+ *
+ * @param db Open database.
+ * @param hits Vector hits, best first.
+ * @param threshold Cosine similarity below which a hit is ignored.
+ * @returns Similar memories with their stored text and score.
+ */
+function similarRefsOf(
+  db: DatabaseSync,
+  hits: readonly { id: string; score: number }[],
+  threshold: number,
+): CandidateRef[] {
+  const accepted = hits.filter((hit) => hit.score >= threshold)
+  if (accepted.length === 0) return []
+  const rows = loadMemoriesByIds(
+    db,
+    accepted.map((hit) => hit.id),
+  )
+  const byId = new Map(rows.map((row) => [row.id, row]))
+  const refs: CandidateRef[] = []
+  for (const hit of accepted) {
+    const row = byId.get(hit.id)
+    if (row === undefined) continue
+    refs.push({ id: row.id, l0: row.l0, l1: row.l1, score: hit.score })
+  }
+  return refs
+}
+
+/**
+ * Union the tag sets of a merge into one bounded list.
+ *
+ * The stored tags come first, then the model's merged set and finally the
+ * candidate's own tags: a merge never silently drops a keyword, and the bounds
+ * are the extractor's (at most six tags, forty characters each).
+ *
+ * @param existing Tags of the memory being merged into.
+ * @param decided Tags returned by the dedupe model, when any.
+ * @param candidate Tags of the incoming candidate.
+ * @returns Deduplicated, bounded tags.
+ */
+function mergedTagsOf(
+  existing: readonly string[],
+  decided: readonly string[] | undefined,
+  candidate: readonly string[],
+): string[] {
+  const tags: string[] = []
+  const seen = new Set<string>()
+  for (const entry of [...existing, ...(decided ?? []), ...candidate]) {
+    if (typeof entry !== 'string') continue
+    const tag = entry.trim().slice(0, MAX_TAG_CHARS)
+    if (tag === '') continue
+    const key = tag.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    tags.push(tag)
+    if (tags.length >= MAX_TAGS) break
+  }
+  return tags
+}
+
+/**
+ * Build the audit detail object of one write decision.
+ *
+ * Only ids and the model's reason travel here: the candidate text and the
+ * conversation never do, so the table cannot accumulate secrets.
+ *
+ * @param decision Applied decision.
+ * @param targetId Target memory, when the action had one.
+ * @returns A small JSON-serialisable detail object.
+ */
+function auditDetail(decision: DedupDecision, targetId?: string): Record<string, unknown> {
+  const detail: Record<string, unknown> = { source: 'extraction' }
+  if (targetId !== undefined) detail.targetId = targetId
+  if (decision.reason !== undefined) detail.reason = decision.reason
+  return detail
+}
+
+/**
+ * Degrade a decision whose target is gone to a plain creation.
+ *
+ * A decision is made before the write transaction opens, so another process can
+ * archive or delete the target in between. Creating the memory is the only safe
+ * action left: skipping would lose the candidate and merging into a missing row
+ * would throw.
+ *
+ * @param decision Resolved decision.
+ * @param target Loaded target row, when one was found.
+ * @returns The decision to apply and its usable target.
+ */
+function usableDecision(
+  decision: DedupDecision,
+  target: MemoryRow | undefined,
+): { decision: DedupDecision; target: MemoryRow | undefined } {
+  if (decision.action === 'CREATE') return { decision, target: undefined }
+  if (target === undefined || target.status !== 'active') {
+    return {
+      decision: { action: 'CREATE', reason: 'the target memory is no longer available' },
+      target: undefined,
     }
   }
+  return { decision, target }
+}
+
+/**
+ * Apply one resolved decision inside the batch transaction.
+ *
+ * @param db Open database with the batch transaction open.
+ * @param write Resolved candidate and decision.
+ * @param payload The flushed turn, for provenance.
+ * @param scope Resolved memory scope.
+ * @param projectKey Resolved project key.
+ * @param signature Embedding signature used for stored vectors.
+ * @param now Shared event time of the batch.
+ */
+function applyPreparedWrite(
+  db: DatabaseSync,
+  write: PreparedWrite,
+  payload: TurnPayload,
+  scope: MemoryScope,
+  projectKey: string | undefined,
+  signature: string,
+  now: number,
+): void {
+  const { candidate, decision, target } = write
+
+  if (decision.action === 'CREATE') {
+    const id = createMemoryRow(db, write, payload, scope, projectKey, signature)
+    recordAudit(db, {
+      actor: AUDIT_ACTOR,
+      action: 'create',
+      memoryId: id,
+      detail: auditDetail(decision),
+      at: now,
+    })
+    return
+  }
+
+  if (decision.action === 'SKIP') {
+    recordAudit(db, {
+      actor: AUDIT_ACTOR,
+      action: 'skip',
+      memoryId: decision.targetId ?? null,
+      detail: auditDetail(decision, decision.targetId),
+      at: now,
+    })
+    return
+  }
+
+  if (target === undefined) {
+    // Defensive: `usableDecision` converts this case before the transaction, so
+    // it can only happen if the row vanished while the transaction was open.
+    const id = createMemoryRow(db, write, payload, scope, projectKey, signature)
+    recordAudit(db, {
+      actor: AUDIT_ACTOR,
+      action: 'create',
+      memoryId: id,
+      detail: { source: 'extraction', reason: 'the target memory is no longer available' },
+      at: now,
+    })
+    return
+  }
+
+  if (decision.action === 'MERGE') {
+    const applied = applyMerge(db, target.id, {
+      l0: decision.mergedL0 ?? candidate.l0,
+      l1: decision.mergedL1 ?? candidate.l1,
+      tags: mergedTagsOf(target.tags, decision.tags, candidate.tags),
+      importance: Math.max(target.importance, candidate.importance),
+      provenanceAppend: {
+        sessionId: payload.sessionId,
+        messageIds: payload.messageIds,
+        ...(candidate.grounding === undefined ? {} : { grounding: candidate.grounding }),
+      },
+      updatedAt: now,
+    })
+    if (!applied) {
+      const id = createMemoryRow(db, write, payload, scope, projectKey, signature)
+      recordAudit(db, {
+        actor: AUDIT_ACTOR,
+        action: 'create',
+        memoryId: id,
+        detail: { source: 'extraction', reason: 'the target memory is no longer available' },
+        at: now,
+      })
+      return
+    }
+    // The stored vector described the text before the merge; replacing it with
+    // the candidate's vector keeps the row searchable under its new content.
+    if (write.vector !== undefined) {
+      setMemoryVector(db, target.id, encodeVector(write.vector), signature)
+    }
+    recordAudit(db, {
+      actor: AUDIT_ACTOR,
+      action: 'merge',
+      memoryId: target.id,
+      detail: auditDetail(decision, target.id),
+      at: now,
+    })
+    return
+  }
+
+  // SUPERSEDE: archive the old memory, create the replacement and link them so
+  // the timeline can show what replaced what.
+  archiveMemory(db, target.id, now)
+  const createdId = createMemoryRow(db, write, payload, scope, projectKey, signature)
+  addMemoryLink(db, createdId, target.id, 'supersedes', now)
+  recordAudit(db, {
+    actor: AUDIT_ACTOR,
+    action: 'supersede',
+    memoryId: createdId,
+    detail: auditDetail(decision, target.id),
+    at: now,
+  })
+}
+
+/**
+ * Write one prepared batch inside a single `BEGIN IMMEDIATE` transaction.
+ *
+ * Every memory, vector, link and audit row of the batch commits together or not
+ * at all, so a failure halfway through cannot leave a half-written turn behind.
+ * A rollback failure is deliberately swallowed: it only means there was no
+ * transaction left, and the original error is the one worth reporting.
+ *
+ * @param db Open database.
+ * @param prepared Resolved writes in candidate order.
+ * @param payload The flushed turn.
+ * @param scope Resolved memory scope.
+ * @param projectKey Resolved project key.
+ * @param signature Embedding signature used for stored vectors.
+ */
+function applyPreparedWrites(
+  db: DatabaseSync,
+  prepared: readonly PreparedWrite[],
+  payload: TurnPayload,
+  scope: MemoryScope,
+  projectKey: string | undefined,
+  signature: string,
+): void {
+  const now = nowMs()
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    for (const write of prepared) {
+      applyPreparedWrite(db, write, payload, scope, projectKey, signature, now)
+    }
+    db.exec('COMMIT')
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // The original failure is the one to report.
+    }
+    throw error
+  }
+}
+
+/**
+ * Run the admission/dedupe/write pipeline of one finished turn.
+ *
+ * Order matters and mirrors design §8.1: the caller has already replaced
+ * secrets, the extractor has returned candidates, admission drops the weak ones,
+ * every admitted candidate is embedded and compared with the same scope, the
+ * dedupe model classifies it, and only then does one transaction write the
+ * whole batch. Similarity and model failures degrade instead of failing: a
+ * candidate with no embedding is created, and a dedupe failure falls back to
+ * the similarity decision.
+ *
+ * @param deps Database, turn, candidates, tuning and resolved dependencies.
+ * @throws {Error} when a batch write fails; the transaction is rolled back first.
+ */
+async function persistCandidates(deps: PersistDeps): Promise<void> {
+  const { db, ctx, payload, candidates, extraction, similarity, generate } = deps
+  const admitted = candidates.filter((candidate) =>
+    decideAdmission(candidate, extraction.admission),
+  )
+  if (admitted.length === 0) return
+
+  const { scope, projectKey } = scopeOf(payload)
+  const topK =
+    typeof extraction.dedupTopK === 'number' && Number.isFinite(extraction.dedupTopK)
+      ? Math.min(MAX_DEDUP_TOP_K, Math.max(0, Math.floor(extraction.dedupTopK)))
+      : 0
+
+  const prepared: PreparedWrite[] = []
+  let similarityFailure: unknown
+  for (const candidate of admitted) {
+    let vector: Float32Array | undefined
+    let similar: CandidateRef[] = []
+    if (similarity !== null && topK > 0) {
+      try {
+        const values = await similarity.embedder.embedOne(
+          `${candidate.l0}\n${candidate.l1}`,
+          { inputType: 'document' },
+        )
+        vector = new Float32Array(values)
+        const result = similarity.vectorIndex.search(
+          db,
+          vector,
+          {
+            status: 'active',
+            scopes: [scope],
+            ...(projectKey === undefined ? {} : { projectKey }),
+          },
+          topK,
+        )
+        similar = similarRefsOf(db, result.hits, extraction.dedupThreshold)
+      } catch (error) {
+        // One bad embedding call must not cost the candidate: it is stored
+        // without a vector and without a similarity check.
+        if (similarityFailure === undefined) similarityFailure = error
+        vector = undefined
+        similar = []
+      }
+    }
+
+    const decided = await decideDedup({
+      generate,
+      similar,
+      candidate: { kind: candidate.kind, l0: candidate.l0, l1: candidate.l1 },
+    })
+    const target =
+      decided.action === 'CREATE' || decided.targetId === undefined
+        ? undefined
+        : getMemory(db, decided.targetId)
+    const resolved = usableDecision(decided, target)
+    prepared.push({
+      candidate,
+      decision: resolved.decision,
+      vector,
+      target: resolved.target,
+    })
+  }
+
+  if (similarityFailure !== undefined) {
+    warnExtraction(
+      ctx,
+      'memory dedupe similarity degraded; candidates are written without vector search',
+      similarityFailure,
+    )
+  }
+
+  applyPreparedWrites(
+    db,
+    prepared,
+    payload,
+    scope,
+    projectKey,
+    similarity?.embedder.signature ?? '',
+  )
+}
+
+/**
+ * Optional dependencies of one plugin instance, supplied by later milestones.
+ *
+ * The vault milestone (T15) hands over a real {@link AutoCaptureHook}; until then
+ * the plugin redacts every hit. The hook is only used when
+ * `vault.autoCapture` is enabled, and a failing hook still degrades to
+ * redaction.
+ */
+export interface ApplyDeps {
+  /** Vault capture used to store detected secrets before extraction sees them. */
+  autoCaptureHook?: AutoCaptureHook
 }
 
 /**
@@ -402,8 +872,9 @@ function persistCandidates(
  *
  * @param ctx Plugin context (must provide `ctx.tools` and `ctx.systemPrompt`).
  * @param config Validated plugin configuration.
+ * @param deps Optional injected dependencies; production loads without any.
  */
-export function apply(ctx: Context, config: PluginConfig): void {
+export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}): void {
   const db = openDb(resolveDataDir(config.dataDir))
 
   let runtime: RetrievalRuntime | null = null
@@ -436,23 +907,48 @@ export function apply(ctx: Context, config: PluginConfig): void {
   )
 
   // Extraction (M3): collect the last exchange of a finished turn, debounce it
-  // per session, ask the configured model for JSON candidates and store them.
-  // The write path is deliberately temporary until T10 adds dedupe/admission,
-  // and every failure below degrades to one log line so a turn never suffers.
+  // per session, redact secrets before the model sees the fragment, ask the
+  // configured model for JSON candidates and run the admission/dedupe/write
+  // pipeline. Every failure below degrades to one log line so a turn never
+  // suffers.
   if (config.extraction.enabled) {
     const extraction = config.extraction
-    const extractor = createExtractor({
-      generate: createLlmGenerator(ctx, extraction),
-      config: extraction,
-    })
+    const generate = createLlmGenerator(ctx, extraction)
+    const extractor = createExtractor({ generate, config: extraction })
+    // T15 supplies the real vault hook through `apply`; until then every hit is
+    // redacted. The configuration switch disables capture without disabling
+    // redaction.
+    const autoCaptureHook = config.vault.autoCapture ? deps.autoCaptureHook : undefined
+    const similarityFor = (): SimilarityRuntime | null => {
+      if (!isEmbeddingConfigured(config)) return null
+      const shared = retrieval()
+      return shared.embedder === null
+        ? null
+        : { embedder: shared.embedder, vectorIndex: shared.vectorIndex }
+    }
     const flushTurn = async (payload: TurnPayload): Promise<void> => {
       try {
+        // Order is a hard constraint (design §8.1/§11.5): the extractor must
+        // only ever receive the sanitized text.
+        const sanitized = await replaceSecrets(
+          payload.text,
+          scanSecrets(payload.text),
+          autoCaptureHook,
+        )
         const candidates = await extractor.extract({
-          text: payload.text,
+          text: sanitized.text,
           sessionId: payload.sessionId,
           messageIds: payload.messageIds,
         })
-        persistCandidates(db, ctx, payload, candidates)
+        await persistCandidates({
+          db,
+          ctx,
+          payload,
+          candidates,
+          extraction,
+          similarity: similarityFor(),
+          generate,
+        })
       } catch (error) {
         warnExtraction(ctx, 'memory extraction failed', error)
       }

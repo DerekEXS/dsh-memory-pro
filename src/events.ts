@@ -37,7 +37,7 @@ export interface TurnPayload {
   messageIds: string[]
   /** DSH agent id, carried into provenance when known. */
   agentId?: string
-  /** Scope the turn belongs to; T10 refines the final admission rules. */
+  /** Scope the turn belongs to; the extraction pipeline derives storage scope from it. */
   scopeHint?: 'user' | 'project'
   /** Project key (session cwd) for a `project`-scoped turn. */
   projectKey?: string
