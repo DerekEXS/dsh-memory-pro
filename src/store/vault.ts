@@ -74,6 +74,8 @@ export interface UpdateVaultEntryPatch {
   nonce?: Buffer
   tag?: Buffer
   allowlist?: readonly string[]
+  /** Backfills the keyed fingerprint of a row written before it existed. */
+  fingerprint?: string
   meta?: unknown
   /** Required: the caller owns the row's change time. */
   updatedAt: number
@@ -287,6 +289,10 @@ export function updateVaultEntry(
     sets.push('allowlist = ?')
     values.push(JSON.stringify([...patch.allowlist]))
   }
+  if (patch.fingerprint !== undefined) {
+    sets.push('fingerprint = ?')
+    values.push(patch.fingerprint)
+  }
   if (patch.meta !== undefined) {
     sets.push('meta = ?')
     values.push(JSON.stringify(patch.meta))
@@ -302,6 +308,67 @@ export function updateVaultEntry(
     .prepare(`UPDATE vault_entries SET ${sets.join(', ')} WHERE id = ?`)
     .run(...values)
   return Number(result.changes) > 0
+}
+
+/**
+ * List the entries whose fingerprint was never computed.
+ *
+ * Only these rows need the plaintext-comparison fallback of automatic capture:
+ * a row with a fingerprint can be found by {@link findByFingerprint} instead of
+ * being decrypted on every miss. The caller backfills the fingerprint once a
+ * match is found, so the set shrinks to empty after the first few captures.
+ *
+ * @param db Open memory database.
+ * @returns Entries with a `NULL` fingerprint, in creation order.
+ */
+export function listVaultEntriesWithNullFingerprint(db: DatabaseSync): VaultRow[] {
+  const records = db
+    .prepare(
+      `SELECT ${SELECT_COLUMNS} FROM vault_entries
+        WHERE fingerprint IS NULL
+        ORDER BY created_at, id`,
+    )
+    .all() as unknown as VaultEntryRecord[]
+  return records.map(decodeRecord)
+}
+
+/** Canonicalize a host allowlist: trimmed, lowercased, deduplicated, no blanks. */
+function normalizeAllowlist(hosts: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const allowlist: string[] = []
+  for (const host of hosts) {
+    if (typeof host !== 'string') continue
+    const normalized = host.trim().toLowerCase()
+    if (normalized === '' || seen.has(normalized)) continue
+    seen.add(normalized)
+    allowlist.push(normalized)
+  }
+  return allowlist
+}
+
+/**
+ * Set the host allowlist of one entry as the **user** (T16 UI API).
+ *
+ * Nothing a model can call reaches this function (R17b): a model-created entry
+ * always starts with `[]`, which refuses every host until the user adds one via
+ * the settings UI. Hosts are canonicalized exactly like `vault_use` compares
+ * them (trimmed, lowercased, deduplicated, no blanks).
+ *
+ * @param db Open memory database.
+ * @param id Entry id.
+ * @param hosts Hosts (`host` or `host:port`) `vault_use` may target.
+ * @returns `true` when the entry existed and its allowlist was written.
+ */
+export function setVaultAllowlist(
+  db: DatabaseSync,
+  id: string,
+  hosts: readonly string[],
+): boolean {
+  if (typeof id !== 'string' || id === '') return false
+  return updateVaultEntry(db, id, {
+    allowlist: normalizeAllowlist(Array.isArray(hosts) ? hosts : []),
+    updatedAt: nowMs(),
+  })
 }
 
 /**

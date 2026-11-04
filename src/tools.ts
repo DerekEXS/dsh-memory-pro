@@ -19,9 +19,10 @@ import { redactSecrets } from './util/redact.ts'
 import { nowMs } from './util/time.ts'
 import {
   addVaultEntry,
-  deleteVaultEntry,
+  findByFingerprint,
   getVaultEntry,
   listVaultEntries,
+  touchVaultEntry,
   updateVaultEntry,
   type VaultRow,
 } from './store/vault.ts'
@@ -38,6 +39,8 @@ import {
   httpVaultUse,
   importVault,
   newVaultId,
+  removeVaultEntry,
+  requestVaultApproval,
   revealVaultEntry,
   vaultAuditSink,
   vaultEntryAad,
@@ -314,12 +317,22 @@ export interface MemoryToolsOptions {
   vault?: VaultToolsOptions
 }
 
+/** A fixed approval service or a resolver read at every call. */
+export type VaultApprovalSource = VaultApproval | (() => VaultApproval | undefined)
+
 /** Collaborators of the eight vault tools (T15). */
 export interface VaultToolsOptions {
   /** Unlocked runtime, or `null` when the vault feature is disabled. */
   runtime: VaultRuntime | null
-  /** DSH approval service for `vault_reveal`; absent fails closed. */
-  approval?: VaultApproval
+  /**
+   * DSH approval service for `vault_reveal`/`vault_export`/`vault_delete`.
+   *
+   * Production passes a resolver (`() => ctx.get('approval')`) so the service is
+   * looked up at call time: a host may mount `approval` after this plugin
+   * applied, and a value captured once at apply would be permanently missing
+   * (R17a). Absent resolves to fail closed.
+   */
+  approval?: VaultApprovalSource
   /** Fetch implementation for `vault_use`; tests inject a fake. */
   fetchImpl?: typeof fetch
   /** Clock override. */
@@ -650,12 +663,6 @@ const VAULT_ADD_PARAMETERS = {
       type: 'object',
       description: 'Small JSON provenance object; never put the secret itself here.',
     },
-    allowlist: {
-      type: 'array',
-      items: { type: 'string' },
-      description:
-        'Hosts (host or host:port) vault_use may target. Empty refuses every host.',
-    },
   },
   required: ['label', 'secret'],
   additionalProperties: false,
@@ -817,18 +824,6 @@ function vaultOptionalStringArg(args: Record<string, unknown>, key: string): str
   return value
 }
 
-function vaultOptionalStringList(
-  args: Record<string, unknown>,
-  key: string,
-): string[] | undefined {
-  const value = args[key]
-  if (value === undefined) return undefined
-  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
-    throw new VaultEntryError('invalid-argument')
-  }
-  return value as string[]
-}
-
 function vaultOptionalRecord(
   args: Record<string, unknown>,
   key: string,
@@ -848,17 +843,26 @@ function vaultHeadersArg(args: Record<string, unknown>): Record<string, string> 
   return value as Record<string, string>
 }
 
-/** Canonicalize a host allowlist: trimmed, lowercased, deduplicated, no blanks. */
-function normalizeAllowlist(hosts: readonly string[]): string[] {
-  const seen = new Set<string>()
-  const allowlist: string[] = []
-  for (const host of hosts) {
-    const normalized = host.trim().toLowerCase()
-    if (normalized === '' || seen.has(normalized)) continue
-    seen.add(normalized)
-    allowlist.push(normalized)
-  }
-  return allowlist
+/** Largest label fragment an audit row records, in characters. */
+const MAX_AUDIT_LABEL_CHARS = 120
+
+/**
+ * Make a model-supplied label safe to write into an audit row.
+ *
+ * The label is untrusted text: control characters could reflow a log view and a
+ * model may have pasted a credential into the label by mistake. The value is
+ * stripped of control characters, run through the shared secret scanner and
+ * length-capped before it is audited; the stored entry name keeps the original
+ * label (the settings UI shows it, not the model). No secret is returned.
+ *
+ * @param label Raw label from the tool arguments.
+ * @returns A printable, redacted, bounded label.
+ */
+function auditLabel(label: string): string {
+  const cleaned = redactSecrets(label.replace(/[\u0000-\u001f\u007f]/g, ' ')).trim()
+  return cleaned.length <= MAX_AUDIT_LABEL_CHARS
+    ? cleaned
+    : `${cleaned.slice(0, MAX_AUDIT_LABEL_CHARS - 3)}...`
 }
 
 /** Map any vault failure to the stable code the tool result reports. */
@@ -914,6 +918,23 @@ export function createVaultTools(
   const audit = options.audit ?? vaultAuditSink(db)
   const runtime = options.runtime === null ? null : options.runtime
 
+  /**
+   * Resolve the approval service for one call.
+   *
+   * A resolver is re-run on every execution so a service mounted after this
+   * plugin applied is still found (R17a). A throwing lookup fails closed, which
+   * is the same result as a host without the service.
+   *
+   * @returns The approval service, or `undefined`.
+   */
+  function approvalNow(): VaultApproval | undefined {
+    try {
+      return typeof options.approval === 'function' ? options.approval() : options.approval
+    } catch {
+      return undefined
+    }
+  }
+
   /** Run one tool body with the disabled/locked/failed mapping. */
   async function guard(
     body: (runtime: VaultRuntime) => Promise<unknown> | unknown,
@@ -929,6 +950,59 @@ export function createVaultTools(
     }
   }
 
+  /**
+   * Ask for approval of one data-destroying or data-disclosing operation.
+   *
+   * `vault_export` reveals every stored secret and `vault_delete` destroys one;
+   * both are model-callable, so both ask on every call exactly like reveal
+   * (R17a). Both the grant and the refusal are audited without a secret; the
+   * operation itself writes its own audit row after a grant.
+   *
+   * @param action Audit/tool name (`vault_export` or `vault_delete`).
+   * @param exec Tool execution context: agent, call id and signal.
+   * @param reason Value-free explanation shown in the prompt.
+   * @param entryId Entry the question is about, when there is one.
+   * @returns `null` after a grant, or the failure result to return.
+   */
+  async function approvedOrFailure(
+    action: 'vault_export' | 'vault_delete',
+    exec: VaultToolExec,
+    reason: string,
+    entryId?: string,
+  ): Promise<{ ok: false; error: string } | null> {
+    const detailBase = entryId === undefined ? {} : { id: entryId }
+    const approval = approvalNow()
+    try {
+      await requestVaultApproval({
+        ...(approval === undefined ? {} : { approval }),
+        agent: exec.agent,
+        toolName: action,
+        ...(typeof exec.callId === 'string' ? { callId: exec.callId } : {}),
+        reason,
+        ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+      })
+    } catch (error) {
+      if (error instanceof VaultApprovalError) {
+        audit({
+          action,
+          memoryId: entryId ?? null,
+          at: now(),
+          detail: { ...detailBase, outcome: error.code, ok: false, error: error.code },
+        })
+        return { ok: false, error: error.code }
+      }
+      throw error
+    }
+    // The grant is itself an auditable decision; the operation adds its own row.
+    audit({
+      action,
+      memoryId: entryId ?? null,
+      at: now(),
+      detail: { ...detailBase, outcome: 'allowed-once', ok: true },
+    })
+    return null
+  }
+
   return [
     {
       name: 'vault_add',
@@ -942,28 +1016,53 @@ export function createVaultTools(
       async execute(args: unknown): Promise<unknown> {
         return guard(async (vault) => {
           const record = vaultArgs(args)
+          // R17b: the allowlist is user-authoritative. The model cannot create
+          // an entry that already authorizes a host; a model-created (or
+          // auto-captured) entry always starts with `[]` and refuses vault_use
+          // until the user adds a host in the settings UI.
+          if (record.allowlist !== undefined) throw new VaultEntryError('invalid-argument')
           const label = vaultStringArg(record, 'label')
           const secret = vaultStringArg(record, 'secret')
-          const allowlist = normalizeAllowlist(vaultOptionalStringList(record, 'allowlist') ?? [])
           const meta = vaultOptionalRecord(record, 'meta')
           assertEntrySize(secret, vault.cfg.maxEntryBytes ?? 65536)
+          const at = now()
+          const fingerprint = fingerprintVaultSecret(vault, secret)
+          // The same secret is one entry: reuse the existing id and count the
+          // call as a use, exactly like automatic capture does.
+          if (fingerprint !== null) {
+            const existing = findByFingerprint(db, fingerprint)
+            if (existing !== null) {
+              touchVaultEntry(db, existing.id, at)
+              audit({
+                action: 'vault_add',
+                memoryId: existing.id,
+                at,
+                detail: { id: existing.id, label: auditLabel(label), deduplicated: true },
+              })
+              return { ok: true, id: existing.id, placeholder: makePlaceholder(existing.id) }
+            }
+          }
           const id = newVaultId()
           const blob = vault.sealEntry(secret, vaultEntryAad(id))
-          const at = now()
           addVaultEntry(db, {
             id,
             name: label,
             ciphertext: blob.ciphertext,
             nonce: blob.nonce,
             tag: blob.tag,
-            allowlist,
+            allowlist: [],
             auto: false,
-            fingerprint: fingerprintVaultSecret(vault, secret),
+            fingerprint,
             meta: meta ?? null,
             createdAt: at,
             updatedAt: at,
           })
-          audit({ action: 'vault_add', memoryId: id, at, detail: { id, label } })
+          audit({
+            action: 'vault_add',
+            memoryId: id,
+            at,
+            detail: { id, label: auditLabel(label), deduplicated: false },
+          })
           return { ok: true, id, placeholder: makePlaceholder(id) }
         })
       },
@@ -980,8 +1079,7 @@ export function createVaultTools(
       } satisfies JsonSchemaNode,
       output: { schema: VAULT_LIST_OUTPUT, render: (_args, value) => text(value) },
       async execute(): Promise<unknown> {
-        return guard(async (vault) => {
-          if (!vault.isUnlocked()) throw new VaultError('locked')
+        return guard(async () => {
           return { ok: true, entries: listVaultEntries(db).map(publicVaultEntry) }
         })
       },
@@ -1018,7 +1116,8 @@ export function createVaultTools(
     },
     {
       name: 'vault_delete',
-      description: 'Permanently delete one vault entry. The operation is idempotent.',
+      description:
+        'Permanently delete one vault entry after the DSH user approves the call. The operation is idempotent.',
       parameters: VAULT_ID_PARAMETERS,
       output: {
         schema: VAULT_DELETE_OUTPUT,
@@ -1027,13 +1126,20 @@ export function createVaultTools(
           return text(result.deleted ? `Deleted vault entry ${result.id}` : `Vault entry ${result.id} not found`)
         },
       },
-      async execute(args: unknown): Promise<unknown> {
-        return guard(async (vault) => {
-          if (!vault.isUnlocked()) throw new VaultError('locked')
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
+        return guard(async () => {
           const id = vaultStringArg(vaultArgs(args), 'id')
-          const deleted = deleteVaultEntry(db, id)
-          audit({ action: 'vault_delete', memoryId: id, at: now(), detail: { id, deleted } })
-          return { ok: true, id, deleted }
+          // R17a: deletion destroys data, so the model-callable path asks every
+          // time; `removeVaultEntry` is the no-prompt operation the T16 UI uses.
+          const denied = await approvedOrFailure(
+            'vault_delete',
+            exec,
+            `vault entry ${id} deletion destroys the stored secret`,
+            id,
+          )
+          if (denied !== null) return denied
+          const result = removeVaultEntry({ db, audit, now }, id)
+          return { ok: true, id: result.id, deleted: result.deleted }
         })
       },
     },
@@ -1079,14 +1185,16 @@ export function createVaultTools(
       async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         return guard(async (vault) => {
           const id = vaultStringArg(vaultArgs(args), 'id')
+          const approval = approvalNow()
           const secret = await revealVaultEntry(
             {
               db,
               runtime: vault,
-              ...(options.approval === undefined ? {} : { approval: options.approval }),
+              ...(approval === undefined ? {} : { approval }),
               agent: exec.agent,
               toolName: 'vault_reveal',
               ...(typeof exec.callId === 'string' ? { callId: exec.callId } : {}),
+              ...(exec.signal === undefined ? {} : { signal: exec.signal }),
               now,
               audit,
             },
@@ -1099,21 +1207,31 @@ export function createVaultTools(
     {
       name: 'vault_export',
       description:
-        'Export every vault entry as a base64 AES-256-GCM blob protected by a new passphrase. The blob contains no plaintext and can be imported on another machine with vault_import.',
+        'Export every vault entry as a base64 AES-256-GCM blob protected by a new passphrase, after the DSH user approves the call. The blob contains no plaintext and can be imported on another machine with vault_import.',
       parameters: VAULT_EXPORT_PARAMETERS,
       output: {
         schema: VAULT_EXPORT_OUTPUT,
         render: (_args, value) =>
           text(`Exported ${(value as { entries: number }).entries} vault entries`),
       },
-      async execute(args: unknown): Promise<unknown> {
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         return guard(async (vault) => {
           const passphrase = vaultStringArg(vaultArgs(args), 'passphrase')
+          // R17a: an export blob is every secret under an offline-crackable
+          // passphrase, so the model-callable path asks on every call.
+          const denied = await approvedOrFailure(
+            'vault_export',
+            exec,
+            'a vault export discloses every stored secret under one passphrase',
+          )
+          if (denied !== null) return denied
           const exported = await exportVault({
             db,
             runtime: vault,
             passphrase,
             now,
+            audit,
+            ...(exec.signal === undefined ? {} : { signal: exec.signal }),
             ...(options.scrypt === undefined ? {} : { scrypt: options.scrypt }),
           })
           return { ok: true, blob: exported.blob, entries: exported.entries }
@@ -1132,7 +1250,7 @@ export function createVaultTools(
           return text(`Imported ${result.imported} vault entries, skipped ${result.skipped}`)
         },
       },
-      async execute(args: unknown): Promise<unknown> {
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         return guard(async (vault) => {
           const record = vaultArgs(args)
           const blob = vaultStringArg(record, 'blob')
@@ -1143,7 +1261,8 @@ export function createVaultTools(
             passphrase,
             blob,
             now,
-            ...(options.scrypt === undefined ? {} : { scrypt: options.scrypt }),
+            audit,
+            ...(exec.signal === undefined ? {} : { signal: exec.signal }),
           })
           return { ok: true, imported: imported.imported, skipped: imported.skipped }
         })

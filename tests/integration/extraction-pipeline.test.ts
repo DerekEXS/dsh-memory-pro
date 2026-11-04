@@ -610,7 +610,7 @@ test('autoCapture disabled keeps the vault hook unused', async () => {
   }
 })
 
-test('vault.enabled=false keeps the vault hook unused', async () => {
+test('vault.enabled=false keeps the vault hook unused and warns once', async () => {
   const dataDir = makeDataDir()
   let captured = 0
   const hook: AutoCaptureHook = {
@@ -619,7 +619,7 @@ test('vault.enabled=false keeps the vault hook unused', async () => {
       return '{{vault:unused}}'
     },
   }
-  const harness = makeHarness([extractionResponse([])])
+  const harness = makeHarness([extractionResponse([]), extractionResponse([])])
   try {
     apply(
       harness.ctx,
@@ -646,7 +646,26 @@ test('vault.enabled=false keeps the vault hook unused', async () => {
     await waitFor(() => harness.requests.length === 1, 'one extraction request')
     assert.equal(captured, 0, 'the disabled vault is never called')
     assert.match(promptText(harness.requests[0]), /\[REDACTED:openai-key\]/)
-    assert.deepEqual(harness.warnings, [], 'an intentionally disabled vault is not a warning')
+    assert.equal(harness.warnings.length, 1, 'a disabled vault with detected secrets is a health note')
+    const logged = harness.warnings
+      .map((entry) => (Array.isArray(entry) ? entry.join(' ') : String(entry)))
+      .join('\n')
+    assert.match(logged, /vault is disabled/i)
+    assert.doesNotMatch(logged, new RegExp(SECRET_MARKER), 'the note carries no value')
+
+    // A second turn that also quotes a secret must not repeat the note.
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m3', 'user', `Another key ${SECRET} is here.`),
+          message('m4', 'assistant', 'Noted again.'),
+        ],
+      }),
+    )
+    await waitFor(() => harness.requests.length === 2, 'a second extraction request')
+    assert.equal(harness.warnings.length, 1, 'the health note is emitted once, not per turn')
   } finally {
     harness.dispose()
   }

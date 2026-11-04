@@ -1,18 +1,20 @@
 /**
- * Vault entry operations (design 搂11.3-搂11.5, T15).
+ * Vault entry operations (design sections 11.3-11.5, T15).
  *
  * This module is the only writer of `{{vault:<id>}}` placeholders and the only
  * place a plaintext secret leaves the vault:
  *
  * - `createAutoCapture` moves a secret detected in a conversation into the vault
  *   and returns its placeholder, so extraction only ever sees the placeholder;
- * - `httpVaultUse` injects a secret into one allowlisted HTTP(S) request 鈥?no
- *   local command, no redirect, bounded time and body size 鈥?and returns a
+ * - `httpVaultUse` injects a secret into one allowlisted HTTP(S) request - no
+ *   local command, no redirect, bounded time and body size - and returns a
  *   redacted summary;
  * - `revealVaultEntry` asks the DSH approval service on **every** call and only
  *   returns plaintext for the exact `allowed-once` grant;
  * - `exportVault`/`importVault` move entries between machines under a fresh
- *   passphrase-derived key.
+ *   passphrase-derived key; the model-callable export and delete tools are
+ *   approval-gated exactly like reveal (R17a), while the settings UI calls the
+ *   internal operations of this module directly (the user is acting).
  *
  * Plaintext values are kept in local variables only: no function here logs a
  * secret, puts one into an audit row, an error message or a returned summary.
@@ -23,12 +25,17 @@ import type { DatabaseSync } from 'node:sqlite'
 import { recordAudit } from '../store/audit.ts'
 import {
   addVaultEntry,
+  deleteVaultEntry,
   findByFingerprint,
   getVaultEntry,
   listVaultEntries,
+  listVaultEntriesWithNullFingerprint,
+  setVaultAllowlist,
   touchVaultEntry,
+  updateVaultEntry,
   type VaultRow,
 } from '../store/vault.ts'
+import { redactSecrets } from '../util/redact.ts'
 import { nowMs } from '../util/time.ts'
 import {
   DEFAULT_SCRYPT_N,
@@ -48,6 +55,9 @@ import { assertEntrySize, VaultError } from './keyguard.ts'
 import { findPlaceholders, makePlaceholder } from './placeholders.ts'
 
 export { fingerprintOf }
+// The user-authoritative allowlist writer lives in the store; re-exported here so
+// the T16 UI (and the tests) can reach it beside the rest of the vault API (R17b).
+export { setVaultAllowlist }
 
 /** Default request timeout of `vault_use`, in milliseconds (R16b). */
 export const VAULT_USE_TIMEOUT_MS = 10_000
@@ -72,7 +82,7 @@ export function vaultEntryAad(id: string): Buffer {
   return Buffer.from(`vault:${id}:v1`, 'utf8')
 }
 
-/** AAD of the encrypted export envelope (design 搂11.2 export form). */
+/** AAD of the encrypted export envelope (design section 11.2 export form). */
 const EXPORT_AAD = Buffer.from('vault-export:v1', 'utf8')
 
 /** Version of the plaintext document inside an export blob. */
@@ -180,23 +190,82 @@ export class VaultUseError extends Error {
   }
 }
 
-/** Failure modes of one reveal approval. */
-export type VaultApprovalErrorCode = 'approval-unavailable' | 'approval-denied'
+/** Failure modes of one approval ask. */
+export type VaultApprovalErrorCode = 'approval-unavailable' | 'approval-denied' | 'cancelled'
 
-/** Thrown when reveal approval is missing, withdrawn or refused. */
+/** Thrown when an approval is missing, withdrawn or refused. */
 export class VaultApprovalError extends Error {
   /** Machine-readable failure classification. */
   readonly code: VaultApprovalErrorCode
 
   constructor(code: VaultApprovalErrorCode) {
-    super(`vault_reveal was not approved (${code})`)
+    super(
+      code === 'cancelled'
+        ? 'the vault operation was cancelled'
+        : `the vault operation was not approved (${code})`,
+    )
     this.name = 'VaultApprovalError'
     this.code = code
   }
 }
 
+/** One approval ask of a sensitive vault operation. */
+export interface VaultApprovalAsk {
+  /** DSH approval service; absent fails closed (`approval-unavailable`). */
+  approval?: VaultApproval
+  /** Calling agent, required by the approval service. */
+  agent?: unknown
+  /** Tool name presented in the prompt and the session audit. */
+  toolName: string
+  /** Exact tool call, when the caller has one. */
+  callId?: string
+  /** Value-free explanation for the prompt. */
+  reason?: string
+  /** Tool execution signal; aborting settles the prompt `cancelled`. */
+  signal?: AbortSignal
+}
+
+/**
+ * Ask the DSH approval service exactly once (R17a/R17d).
+ *
+ * A grant is the single exact value `allowed-once`; a missing service or agent,
+ * a throwing service, any other answer, and an already-aborted signal all fail
+ * closed. The signal is forwarded so an aborted tool call withdraws the prompt
+ * instead of leaving it pending (R17d).
+ *
+ * @param ask Approval service, agent, tool identity, reason and signal.
+ * @returns The grant (`allowed-once`).
+ * @throws {VaultApprovalError} `cancelled` when the call was aborted,
+ *   `approval-unavailable` without an answerer, `approval-denied` otherwise.
+ */
+export async function requestVaultApproval(ask: VaultApprovalAsk): Promise<string> {
+  if (isAborted(ask.signal)) throw new VaultApprovalError('cancelled')
+  if (ask.approval === undefined || ask.agent === undefined) {
+    throw new VaultApprovalError('approval-unavailable')
+  }
+  let outcome: string
+  try {
+    outcome = await ask.approval.request({
+      agent: ask.agent,
+      toolName: ask.toolName,
+      ...(ask.callId === undefined ? {} : { callId: ask.callId }),
+      ...(ask.reason === undefined ? {} : { reason: ask.reason }),
+      ...(ask.signal === undefined ? {} : { signal: ask.signal }),
+    })
+  } catch {
+    throw new VaultApprovalError(
+      isAborted(ask.signal) ? 'cancelled' : 'approval-unavailable',
+    )
+  }
+  if (outcome !== 'allowed-once') throw new VaultApprovalError('approval-denied')
+  return outcome
+}
+
 /** Failure modes of export/import. */
-export type VaultExportErrorCode = 'wrong-export-passphrase' | 'corrupt-export'
+export type VaultExportErrorCode =
+  | 'wrong-export-passphrase'
+  | 'corrupt-export'
+  | 'cancelled'
 
 /** Thrown when an export blob cannot be opened or is structurally invalid. */
 export class VaultExportError extends Error {
@@ -234,6 +303,21 @@ function requireString(value: unknown, field: string): string {
 
 function requireUnlocked(runtime: VaultRuntime): void {
   if (!runtime.isUnlocked()) throw new VaultError('locked')
+}
+
+/**
+ * Whether an optional signal is currently aborted.
+ *
+ * The read goes through a call so TypeScript's control-flow narrowing of a
+ * `readonly aborted` property cannot leak across an `await`: a signal can be
+ * aborted while a request is in flight, which the narrowed literal type would
+ * otherwise reject as impossible.
+ *
+ * @param signal Signal to inspect.
+ * @returns `true` when it exists and is aborted.
+ */
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal !== undefined && signal.aborted
 }
 
 /** Load one entry or fail with the code every tool maps to `not-found`. */
@@ -295,7 +379,7 @@ export interface AutoCaptureDeps {
  *
  * A captured secret is stored once: the same value (by keyed fingerprint, or by
  * plaintext comparison when the runtime cannot fingerprint) reuses its entry and
- * only counts as a use. Every capture 鈥?new or deduplicated 鈥?appends one
+ * only counts as a use. Every capture - new or deduplicated - appends one
  * `vault_auto_capture` audit row without the value. A locked vault throws
  * {@link VaultError} `locked`, which makes the extraction pipeline fall back to
  * `[REDACTED:<pattern>]`.
@@ -340,9 +424,14 @@ export function createAutoCapture(deps: AutoCaptureDeps): AutoCapture {
         }
       }
 
-      // Fallback path (and a second chance for rows written before fingerprints
-      // existed): compare plaintext of already stored entries.
-      for (const row of listVaultEntries(deps.db)) {
+      // Fallback path. When the runtime can fingerprint, only rows written
+      // before fingerprints existed (`fingerprint IS NULL`) are decrypted, and a
+      // match backfills the fingerprint so this row never needs the slow path
+      // again. A runtime without fingerprinting has no better option than
+      // comparing every stored entry.
+      const pending =
+        fingerprint === null ? listVaultEntries(deps.db) : listVaultEntriesWithNullFingerprint(deps.db)
+      for (const row of pending) {
         let stored: string
         try {
           stored = deps.runtime.openEntry(
@@ -352,7 +441,16 @@ export function createAutoCapture(deps: AutoCaptureDeps): AutoCapture {
         } catch {
           continue
         }
-        if (stored === value) return touchAndAudit(row.id, pattern)
+        if (stored === value) {
+          if (fingerprint !== null) {
+            try {
+              updateVaultEntry(deps.db, row.id, { fingerprint, updatedAt: now() })
+            } catch {
+              // The deduplication is still correct without the backfill.
+            }
+          }
+          return touchAndAudit(row.id, pattern)
+        }
       }
 
       assertEntrySize(value, deps.runtime.cfg.maxEntryBytes ?? 65536)
@@ -443,16 +541,20 @@ function stringHeaders(value: unknown): Record<string, string> | null {
  * Read at most {@link VAULT_USE_BODY_LIMIT} bytes of a response body.
  *
  * @param response Fetch response.
- * @returns The decoded excerpt and whether more bytes existed.
+ * @returns The decoded excerpt, whether more bytes existed and whether the
+ *   stream failed before it ended (an abort turns that into a failed call).
  */
-async function readBodyExcerpt(response: Response): Promise<{ body: string; truncated: boolean }> {
+async function readBodyExcerpt(
+  response: Response,
+): Promise<{ body: string; truncated: boolean; failed: boolean }> {
   const stream = response.body
-  if (stream === null) return { body: '', truncated: false }
+  if (stream === null) return { body: '', truncated: false, failed: false }
   const reader = stream.getReader()
   const decoder = new TextDecoder()
   let text = ''
   let bytes = 0
   let truncated = false
+  let failed = false
   try {
     for (;;) {
       const chunk = await reader.read()
@@ -483,7 +585,8 @@ async function readBodyExcerpt(response: Response): Promise<{ body: string; trun
     text += decoder.decode()
   } catch {
     // A body stream that fails after a status arrived still yields its prefix;
-    // the status is the caller's signal, not the body.
+    // whether that is acceptable is the caller's decision (an abort is not).
+    failed = true
   } finally {
     try {
       await reader.cancel()
@@ -491,7 +594,49 @@ async function readBodyExcerpt(response: Response): Promise<{ body: string; trun
       // The connection teardown is best effort.
     }
   }
-  return { body: text, truncated }
+  return { body: text, truncated, failed }
+}
+
+/** Largest response content type echoed back to the model, in characters. */
+const VAULT_USE_CONTENT_TYPE_LIMIT = 200
+
+/**
+ * Make one response header value safe to return without changing its meaning.
+ *
+ * A server controls this header, so it may carry C0 control characters or be
+ * arbitrarily long. Newlines are the dangerous case (they could reflow a tool
+ * result), so every control character is replaced by a space and the value is
+ * length-capped. An empty result means the header is simply omitted.
+ *
+ * @param value Raw `content-type` header, or `null` when absent.
+ * @returns A printable, bounded content type, or `undefined`.
+ */
+function sanitizeContentType(value: string | null): string | undefined {
+  if (typeof value !== 'string') return undefined
+  // eslint-disable-next-line no-control-regex
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim()
+  if (cleaned === '') return undefined
+  return cleaned.length <= VAULT_USE_CONTENT_TYPE_LIMIT
+    ? cleaned
+    : `${cleaned.slice(0, VAULT_USE_CONTENT_TYPE_LIMIT - 3)}...`
+}
+
+/**
+ * Redact every secret-shaped span of a response excerpt.
+ *
+ * The exact injected value is removed first (a truthful echo), and the shared
+ * scanner then removes anything else that looks like a credential, so a tool
+ * result is never a path for a third-party secret into the model context. The
+ * scan runs synchronously and without a capture hook: response text is never
+ * vaulted, only redacted.
+ *
+ * @param body Raw excerpt.
+ * @param secret Value injected into the request.
+ * @returns The excerpt with the injected value and detected secrets redacted.
+ */
+function redactResponseBody(body: string, secret: string): string {
+  const withoutSecret = secret === '' ? body : body.split(secret).join(RESPONSE_REDACTION)
+  return redactSecrets(withoutSecret)
 }
 
 /**
@@ -500,17 +645,21 @@ async function readBodyExcerpt(response: Response): Promise<{ body: string; trun
  * Validation happens before decryption where possible: the URL must parse as
  * `http:`/`https:`, the method must be in the whitelist, and the target host
  * (including its port) must be listed on the entry. The secret is substituted
- * into the URL and header values in memory only; the response excerpt is
- * redacted, the redirect mode is `manual` (3xx never followed), the timeout is
- * bounded and at most {@link VAULT_USE_BODY_LIMIT} bytes of the body are read.
- * 3xx/4xx/5xx are returned as data; only transport failures throw. Every call
- * appends exactly one `vault_use` audit row without the secret.
+ * into the URL and header values in memory only, and the **substituted** URL is
+ * parsed again and must keep the same protocol and host, carry no userinfo and
+ * match the allowlisted host (R17c). The response excerpt is redacted (exact
+ * value plus scanner hits) and its content type sanitized, the redirect mode is
+ * `manual` (3xx never followed), the timeout is bounded and at most
+ * {@link VAULT_USE_BODY_LIMIT} bytes of the body are read. 3xx/4xx/5xx are
+ * returned as data; only transport failures and an aborted read throw. Every
+ * call appends exactly one `vault_use` audit row without the secret.
  *
  * @param deps Database, runtime, fetch, clock and audit sink.
  * @param input Entry id, URL, method and headers.
- * @returns The response status, content type, redacted excerpt and host.
+ * @returns The response status, sanitized content type, redacted excerpt and host.
  * @throws {VaultError} `locked` when the vault is not unlocked.
- * @throws {VaultUseError} for a rejected URL/host/method/headers or a transport failure.
+ * @throws {VaultUseError} for a rejected URL/host/method/headers, an aborted
+ *   read or a transport failure.
  */
 export async function httpVaultUse(
   deps: VaultUseDeps,
@@ -555,6 +704,8 @@ export async function httpVaultUse(
 
   const suppliedHeaders = stringHeaders(input.headers)
   if (suppliedHeaders === null) throw reject({ host }, 'invalid-headers')
+  // An already-aborted call must not prompt a fetch or open a secret (R17d).
+  if (isAborted(input.signal)) throw reject({ host }, 'cancelled')
 
   let secret: string
   try {
@@ -580,6 +731,22 @@ export async function httpVaultUse(
     headers[name] = value.split(SECRET_TOKEN).join(secret)
   }
   const targetUrl = rawUrl.split(SECRET_TOKEN).join(secret)
+  // R17c: a secret may expand into URL syntax (`@`, `/`, `:`), so the template
+  // that passed the allowlist is not proof of where the request actually goes.
+  // Re-parse the substituted URL and require the same protocol and host, no
+  // userinfo, and therefore the same allowlisted destination.
+  let finalUrl: URL
+  try {
+    finalUrl = new URL(targetUrl)
+  } catch {
+    throw reject({ host }, 'invalid-url')
+  }
+  if (finalUrl.username !== '' || finalUrl.password !== '') {
+    throw reject({ host }, 'invalid-url')
+  }
+  if (finalUrl.protocol !== parsed.protocol || finalUrl.host.toLowerCase() !== host) {
+    throw reject({ host }, 'host-not-allowed')
+  }
 
   const timeoutMs =
     typeof deps.timeoutMs === 'number' && Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0
@@ -598,9 +765,9 @@ export async function httpVaultUse(
       signal,
     })
   } catch {
-    const code: VaultUseErrorCode = input.signal?.aborted
+    const code: VaultUseErrorCode = isAborted(input.signal)
       ? 'cancelled'
-      : timeoutSignal.aborted
+      : isAborted(timeoutSignal)
         ? 'timeout'
         : 'fetch-failed'
     deps.audit({
@@ -612,12 +779,27 @@ export async function httpVaultUse(
     throw new VaultUseError(code)
   }
 
-  const { body, truncated } = await readBodyExcerpt(response)
-  // A truthful service echoing the injected value must not hand it back to the
-  // model through the tool result.
-  const bodyExcerpt = secret === '' ? body : body.split(secret).join(RESPONSE_REDACTION)
+  const { body, truncated, failed } = await readBodyExcerpt(response)
+  // A read cut short by the abort is a failed call, not a partial success: the
+  // status may have arrived, but the caller asked to stop and must learn it
+  // (minor fix: an aborted body never masquerades as a complete response). Only
+  // an actually interrupted stream counts, so a timeout that fires just after a
+  // complete body does not turn a real response into an error.
+  if (failed && (isAborted(timeoutSignal) || isAborted(input.signal))) {
+    const code: VaultUseErrorCode = isAborted(input.signal) ? 'cancelled' : 'timeout'
+    deps.audit({
+      action: 'vault_use',
+      memoryId: entry.id,
+      at: now(),
+      detail: { id: entry.id, host, method, status: 0, ok: false, error: code },
+    })
+    throw new VaultUseError(code)
+  }
+  // Neither a truthful echo of the injected value nor a third-party credential
+  // in the body may reach the model through the tool result.
+  const bodyExcerpt = redactResponseBody(body, secret)
   touchVaultEntry(deps.db, entry.id, now())
-  const contentType = response.headers.get('content-type') ?? undefined
+  const contentType = sanitizeContentType(response.headers.get('content-type'))
   deps.audit({
     action: 'vault_use',
     memoryId: entry.id,
@@ -649,6 +831,8 @@ export interface RevealDeps {
   toolName: string
   /** Exact tool call, when the caller has one. */
   callId?: string
+  /** Tool execution signal; aborts the pending prompt (R17d). */
+  signal?: AbortSignal
   /** Clock override. */
   now?: () => number
   /** Audit sink; every attempt appends one `vault_reveal` row. */
@@ -656,19 +840,21 @@ export interface RevealDeps {
 }
 
 /**
- * Reveal one secret after a fresh DSH approval (R16c).
+ * Reveal one secret after a fresh DSH approval (R16c/R17d).
  *
- * Every call asks again 鈥?an entry's allowlist or automatic marker never skips
+ * Every call asks again - an entry's allowlist or automatic marker never skips
  * the prompt. The plaintext is opened only after an exact `allowed-once` answer;
  * `rejected`, `cancelled`, `unavailable`, a missing service or a throwing service
- * all fail closed and are audited (without the value).
+ * all fail closed and are audited (without the value). The tool execution signal
+ * is forwarded to the approval service, so an aborted reveal withdraws the
+ * pending prompt and reports `cancelled` instead of waiting for an answer.
  *
  * @param deps Database, runtime, approval service, agent, tool identity and audit sink.
  * @param id Entry id.
  * @returns The plaintext secret.
  * @throws {VaultError} `locked` when the vault is not unlocked.
  * @throws {VaultEntryError} `not-found` for an unknown entry.
- * @throws {VaultApprovalError} `approval-unavailable` or `approval-denied`.
+ * @throws {VaultApprovalError} `approval-unavailable`, `approval-denied` or `cancelled`.
  */
 export async function revealVaultEntry(deps: RevealDeps, id: string): Promise<string> {
   requireUnlocked(deps.runtime)
@@ -688,26 +874,20 @@ export async function revealVaultEntry(deps: RevealDeps, id: string): Promise<st
     throw new VaultEntryError('not-found')
   }
 
-  if (deps.approval === undefined || deps.agent === undefined) {
-    audit('unavailable', false, now())
-    throw new VaultApprovalError('approval-unavailable')
-  }
-
-  let outcome: string
   try {
-    outcome = await deps.approval.request({
+    await requestVaultApproval({
+      ...(deps.approval === undefined ? {} : { approval: deps.approval }),
       agent: deps.agent,
       toolName: deps.toolName,
       ...(deps.callId === undefined ? {} : { callId: deps.callId }),
       reason: `vault entry ${entryId} requested a plaintext reveal`,
+      ...(deps.signal === undefined ? {} : { signal: deps.signal }),
     })
-  } catch {
-    audit('unavailable', false, now())
-    throw new VaultApprovalError('approval-unavailable')
-  }
-  if (outcome !== 'allowed-once') {
-    audit(outcome, false, now())
-    throw new VaultApprovalError('approval-denied')
+  } catch (error) {
+    if (error instanceof VaultApprovalError) {
+      audit(error.code, false, now())
+    }
+    throw error
   }
 
   let secret: string
@@ -732,12 +912,12 @@ export async function revealVaultEntry(deps: RevealDeps, id: string): Promise<st
 /**
  * Report the placeholder ids in `text` without ever expanding them (R16d).
  *
- * Both modes 鈥?`inject` for the system prompt and `tool` for tool results 鈥? * keep `{{vault:<id>}}` verbatim; only `vault_use` substitutes a secret, and only
+ * Both modes - `inject` for the system prompt and `tool` for tool results - keep `{{vault:<id>}}` verbatim; only `vault_use` substitutes a secret, and only
  * inside its controlled request.
  *
  * @param text Text that may reference vault entries.
  * @param opts `mode` labels the caller (`inject` or `tool`); neither expands.
- * @returns The unchanged text and every placeholder id in order.
+ * @returns The unchanged text and every distinct placeholder id in first-use order.
  * @throws {TypeError} on a non-string text.
  */
 export function resolvePlaceholders(
@@ -748,7 +928,52 @@ export function resolvePlaceholders(
   if (opts.mode !== undefined && opts.mode !== 'inject' && opts.mode !== 'tool') {
     throw new TypeError('vault placeholder mode must be "inject" or "tool"')
   }
-  return { text, ids: findPlaceholders(text) }
+  // A text that references the same entry twice is one reference for every
+  // caller that loads records by id: report each id once, in first-use order.
+  return { text, ids: [...new Set(findPlaceholders(text))] }
+}
+
+// ---------------------------------------------------------------------------
+// Internal (non-tool) entry operations for the T16 UI
+// ---------------------------------------------------------------------------
+
+/** Collaborators of {@link removeVaultEntry}. */
+export interface RemoveEntryDeps {
+  db: DatabaseSync
+  /** Audit sink override; defaults to `audit_log` with `actor='vault'`. */
+  audit?: VaultAuditSink
+  /** Clock override. */
+  now?: () => number
+}
+
+/**
+ * Delete one entry as the user, without an approval prompt (T16 UI API).
+ *
+ * The model-callable `vault_delete` tool wraps this **after** its own DSH
+ * approval (R17a). A settings page deleting an entry the user explicitly picked
+ * is acting for the user, so asking the user to approve their own action would
+ * be a prompt no one can answer; the settings UI calls this directly. The
+ * result and the audit row never carry a secret.
+ *
+ * @param deps Database, audit sink and clock.
+ * @param id Entry id.
+ * @returns The id and whether an entry was removed.
+ */
+export function removeVaultEntry(
+  deps: RemoveEntryDeps,
+  id: string,
+): { id: string; deleted: boolean } {
+  const now = deps.now ?? nowMs
+  const audit = deps.audit ?? vaultAuditSink(deps.db)
+  const entryId = typeof id === 'string' ? id : ''
+  const deleted = entryId === '' ? false : deleteVaultEntry(deps.db, entryId)
+  audit({
+    action: 'vault_delete',
+    memoryId: entryId === '' ? null : entryId,
+    at: now(),
+    detail: { id: entryId, deleted },
+  })
+  return { id: entryId, deleted }
 }
 
 // ---------------------------------------------------------------------------
@@ -759,8 +984,10 @@ export function resolvePlaceholders(
 interface ExportSeams {
   /** Clock override. */
   now?: () => number
-  /** Test-only scrypt cost override; import always reads the envelope's cost. */
-  scrypt?: Pick<ScryptParams, 'N' | 'r' | 'p'>
+  /** Audit sink override; defaults to `audit_log` with `actor='vault'`. */
+  audit?: VaultAuditSink
+  /** Tool execution signal; an aborted call reports `cancelled` (R17d). */
+  signal?: AbortSignal
 }
 
 /** Collaborators of {@link exportVault}. */
@@ -769,6 +996,8 @@ export interface ExportDeps extends ExportSeams {
   runtime: VaultRuntime
   /** Passphrase protecting the exported blob (fresh salt and key). */
   passphrase: string
+  /** Test-only scrypt cost override; the envelope records the cost it used. */
+  scrypt?: Pick<ScryptParams, 'N' | 'r' | 'p'>
 }
 
 /** Collaborators of {@link importVault}. */
@@ -836,20 +1065,26 @@ function validScryptFactor(value: unknown): value is number {
 /**
  * Export every vault entry under a fresh passphrase-derived key.
  *
- * The document inside the envelope holds plaintext entries in memory only: it is
- * encrypted with AES-256-GCM under `scrypt(passphrase, random salt)`, with the
- * fixed AAD `vault-export:v1`, then base64-encoded together with its KDF
- * parameters. Nothing is logged and the blob is self-contained, so it can be
- * imported on another machine.
+ * This is the internal operation: the model-callable `vault_export` tool asks
+ * for approval first (R17a), while the T16 settings UI may call this directly
+ * because the user is exporting their own vault. The document inside the
+ * envelope holds plaintext entries in memory only: it is encrypted with
+ * AES-256-GCM under `scrypt(passphrase, random salt)`, with the fixed AAD
+ * `vault-export:v1`, then base64-encoded together with its KDF parameters.
+ * Nothing is logged and the blob is self-contained, so it can be imported on
+ * another machine.
  *
  * @param deps Database, unlocked runtime, passphrase and seams.
  * @returns The base64 blob and the number of exported entries.
  * @throws {VaultError} `locked` when the vault is not unlocked.
+ * @throws {VaultExportError} `cancelled` when the caller aborted.
  */
 export async function exportVault(deps: ExportDeps): Promise<{ blob: string; entries: number }> {
   requireUnlocked(deps.runtime)
   requireString(deps.passphrase, 'passphrase')
+  if (isAborted(deps.signal)) throw new VaultExportError('cancelled')
   const now = deps.now ?? nowMs
+  const audit = deps.audit ?? vaultAuditSink(deps.db)
   const rows = listVaultEntries(deps.db)
   const entries: ExportEntry[] = rows.map((row) => {
     const secret = deps.runtime.openEntry(
@@ -886,7 +1121,8 @@ export async function exportVault(deps: ExportDeps): Promise<{ blob: string; ent
       tag: base64Of(sealed.tag),
       ciphertext: base64Of(sealed.ciphertext),
     }
-    vaultAuditSink(deps.db)({
+    if (isAborted(deps.signal)) throw new VaultExportError('cancelled')
+    audit({
       action: 'vault_export',
       at: now(),
       detail: { entries: entries.length },
@@ -1010,64 +1246,87 @@ function parseExportEntry(value: unknown): ExportEntry {
 /**
  * Import an export blob into this vault (same machine or a new one).
  *
- * The blob is decrypted with the passphrase recorded in its envelope, then each
- * entry is sealed with this vault's master key and inserted with its allowlist,
- * `auto` marker and metadata. An entry is skipped when its id or its keyed
- * fingerprint already exists, so re-importing the same blob is a no-op. A wrong
- * passphrase and a structurally corrupt blob are reported separately; neither
- * carries a secret.
+ * This is the internal operation: the model-callable `vault_import` tool calls
+ * it directly (import cannot disclose a secret, so it needs no approval) and
+ * the T16 settings UI may call it for the user. The blob is decrypted with the
+ * passphrase recorded in its envelope, then each entry is sealed with this
+ * vault's master key and inserted with its allowlist, `auto` marker and
+ * metadata. An entry is skipped when its id or its keyed fingerprint already
+ * exists, so re-importing the same blob is a no-op. The whole import and its
+ * audit row run in one transaction: a failure halfway (or an aborted call)
+ * rolls back instead of leaving a partially imported vault. A wrong passphrase
+ * and a structurally corrupt blob are reported separately; neither carries a
+ * secret.
  *
  * @param deps Database, unlocked runtime, passphrase, blob and seams.
  * @returns How many entries were imported and skipped.
  * @throws {VaultError} `locked` when the vault is not unlocked.
- * @throws {VaultExportError} `wrong-export-passphrase` or `corrupt-export`.
+ * @throws {VaultExportError} `wrong-export-passphrase`, `corrupt-export` or `cancelled`.
  */
 export async function importVault(
   deps: ImportDeps,
 ): Promise<{ imported: number; skipped: number }> {
   requireUnlocked(deps.runtime)
   requireString(deps.passphrase, 'passphrase')
+  if (isAborted(deps.signal)) throw new VaultExportError('cancelled')
   const now = deps.now ?? nowMs
+  const audit = deps.audit ?? vaultAuditSink(deps.db)
   const document = openExportBlob(deps.blob, deps.passphrase)
   const entries = (document.entries as unknown[]).map(parseExportEntry)
 
   let imported = 0
   let skipped = 0
-  for (const entry of entries) {
-    if (getVaultEntry(deps.db, entry.id) !== null) {
-      skipped += 1
-      continue
+  // One transaction for the whole import: either every accepted entry and its
+  // audit row commit, or the database is left exactly as it was.
+  deps.db.exec('BEGIN IMMEDIATE')
+  try {
+    for (const entry of entries) {
+      if (isAborted(deps.signal)) throw new VaultExportError('cancelled')
+      if (getVaultEntry(deps.db, entry.id) !== null) {
+        skipped += 1
+        continue
+      }
+      const fingerprint = fingerprintVaultSecret(deps.runtime, entry.secret)
+      const alreadyKnown =
+        (fingerprint !== null && findByFingerprint(deps.db, fingerprint) !== null) ||
+        (entry.fingerprint !== undefined && findByFingerprint(deps.db, entry.fingerprint) !== null)
+      if (alreadyKnown) {
+        skipped += 1
+        continue
+      }
+      assertEntrySize(entry.secret, deps.runtime.cfg.maxEntryBytes ?? 65536)
+      const blob = deps.runtime.sealEntry(entry.secret, vaultEntryAad(entry.id))
+      addVaultEntry(deps.db, {
+        id: entry.id,
+        name: entry.name,
+        ciphertext: blob.ciphertext,
+        nonce: blob.nonce,
+        tag: blob.tag,
+        allowlist: entry.allowlist,
+        auto: entry.auto,
+        fingerprint: fingerprint ?? entry.fingerprint ?? null,
+        meta: entry.meta,
+        createdAt: now(),
+        updatedAt: now(),
+      })
+      imported += 1
     }
-    const fingerprint = fingerprintVaultSecret(deps.runtime, entry.secret)
-    const alreadyKnown =
-      (fingerprint !== null && findByFingerprint(deps.db, fingerprint) !== null) ||
-      (entry.fingerprint !== undefined && findByFingerprint(deps.db, entry.fingerprint) !== null)
-    if (alreadyKnown) {
-      skipped += 1
-      continue
-    }
-    assertEntrySize(entry.secret, deps.runtime.cfg.maxEntryBytes ?? 65536)
-    const blob = deps.runtime.sealEntry(entry.secret, vaultEntryAad(entry.id))
-    addVaultEntry(deps.db, {
-      id: entry.id,
-      name: entry.name,
-      ciphertext: blob.ciphertext,
-      nonce: blob.nonce,
-      tag: blob.tag,
-      allowlist: entry.allowlist,
-      auto: entry.auto,
-      fingerprint: fingerprint ?? entry.fingerprint ?? null,
-      meta: entry.meta,
-      createdAt: now(),
-      updatedAt: now(),
+    // The audit row commits with the entries, so the log can never claim an
+    // import that was rolled back (or miss one that committed).
+    audit({
+      action: 'vault_import',
+      at: now(),
+      detail: { imported, skipped },
     })
-    imported += 1
+    deps.db.exec('COMMIT')
+  } catch (error) {
+    try {
+      deps.db.exec('ROLLBACK')
+    } catch {
+      // The original failure is the one worth reporting.
+    }
+    throw error
   }
-  vaultAuditSink(deps.db)({
-    action: 'vault_import',
-    at: now(),
-    detail: { imported, skipped },
-  })
   return { imported, skipped }
 }
 

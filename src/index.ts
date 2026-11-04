@@ -1206,14 +1206,27 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     fingerprint: (secret) => keyguard().fingerprint(secret),
   }
   const vaultRuntime: VaultRuntime = deps.vaultRuntime ?? lazyVaultRuntime
-  const approval =
-    typeof ctx.get === 'function'
-      ? (ctx.get('approval') as VaultApproval | undefined)
-      : undefined
+  /**
+   * Resolve the host approval service at call time.
+   *
+   * The service may be mounted after this plugin applies; a value captured once
+   * here would make `vault_reveal`/`vault_export`/`vault_delete` permanently
+   * report `approval-unavailable`. A throwing lookup fails closed like an absent
+   * service (R17a).
+   */
+  const approvalService = (): VaultApproval | undefined => {
+    try {
+      return typeof ctx.get === 'function'
+        ? (ctx.get('approval') as VaultApproval | undefined)
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
   const vaultTools: VaultToolsOptions = vaultEnabled
     ? {
         runtime: vaultRuntime,
-        ...(approval === undefined ? {} : { approval }),
+        approval: approvalService,
         ...(deps.vaultFetchImpl === undefined ? {} : { fetchImpl: deps.vaultFetchImpl }),
         ...(deps.vaultScrypt === undefined ? {} : { scrypt: deps.vaultScrypt }),
       }
@@ -1381,6 +1394,23 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     runtime = null
     db.close()
   }, 'dsh-memory-pro: close memory database')
+
+  // R17e: plugin unload zeroizes the vault master key. The internally created
+  // keyguard is locked directly — never instantiated just to be locked — and an
+  // injected runtime (T16 UI after unlock) is locked through its own facade so
+  // the key does not outlive the tools that could use it. Disposal is
+  // last-registered-first, so this runs before the database closes.
+  ctx.effect(
+    () => () => {
+      try {
+        if (deps.vaultRuntime === undefined) keyguardVault?.lock()
+        else deps.vaultRuntime.lock()
+      } catch {
+        // Unloading must not fail because a lock implementation did.
+      }
+    },
+    'dsh-memory-pro: lock the vault on unload',
+  )
 
   // Project roots are learned from live sessions: the first pre-step of a cwd
   // registers it (bounded registry) and schedules a background refresh when the
@@ -1613,6 +1643,10 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         ? null
         : { embedder: shared.embedder, vectorIndex: shared.vectorIndex }
     }
+    // A disabled vault is a deliberate configuration, not a failure, so it is
+    // reported once per plugin instance (design §11.5.4 health note) instead of
+    // on every turn that happens to quote a credential.
+    let warnedVaultDisabled = false
     const flushTurn = async (payload: TurnPayload): Promise<void> => {
       try {
         // Order is a hard constraint (design §8.1/§11.5): the extractor must
@@ -1626,13 +1660,21 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         // A capture the caller asked for but did not get (no hook yet, or a
         // vault failure) is reported once per turn. Only the count travels: the
         // hook's error may quote the value it was handed.
-        if (captureEnabled && sanitized.degraded > 0) {
-          warnExtraction(
-            ctx,
-            `memory vault capture degraded; ${sanitized.degraded} secret${
-              sanitized.degraded === 1 ? '' : 's'
-            } were redacted instead of vaulted`,
-          )
+        if (sanitized.degraded > 0) {
+          if (captureEnabled) {
+            warnExtraction(
+              ctx,
+              `memory vault capture degraded; ${sanitized.degraded} secret${
+                sanitized.degraded === 1 ? '' : 's'
+              } were redacted instead of vaulted`,
+            )
+          } else if (!vaultEnabled && !warnedVaultDisabled) {
+            warnedVaultDisabled = true
+            warnExtraction(
+              ctx,
+              'memory vault is disabled; detected secrets are redacted instead of vaulted',
+            )
+          }
         }
         const candidates = await extractor.extract({
           text: sanitized.text,
