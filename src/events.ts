@@ -26,6 +26,7 @@
 import type {} from '@deepseek-ai/dsh-agent'
 import { MEMORY_CONTEXT_KIND } from './constants.ts'
 import { buildExtractionUserText, type ExtractionTurn } from './model/prompts.ts'
+import { normalizeProjectKey } from './util/project-key.ts'
 
 /** One finished turn, ready to be extracted. */
 export interface TurnPayload {
@@ -457,7 +458,18 @@ export function createTurnCollector(deps: TurnCollectorDeps): {
       const depth = header?.delegationDepth
       const delegated = typeof depth === 'number' && Number.isFinite(depth) && depth > 0
       const agentId = nonEmptyString(agent.id)
-      const projectKey = nonEmptyString(header?.cwd)
+      // The header cwd is the platform's native spelling; the turn carries the
+      // canonical project key so extraction, injection and retrieval all address
+      // the same project (R14a).
+      const rawCwd = nonEmptyString(header?.cwd)
+      let projectKey: string | undefined
+      if (rawCwd !== undefined) {
+        try {
+          projectKey = normalizeProjectKey(rawCwd)
+        } catch {
+          projectKey = undefined
+        }
+      }
       deps.queue.push({
         sessionId,
         text,

@@ -14,6 +14,7 @@ import {
   type SaveMemoryInput,
 } from './store/memories.ts'
 import { pinMemory, unpinMemory } from './tiers.ts'
+import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets } from './util/redact.ts'
 import { nowMs } from './util/time.ts'
 
@@ -363,7 +364,9 @@ function parseSearchArgs(args: unknown): SearchInput {
     filter.kind = kind
   }
   const project = optionalString(record, 'project')
-  if (project !== undefined) filter.projectKey = project
+  // The filter is compared against stored project keys, so it goes through the
+  // same canonicalizer every writer uses (R14a).
+  if (project !== undefined) filter.projectKey = normalizeProjectKey(project)
   if (Object.keys(filter).length > 0) input.filter = filter
 
   const tier = record.tier
@@ -489,7 +492,9 @@ function parseSaveArgs(args: unknown): SaveMemoryInput {
   const l2 = optionalString(record, 'l2')
   if (l2 !== undefined) input.l2 = l2
   const projectKey = optionalString(record, 'projectKey')
-  if (projectKey !== undefined) input.projectKey = projectKey
+  // A manual save derives its key from model input; canonicalizing here keeps it
+  // visible to the injector, which only ever compares the canonical form (R14a).
+  if (projectKey !== undefined) input.projectKey = normalizeProjectKey(projectKey)
   if (tags !== undefined) input.tags = tags
   const importance = optionalScore(record, 'importance')
   if (importance !== undefined) input.importance = importance

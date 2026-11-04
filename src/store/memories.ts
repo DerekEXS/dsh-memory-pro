@@ -36,6 +36,12 @@ export interface SaveMemoryInput {
   importance?: number
   confidence?: number
   provenance?: unknown
+  /**
+   * Include `l2` in the FTS source text. Project index rows opt in (T13): their
+   * `l1` is only a structural overview, so a searchable body is the difference
+   * between "FTS finds the file" and "FTS finds the headings".
+   */
+  indexBody?: boolean
 }
 
 /** Fresh evidence appended to a merged memory's provenance. */
@@ -106,15 +112,20 @@ export interface MemoryRow {
 }
 
 /**
- * Build the FTS source text from the summary, overview and tags. Each part is
- * CJK-bigram tokenized (see {@link cjkBigram}) so Chinese queries can match
- * words inside a sentence; the parts stay newline-separated.
+ * Build the FTS source text from the summary, overview, optional body and tags.
+ * Each part is CJK-bigram tokenized (see {@link cjkBigram}) so Chinese queries
+ * can match words inside a sentence; the parts stay newline-separated.
  *
- * @param input One-line summary, structured overview and free-form tags.
+ * @param input One-line summary, structured overview, optional body and tags.
  * @returns Newline-joined search text.
  */
-export function buildSearchText(input: { l0: string; l1: string; tags?: string[] }): string {
-  return [input.l0, input.l1, ...(input.tags ?? [])]
+export function buildSearchText(input: {
+  l0: string
+  l1: string
+  body?: string
+  tags?: string[]
+}): string {
+  return [input.l0, input.l1, ...(input.body === undefined ? [] : [input.body]), ...(input.tags ?? [])]
     .map((part) => cjkBigram(part))
     .filter((part) => part !== '')
     .join('\n')
@@ -214,7 +225,12 @@ function insertMemory(
     input.confidence ?? 0.5,
     JSON.stringify(tags),
     input.provenance === undefined ? null : JSON.stringify(input.provenance),
-    buildSearchText({ l0: input.l0, l1: input.l1, tags: [...tags] }),
+    buildSearchText({
+      l0: input.l0,
+      l1: input.l1,
+      ...(input.indexBody === true ? { body: input.l2 ?? '' } : {}),
+      tags: [...tags],
+    }),
     now,
     now,
     signature,

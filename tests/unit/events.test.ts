@@ -340,7 +340,32 @@ test('collector marks a delegated session as project scope', () => {
 
   assert.equal(queue.pushes.length, 1)
   assert.equal(queue.pushes[0].scopeHint, 'project')
-  assert.equal(queue.pushes[0].projectKey, 'E:\\repo')
+  assert.equal(
+    queue.pushes[0].projectKey,
+    'e:/repo',
+    'the header cwd is canonicalized before it reaches extraction (R14a)',
+  )
+})
+
+test('collector derives the same project key from every cwd spelling', () => {
+  const spellings = ['E:\\repo', 'E:/repo/', 'e://repo//']
+  for (const cwd of spellings) {
+    const queue = recordingQueue()
+    const collector = createTurnCollector({
+      queue,
+      enabled: true,
+      minNewMessages: 2,
+      getMessages: () => [
+        { role: 'user', text: 'do the task', id: 'm1' },
+        { role: 'assistant', text: 'done', id: 'm2' },
+      ],
+    })
+    collector.handleTurnStopping({
+      agent: fakeAgent({ sessionId: 'child-1', delegationDepth: 1, cwd }),
+      turn: 2,
+    })
+    assert.equal(queue.pushes[0].projectKey, 'e:/repo', `spelling ${cwd}`)
+  }
 })
 
 test('collector falls back to the session header id', () => {

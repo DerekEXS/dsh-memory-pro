@@ -1,9 +1,10 @@
-﻿import { after, test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { apply, inject, name } from '../../src/index.ts'
 import { Config } from '../../src/config.ts'
 import type { DreamTimer } from '../../src/dream/scheduler.ts'
@@ -54,7 +55,7 @@ interface Harness {
   ctx: Context
   registered: Map<string, RegisteredTool>
   commands: Map<string, RegisteredCommand>
-  emitPreStep(payload?: unknown): Promise<unknown[]>
+  emitPreStep(payload?: unknown, decision?: unknown): Promise<unknown[]>
   dispose(): void
 }
 
@@ -64,6 +65,75 @@ function makeDataDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-tools-'))
   createdDirs.push(dir)
   return dir
+}
+
+/** One throwaway project directory with its files written up front. */
+function makeProjectDir(files: Record<string, string>): string {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-wiring-'))
+  createdDirs.push(root)
+  for (const [relative, content] of Object.entries(files)) {
+    const full = join(root, ...relative.split('/'))
+    mkdirSync(dirname(full), { recursive: true })
+    writeFileSync(full, content)
+  }
+  return root
+}
+
+/** Structural agent double carrying a session cwd. */
+function projectAgent(root: string): unknown {
+  return {
+    id: 'agent-wiring',
+    session: { id: 'session-wiring', header: { cwd: root }, deriveMessages: () => [] },
+  }
+}
+
+/** An `enter` decision carrying one user message, as the host would pass it. */
+function enterDecision(text = 'hello'): unknown {
+  return {
+    kind: 'enter',
+    messages: [createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })],
+  }
+}
+
+/** Every text block of every `enter` decision the listeners returned. */
+function injectedTexts(results: unknown[]): string[] {
+  const texts: string[] = []
+  for (const result of results) {
+    if (result === null || typeof result !== 'object') continue
+    const decision = result as { kind?: unknown; messages?: unknown }
+    if (decision.kind !== 'enter' || !Array.isArray(decision.messages)) continue
+    for (const message of decision.messages as Array<{ content?: unknown }>) {
+      if (message === null || typeof message !== 'object' || !Array.isArray(message.content)) {
+        continue
+      }
+      for (const block of message.content as Array<{ type?: unknown; text?: unknown }>) {
+        if (block?.type === 'text' && typeof block.text === 'string') texts.push(block.text)
+      }
+    }
+  }
+  return texts
+}
+
+/** The injected project block among the pre-step results, when there is one. */
+function projectBlockText(results: unknown[]): string | undefined {
+  return injectedTexts(results).find((text) => text.includes('<project-context'))
+}
+
+/** Index one project through `/memory project`, then verify rows exist. */
+async function indexProject(harness: Harness, dataDir: string, root: string): Promise<void> {
+  const command = harness.commands.get('memory')
+  assert.ok(command, 'the /memory command is registered')
+  const result = await command.handler({ rawInput: 'project', agent: projectAgent(root) })
+  assert.equal(result.kind, 'success', result.text)
+  const db = openDb(dataDir)
+  try {
+    const row = db
+      .prepare("SELECT COUNT(*) AS total FROM memories WHERE kind = 'project_index'")
+      .get() as { total: number }
+    assert.ok(Number(row.total) > 0, 'the fixture project was indexed')
+  } finally {
+    db.close()
+  }
 }
 
 after(() => {
@@ -117,10 +187,13 @@ function makeHarness(options: { commands?: boolean; hostTimer?: FakeHostTimer } 
     ctx: ctx as unknown as Context,
     registered,
     commands,
-    async emitPreStep(payload: unknown = {}): Promise<unknown[]> {
+    async emitPreStep(
+      payload: unknown = {},
+      decision: unknown = { kind: 'reject' },
+    ): Promise<unknown[]> {
       const results: unknown[] = []
       for (const listener of listeners.get('agent/pre-step') ?? []) {
-        results.push(await listener(payload, async () => ({ kind: 'reject' })))
+        results.push(await listener(payload, async () => decision))
       }
       return results
     },
@@ -587,6 +660,105 @@ test('the pre-step registers the session cwd and refreshes the project index in 
     } finally {
       db.close()
     }
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('the injected project block honours injection.projectIndexMaxEntries', async () => {
+  const dataDir = makeDataDir()
+  const files: Record<string, string> = {}
+  for (let index = 0; index < 5; index += 1) files[`file-${index}.md`] = `# File ${index}\n`
+  const root = makeProjectDir(files)
+  const harness = makeHarness({ commands: true })
+  apply(harness.ctx, Config({ dataDir, injection: { projectIndexMaxEntries: 2 } }))
+  try {
+    await indexProject(harness, dataDir, root)
+
+    const results = await harness.emitPreStep({ agent: projectAgent(root) }, enterDecision())
+    const block = projectBlockText(results)
+    assert.ok(block, 'an indexed project injects its block')
+    const entries = block.split('\n').filter((line) => line.startsWith('- '))
+    assert.equal(entries.length, 2, 'the configured entry cap bounds the listed entries')
+    assert.ok(
+      block.includes('[INDEX] 5 file(s) indexed'),
+      'the count still reports the whole index, not the capped list',
+    )
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('injection.enabled=false suppresses the project block as well as the memory block', async () => {
+  const dataDir = makeDataDir()
+  const root = makeProjectDir({ 'AGENTS.md': '# Rules\n', 'src/a.ts': 'export const a = 1\n' })
+
+  const indexing = makeHarness({ commands: true })
+  try {
+    apply(indexing.ctx, Config({ dataDir }))
+    await indexProject(indexing, dataDir, root)
+  } finally {
+    indexing.dispose()
+  }
+
+  const harness = makeHarness()
+  apply(harness.ctx, Config({ dataDir, injection: { enabled: false } }))
+  try {
+    const results = await harness.emitPreStep({ agent: projectAgent(root) }, enterDecision())
+    assert.equal(
+      projectBlockText(results),
+      undefined,
+      'the injection master switch covers the project block (R14c)',
+    )
+    assert.ok(
+      !injectedTexts(results).some((text) => text.includes('<memory-context')),
+      'the memory block is suppressed too',
+    )
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('project.enabled=false disables the project block and the command', async () => {
+  const dataDir = makeDataDir()
+  const root = makeProjectDir({ 'AGENTS.md': '# Rules\n', 'src/a.ts': 'export const a = 1\n' })
+
+  const indexing = makeHarness({ commands: true })
+  try {
+    apply(indexing.ctx, Config({ dataDir }))
+    await indexProject(indexing, dataDir, root)
+  } finally {
+    indexing.dispose()
+  }
+
+  const harness = makeHarness({ commands: true })
+  apply(harness.ctx, Config({ dataDir, project: { enabled: false } }))
+  try {
+    const results = await harness.emitPreStep({ agent: projectAgent(root) }, enterDecision())
+    assert.equal(projectBlockText(results), undefined)
+
+    const command = harness.commands.get('memory')!
+    const result = await command.handler({ rawInput: 'project', agent: projectAgent(root) })
+    assert.equal(result.kind, 'error')
+    assert.match(result.text, /disabled/)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('a step without a session cwd injects no project block', async () => {
+  const dataDir = makeDataDir()
+  const root = makeProjectDir({ 'AGENTS.md': '# Rules\n', 'src/a.ts': 'export const a = 1\n' })
+  const harness = makeHarness({ commands: true })
+  apply(harness.ctx, Config({ dataDir }))
+  try {
+    await indexProject(harness, dataDir, root)
+
+    const results = await harness.emitPreStep(
+      { agent: { id: 'agent-no-cwd', session: { header: {}, deriveMessages: () => [] } } },
+      enterDecision(),
+    )
+    assert.equal(projectBlockText(results), undefined)
   } finally {
     harness.dispose()
   }

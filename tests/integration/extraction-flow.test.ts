@@ -297,7 +297,7 @@ test('a delegated turn stores project-scope memories keyed by cwd', async () => 
       const row = db.prepare('SELECT scope, kind, project_key, provenance FROM memories').get()
       assert.equal(row?.scope, 'project')
       assert.equal(row?.kind, 'decision')
-      assert.equal(row?.project_key, 'E:/repo')
+      assert.equal(row?.project_key, 'e:/repo')
       assert.deepEqual(JSON.parse(String(row?.provenance)).messageIds, ['m1', 'm2'])
     } finally {
       db.close()

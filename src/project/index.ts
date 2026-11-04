@@ -17,6 +17,20 @@
  * - a file that disappeared is archived, never deleted, which keeps the row
  *   recoverable and the audit trail readable.
  *
+ * Rows are pointers the agent must not lose to maintenance, so they are written
+ * `pinned = 1` (and refreshed back to it): the mechanical dream phase never
+ * demotes or forgets a pinned memory (R14b). A truncated scan (`maxFiles`) only
+ * saw part of the tree, so it never archives the rows it did not see: unseen is
+ * not the same as deleted. A path with more than one row keeps the newest and
+ * archives the rest, and a row whose provenance cannot be decoded is reported
+ * instead of guessed at.
+ *
+ * Repository text is untrusted, so `l0`/`l1`/`l2` pass through the secret
+ * scanner before storage (R14d): a `credentials.json` or `secrets.yaml` inside
+ * the tree never lands verbatim, and the FTS source is built from the redacted
+ * text. The body is part of `search_text` for index rows, so a word that only
+ * appears in the file body is still findable.
+ *
  * Writes are applied in batches of `batchSize` actions, one `BEGIN IMMEDIATE`
  * transaction each, so a failing statement rolls its batch back instead of
  * leaving half a refresh on disk. `refreshProjects` fans that out over every
@@ -28,8 +42,9 @@
  * user's whole history.
  */
 import type { DatabaseSync } from 'node:sqlite'
-import { resolve } from 'node:path'
 import { archiveMemory, buildSearchText, saveMemory, type SaveMemoryInput } from '../store/memories.ts'
+import { normalizeProjectKey } from '../util/project-key.ts'
+import { redactSecrets } from '../util/redact.ts'
 import { nowMs } from '../util/time.ts'
 import type { ProjectFile, ScanResult } from './scan.ts'
 import { scanProject } from './scan.ts'
@@ -91,7 +106,7 @@ export interface ProjectSyncStats {
   added: number
   /** Existing rows whose content hash changed. */
   updated: number
-  /** Rows archived because their file disappeared. */
+  /** Rows archived because their file disappeared (or was a duplicate). */
   removed: number
   /** Rows whose hash matched and were left untouched. */
   unchanged: number
@@ -99,6 +114,8 @@ export interface ProjectSyncStats {
   skipped: ScanResult['skipped']
   /** Whether the scan capped the files before syncing. */
   truncated: boolean
+  /** Non-fatal findings: skipped unreadable rows, archived duplicates, suppressed removals. */
+  warnings: string[]
 }
 
 /** Everything one incremental sync needs. */
@@ -124,6 +141,8 @@ export interface ProjectRefreshConfig {
   maxFiles: number
   maxFileBytes: number
   gitignore: boolean
+  /** Directory names never walked; defaults to the scanner's own list. */
+  ignoreDirs?: readonly string[]
   /** Actions per index transaction; defaults to {@link DEFAULT_BATCH_SIZE}. */
   batchSize?: number
 }
@@ -148,6 +167,8 @@ export interface RefreshProjectsResult {
   indexed: number
   /** One credential-free line per root that failed. */
   errors: string[]
+  /** Non-fatal findings aggregated from every root's sync. */
+  warnings: string[]
 }
 
 /** One planned write of a sync batch. */
@@ -163,35 +184,23 @@ interface ExistingIndexRow {
   path: string | undefined
   /** Stored content hash, or `undefined` when unreadable. */
   hash: string | undefined
+  /** Last write time, used to pick the newest row of a duplicated path. */
+  updatedAt: number
 }
-
-/** Cached result of `resolve` per root spelling; roots repeat across refreshes. */
-const resolvedRoots = new Map<string, string>()
-
-/** Most root spellings the resolution cache keeps before it is dropped. */
-const MAX_RESOLVED_ROOTS = 256
 
 /**
  * Normalize a project root into the key stored in `project_key`.
  *
- * The key is the absolute path with `/` separators and no trailing slash, and a
- * Windows drive letter is lowercased, so `E:\repo\`, `E:/repo` and `e:/repo`
- * address the same project. The remaining path keeps its case: Windows itself is
- * case-insensitive but a stored key is also compared on other platforms.
+ * Thin named wrapper around the shared {@link normalizeProjectKey} (R14a): every
+ * component that derives or compares a project key goes through the same
+ * function, so a stored row, the session cwd and a `/memory project` argument
+ * always address the same project.
  *
  * @param root Project root in native or slash form.
  * @returns The normalized key.
  */
 export function projectKeyOf(root: string): string {
-  let key = resolvedRoots.get(root)
-  if (key === undefined) {
-    key = resolve(root).replaceAll('\\', '/')
-    // The cache only saves a syscall per turn; a long-lived process must not
-    // accumulate one entry per spelling it ever saw.
-    if (resolvedRoots.size >= MAX_RESOLVED_ROOTS) resolvedRoots.clear()
-    resolvedRoots.set(root, key)
-  }
-  return key.replace(/^([A-Za-z]):/, (_match, drive: string) => `${drive.toLowerCase()}:`)
+  return normalizeProjectKey(root)
 }
 
 /** Short, credential-free rendering of an unexpected error. */
@@ -317,22 +326,34 @@ function overviewOf(file: ProjectFile, title: string): string {
 /**
  * Build the insert input of one project file.
  *
+ * Repository text is untrusted, so every stored field is scanned for
+ * credentials before it lands in the database (R14d): a `credentials.json` or
+ * `secrets.yaml` inside the indexed tree must not become a plaintext row, nor a
+ * searchable FTS source. The change-detection hash still covers the raw text, so
+ * a secret rotation still counts as a content change.
+ *
  * @param projectKey Key of the owning root.
  * @param file Accepted file.
  * @returns The store input, without a vector.
  */
 function indexInputOf(projectKey: string, file: ProjectFile): SaveMemoryInput {
-  const title = titleOf(file)
+  const title = redactSecrets(titleOf(file))
+  const l0 = redactSecrets(`${file.path} — ${title}`)
+  const l1 = redactSecrets(overviewOf(file, title))
+  const l2 = redactSecrets(truncate(file.text, MAX_BODY_CHARS))
   return {
     scope: 'project',
     kind: PROJECT_INDEX_KIND,
     projectKey,
-    l0: `${file.path} — ${title}`,
-    l1: overviewOf(file, title),
-    l2: truncate(file.text, MAX_BODY_CHARS),
+    l0,
+    l1,
+    l2,
     tags: ['project'],
     importance: 0.4,
     confidence: 0.9,
+    // The body is searchable for project-index rows so FTS can find a word that
+    // only appears in the file text, not only in its title or headings (T13).
+    indexBody: true,
     provenance: {
       path: file.path,
       hash: file.hash,
@@ -366,7 +387,7 @@ function provenanceOf(raw: unknown): Record<string, unknown> {
 function existingRowsOf(db: DatabaseSync, projectKey: string): ExistingIndexRow[] {
   const rows = db
     .prepare(
-      `SELECT id, provenance FROM memories
+      `SELECT id, provenance, updated_at FROM memories
         WHERE scope = 'project'
           AND kind = ?
           AND project_key = ?
@@ -377,8 +398,11 @@ function existingRowsOf(db: DatabaseSync, projectKey: string): ExistingIndexRow[
     const provenance = provenanceOf(row.provenance)
     return {
       id: typeof row.id === 'string' ? row.id : '',
-      path: typeof provenance.path === 'string' ? provenance.path : undefined,
-      hash: typeof provenance.hash === 'string' ? provenance.hash : undefined,
+      path:
+        typeof provenance.path === 'string' && provenance.path !== '' ? provenance.path : undefined,
+      hash:
+        typeof provenance.hash === 'string' && provenance.hash !== '' ? provenance.hash : undefined,
+      updatedAt: typeof row.updated_at === 'number' ? row.updated_at : 0,
     }
   })
 }
@@ -401,7 +425,8 @@ function updateIndexRow(db: DatabaseSync, id: string, file: ProjectFile, updated
   const result = db
     .prepare(
       `UPDATE memories
-          SET l0 = ?, l1 = ?, l2 = ?, provenance = ?, search_text = ?, updated_at = ?
+          SET l0 = ?, l1 = ?, l2 = ?, provenance = ?, search_text = ?,
+              pinned = 1, updated_at = ?
         WHERE id = ?`,
     )
     .run(
@@ -409,7 +434,12 @@ function updateIndexRow(db: DatabaseSync, id: string, file: ProjectFile, updated
       input.l1,
       input.l2 ?? null,
       JSON.stringify(input.provenance),
-      buildSearchText({ l0: input.l0, l1: input.l1, tags: ['project'] }),
+      buildSearchText({
+        l0: input.l0,
+        l1: input.l1,
+        body: input.l2 ?? '',
+        tags: ['project'],
+      }),
       updatedAt,
       id,
     )
@@ -443,13 +473,12 @@ function applyBatch(
     for (const action of actions) {
       if (action.type === 'insert') {
         const id = saveMemory(db, indexInputOf(projectKey, action.file))
-        // `saveMemory` stamps the wall clock; the refresh supplies the event
-        // time of the whole run, so an idempotency test can pin it.
-        db.prepare('UPDATE memories SET created_at = ?, updated_at = ? WHERE id = ?').run(
-          now,
-          now,
-          id,
-        )
+        // `saveMemory` stamps the wall clock and starts unpinned; the refresh
+        // supplies the event time of the whole run, and pins the row so the
+        // mechanical dream can never demote or forget a project pointer (R14b).
+        db.prepare(
+          'UPDATE memories SET pinned = 1, created_at = ?, updated_at = ? WHERE id = ?',
+        ).run(now, now, id)
         stats.added += 1
         continue
       }
@@ -491,16 +520,45 @@ export async function syncProjectIndex(
     unchanged: 0,
     skipped: { ...input.skipped },
     truncated: input.truncated === true,
+    warnings: [],
   }
 
   // An index row is addressed by its source path, not by its id: the scan is the
   // source of truth for which paths exist, and ids are (re)assigned on insert.
+  // A path can have more than one row (an older build could insert a second one
+  // before the diff deduplicated), so the newest row wins and the others are
+  // archived; a row whose provenance cannot be read is left alone and reported,
+  // because its file might still exist.
   const existingByPath = new Map<string, ExistingIndexRow>()
+  const duplicateIds: string[] = []
+  let unreadableProvenance = 0
   for (const row of existingRowsOf(db, input.projectKey)) {
-    if (row.path !== undefined && !existingByPath.has(row.path)) existingByPath.set(row.path, row)
+    if (row.path === undefined) {
+      unreadableProvenance += 1
+      continue
+    }
+    const current = existingByPath.get(row.path)
+    if (current === undefined) {
+      existingByPath.set(row.path, row)
+      continue
+    }
+    const rowIsNewer =
+      row.updatedAt > current.updatedAt ||
+      (row.updatedAt === current.updatedAt && row.id > current.id)
+    existingByPath.set(row.path, rowIsNewer ? row : current)
+    duplicateIds.push(rowIsNewer ? current.id : row.id)
+  }
+  if (unreadableProvenance > 0) {
+    stats.warnings.push(
+      `${unreadableProvenance} project index row(s) skipped: unreadable provenance`,
+    )
   }
 
   const actions: SyncAction[] = []
+  if (duplicateIds.length > 0) {
+    stats.warnings.push(`${duplicateIds.length} duplicate project index row(s) archived`)
+    for (const id of duplicateIds) actions.push({ type: 'archive', id })
+  }
   for (const file of input.files) {
     const existing = existingByPath.get(file.path)
     if (existing === undefined) {
@@ -514,10 +572,19 @@ export async function syncProjectIndex(
     }
     actions.push({ type: 'update', id: existing.id, file })
   }
-  // Whatever the scan no longer saw is gone from the tree: archive it so the
-  // row keeps its history instead of being deleted.
-  for (const row of existingByPath.values()) {
-    actions.push({ type: 'archive', id: row.id })
+  // Whatever the scan no longer saw is normally gone from the tree: archive it so
+  // the row keeps its history instead of being deleted. A truncated scan only saw
+  // `maxFiles` of the tree, so the unseen rows are not evidence of deletion:
+  // keeping them active is the only safe answer, and the condition is reported.
+  const unseen = [...existingByPath.values()]
+  if (stats.truncated) {
+    if (unseen.length > 0) {
+      stats.warnings.push(
+        `${unseen.length} project index row(s) kept because the scan was truncated at project.maxFiles`,
+      )
+    }
+  } else {
+    for (const row of unseen) actions.push({ type: 'archive', id: row.id })
   }
 
   const batchSize =
@@ -546,7 +613,7 @@ export async function refreshProjects(
   db: DatabaseSync,
   opts: RefreshProjectsOptions,
 ): Promise<RefreshProjectsResult> {
-  const result: RefreshProjectsResult = { indexed: 0, errors: [] }
+  const result: RefreshProjectsResult = { indexed: 0, errors: [], warnings: [] }
   if (isAborted(opts.signal)) return result
   const now = typeof opts.now === 'number' && Number.isFinite(opts.now) ? opts.now : nowMs()
   const seen = new Set<string>()
@@ -567,6 +634,7 @@ export async function refreshProjects(
         maxFiles: opts.config.maxFiles,
         maxFileBytes: opts.config.maxFileBytes,
         gitignore: opts.config.gitignore,
+        ignoreDirs: opts.config.ignoreDirs,
       })
       if (isAborted(opts.signal)) break
       const stats = await syncProjectIndex(db, {
@@ -579,6 +647,7 @@ export async function refreshProjects(
         ...(opts.config.batchSize === undefined ? {} : { batchSize: opts.config.batchSize }),
       })
       result.indexed += stats.added + stats.updated
+      result.warnings.push(...stats.warnings)
     } catch (error) {
       result.errors.push(`${projectKey}: ${messageOf(error)}`)
     }
@@ -600,9 +669,16 @@ export function readProjectRoots(db: DatabaseSync): string[] {
     if (!Array.isArray(parsed)) return []
     const roots: string[] = []
     for (const entry of parsed) {
-      if (typeof entry === 'string' && entry.trim() !== '' && !roots.includes(entry)) {
-        roots.push(entry)
+      if (typeof entry !== 'string' || entry.trim() === '') continue
+      let key: string
+      try {
+        // Roots written by an older build (or by hand) are normalized on read,
+        // so a stale registry cannot keep pointing at a split project key.
+        key = normalizeProjectKey(entry)
+      } catch {
+        continue
       }
+      if (!roots.includes(key)) roots.push(key)
     }
     return roots
   } catch {

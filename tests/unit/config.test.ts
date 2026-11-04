@@ -64,6 +64,19 @@ test('Config resolves the design defaults for every group', () => {
   assert.equal(config.project.maxFiles, 500)
   assert.equal(config.project.maxFileBytes, 524288)
   assert.equal(config.project.gitignore, true)
+  assert.deepEqual(config.project.ignoreDirs, [
+    '.git',
+    'node_modules',
+    '.next',
+    '.cache',
+    'coverage',
+    '__pycache__',
+    '.venv',
+    'tmp',
+    'temp',
+  ])
+  assert.ok(!config.project.ignoreDirs.includes('dist'), 'build output is not skipped by default')
+  assert.ok(!config.project.ignoreDirs.includes('vendor'))
   assert.equal(config.project.projectMaxTokens, 600)
   assert.equal(config.project.refreshMinutes, 30)
   assert.deepEqual(config.project.docNames, ['AGENTS.md', 'CLAUDE.md', 'README.md'])
@@ -71,12 +84,13 @@ test('Config resolves the design defaults for every group', () => {
 
 test('Config resolves project overrides while keeping the sibling defaults', () => {
   const config = Config({
-    project: { maxFiles: 20, gitignore: false, docNames: ['AGENTS.md'] },
+    project: { maxFiles: 20, gitignore: false, docNames: ['AGENTS.md'], ignoreDirs: ['generated'] },
   })
 
   assert.equal(config.project.maxFiles, 20)
   assert.equal(config.project.gitignore, false)
   assert.deepEqual(config.project.docNames, ['AGENTS.md'])
+  assert.deepEqual(config.project.ignoreDirs, ['generated'])
   assert.equal(config.project.maxFileBytes, 524288)
   assert.equal(config.project.projectMaxTokens, 600)
   assert.equal(config.project.refreshMinutes, 30)

@@ -23,7 +23,6 @@ import {
 import { createReranker } from './model/rerank.ts'
 import { renderProjectBlock, type ProjectBlock } from './project/block.ts'
 import {
-  projectKeyOf,
   readProjectRoots,
   refreshProjects,
   registerProjectRoot,
@@ -56,6 +55,7 @@ import {
 } from './store/memories.ts'
 import { registerMemoryTools } from './tools.ts'
 import { applyRevivals } from './tiers.ts'
+import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets, replaceSecrets, scanSecrets, type AutoCaptureHook } from './util/redact.ts'
 import { nowMs } from './util/time.ts'
 
@@ -483,6 +483,7 @@ function dreamSummary(stats: DreamStats, trigger: string): string {
 function projectSummary(projectKey: string, stats: ProjectSyncStats): string {
   const notes: string[] = []
   if (stats.truncated) notes.push('scan truncated at project.maxFiles')
+  notes.push(...stats.warnings)
   const suffix = notes.length === 0 ? '' : ` · ${notes.join(' · ')}`
   return (
     `project index ${projectKey}: added ${stats.added}, updated ${stats.updated}, ` +
@@ -644,10 +645,16 @@ const MAX_DEDUP_TOP_K = 10
  * @returns The scope and (for a project) its key.
  */
 function scopeOf(payload: TurnPayload): { scope: MemoryScope; projectKey: string | undefined } {
-  const projectKey = payload.scopeHint === 'project' ? payload.projectKey : undefined
-  return projectKey === undefined
-    ? { scope: 'user', projectKey: undefined }
-    : { scope: 'project', projectKey }
+  if (payload.scopeHint !== 'project' || payload.projectKey === undefined) {
+    return { scope: 'user', projectKey: undefined }
+  }
+  try {
+    return { scope: 'project', projectKey: normalizeProjectKey(payload.projectKey) }
+  } catch {
+    // A turn's key is derived from a readable cwd by the collector; anything
+    // unreadable still must not lose the turn, so it degrades to user scope.
+    return { scope: 'user', projectKey: undefined }
+  }
 }
 
 /**
@@ -1165,7 +1172,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     } catch {
       // Registration is bookkeeping: the block and the command still work.
     }
-    return projectKeyOf(cwd)
+    return normalizeProjectKey(cwd)
   }
 
   /**
@@ -1175,14 +1182,20 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
    * @returns The block, or `null` when disabled, keyless or unindexed.
    */
   const projectBlockFor = async (agent: unknown): Promise<ProjectBlock | null> => {
+    // R14c: the injection master switch covers both blocks. A disabled injector
+    // must not still append a project segment to the step.
+    if (config.injection.enabled === false) return null
     if (!projectEnabled || config.injection.includeProjectIndex === false) return null
     const cwd = agentCwdOf(agent)
     if (cwd === undefined) return null
     try {
       return await renderProjectBlock(db, {
-        projectKey: projectKeyOf(cwd),
-        root: projectKeyOf(cwd),
+        projectKey: normalizeProjectKey(cwd),
+        // Documentation is read through the filesystem, so the root stays the
+        // native path DSH reported; only the key is normalized.
+        root: cwd,
         docNames: projectConfig.docNames,
+        maxEntries: config.injection.projectIndexMaxEntries,
         maxTokens: projectConfig.projectMaxTokens,
       })
     } catch (error) {
@@ -1201,9 +1214,9 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   const refreshProjectRoots = async (
     roots: readonly string[],
     signal?: AbortSignal,
-  ): Promise<{ indexed: number; errors: string[] }> => {
-    if (!projectEnabled || roots.length === 0) return { indexed: 0, errors: [] }
-    const normalized = [...new Set(roots.map((root) => projectKeyOf(root)))]
+  ): Promise<{ indexed: number; errors: string[]; warnings: string[] }> => {
+    if (!projectEnabled || roots.length === 0) return { indexed: 0, errors: [], warnings: [] }
+    const normalized = [...new Set(roots.map((root) => normalizeProjectKey(root)))]
     const result = await refreshProjects(db, {
       roots: normalized,
       scan: scanProject,
@@ -1211,11 +1224,16 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         maxFiles: projectConfig.maxFiles,
         maxFileBytes: projectConfig.maxFileBytes,
         gitignore: projectConfig.gitignore,
+        ignoreDirs: projectConfig.ignoreDirs,
       },
       signal,
     })
     const at = nowMs()
-    for (const root of normalized) projectLastRefresh.set(root, at)
+    // A stamp records a *successful* scan: a failed refresh must be retried on
+    // the next pre-step instead of waiting out the whole refresh window.
+    if (result.errors.length === 0) {
+      for (const root of normalized) projectLastRefresh.set(root, at)
+    }
     return result
   }
 
@@ -1223,9 +1241,9 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
    * Fire-and-forget refresh of the registered roots whose TTL expired.
    *
    * Runs outside the step so a slow scan never delays a turn; failures are one
-   * warning and the next pre-step retries. The refresh stamp is written before
-   * the scan starts so overlapping pre-steps cannot launch a second scan for the
-   * same root.
+   * warning and the next pre-step retries. The staleness stamp is written only
+   * after the refresh completed without errors, so a failed scan is retried
+   * rather than hidden for a whole `refreshMinutes` window.
    */
   const scheduleStaleProjectRefresh = (): void => {
     if (!projectEnabled) return
@@ -1238,11 +1256,12 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       return last === undefined || now - last >= intervalMs
     })
     if (stale.length === 0) return
-    for (const root of stale) projectLastRefresh.set(root, now)
     void refreshProjectRoots(stale)
       .then((result) => {
         if (result.errors.length > 0) {
           warnExtraction(ctx, `project index refresh degraded: ${redactSecrets(result.errors.join('; '))}`)
+        } else if (result.warnings.length > 0) {
+          warnExtraction(ctx, `project index refresh notes: ${redactSecrets(result.warnings.join('; '))}`)
         }
       })
       .catch((error) => {
@@ -1424,6 +1443,13 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
                   text: 'project index is disabled: set project.enabled = true to index this repository',
                 }
               }
+              const cwd = agentCwdOf(invocation?.agent)
+              if (cwd === undefined) {
+                return {
+                  kind: 'error',
+                  text: 'project index needs an agent with a session cwd',
+                }
+              }
               const projectKey = registerAgentProject(invocation?.agent)
               if (projectKey === undefined) {
                 return {
@@ -1432,14 +1458,16 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
                 }
               }
               try {
-                const scanned = await scanProject(projectKey, {
+                // The scan reads the native cwd; the key only identifies the rows.
+                const scanned = await scanProject(cwd, {
                   maxFiles: projectConfig.maxFiles,
                   maxFileBytes: projectConfig.maxFileBytes,
                   gitignore: projectConfig.gitignore,
+                  ignoreDirs: projectConfig.ignoreDirs,
                 })
                 const stats = await syncProjectIndex(db, {
                   projectKey,
-                  root: projectKey,
+                  root: cwd,
                   files: scanned.files,
                   skipped: scanned.skipped,
                   truncated: scanned.truncated,

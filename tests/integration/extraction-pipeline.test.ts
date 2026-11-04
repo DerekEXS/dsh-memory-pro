@@ -10,6 +10,7 @@ import { apply } from '../../src/index.ts'
 import { encodeVector } from '../../src/retrieval/vectors.ts'
 import { openDb } from '../../src/store/db.ts'
 import { saveMemory, archiveMemory, setMemoryVector } from '../../src/store/memories.ts'
+import { normalizeProjectKey } from '../../src/util/project-key.ts'
 import type { AutoCaptureHook } from '../../src/util/redact.ts'
 
 /** Signature the fake embedder reports; seeded vectors must carry it. */
@@ -732,7 +733,7 @@ test('the vector prefilter only compares memories in the same scope', async () =
     const rows = queryAll(dataDir, 'SELECT scope, project_key, l0 FROM memories')
     const created = rows.find((row) => row.l0 === pnpmCandidate().l0)
     assert.equal(created?.scope, 'project')
-    assert.equal(created?.project_key, 'E:/repo')
+    assert.equal(created?.project_key, 'e:/repo')
   } finally {
     fetch.restore()
     harness.dispose()
@@ -774,7 +775,7 @@ test('a project candidate is deduplicated against project memories', async () =>
   const dataDir = makeDataDir()
   const seededId = seedMemory(dataDir, {
     scope: 'project',
-    projectKey: 'E:/repo',
+    projectKey: normalizeProjectKey('E:/repo'),
     kind: 'preference',
     l0: 'Uses npm',
     l1: 'The project uses npm for package management.',
@@ -799,7 +800,7 @@ test('a project candidate is deduplicated against project memories', async () =>
     assert.equal(harness.requests.length, 2)
     assert.match(promptText(harness.requests[1]), new RegExp(seededId))
     const row = queryAll(dataDir, 'SELECT project_key, l0 FROM memories')[0]
-    assert.equal(row?.project_key, 'E:/repo')
+    assert.equal(row?.project_key, 'e:/repo')
     assert.equal(row?.l0, 'Prefers pnpm')
   } finally {
     fetch.restore()

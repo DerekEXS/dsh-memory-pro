@@ -1,7 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { normalizeProjectKey } from '../util/project-key.ts'
+import { redactSecrets } from '../util/redact.ts'
+import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 3
+export const SCHEMA_VERSION = 4
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -137,10 +140,95 @@ const V3_DDL = `
 ALTER TABLE memories ADD COLUMN summarized_at INTEGER;
 `
 
-const MIGRATIONS: Readonly<Record<number, string>> = {
+/**
+ * Schema v4: bring rows written by the first project-index build up to the
+ * current contract (R14a, R14b, R14d, T13 FTS body).
+ *
+ * Three data rewrites run in one migration:
+ *
+ * 1. every `memories.project_key` is collapsed to its canonical spelling, so
+ *    rows written with a raw session cwd (`E:\Repo`) stay visible to the
+ *    injector, which only compares normalized keys;
+ * 2. every `project_index` row is redacted in place (a repository file may have
+ *    carried a credential into `l0`/`l1`/`l2` before redaction existed), pinned
+ *    and put back in tier 2, so mechanical dream maintenance cannot demote or
+ *    forget a project pointer;
+ * 3. its `search_text` is rebuilt from `l0`/`l1`/`l2`, so the body of an
+ *    already-indexed file becomes searchable too.
+ *
+ * Every step is idempotent and runs on parameterized statements inside the
+ * migration transaction; a row that is already normalized, redacted and pinned
+ * is left byte-identical, so re-running the step changes nothing.
+ */
+function normalizeProjectKeysV4(db: DatabaseSync): void {
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT project_key AS key FROM memories
+        WHERE project_key IS NOT NULL AND trim(project_key) <> ''`,
+    )
+    .all()
+  for (const row of rows) {
+    if (typeof row.key !== 'string') continue
+    let normalized: string
+    try {
+      normalized = normalizeProjectKey(row.key)
+    } catch {
+      // An unreadable key cannot be normalized; leave the row untouched rather
+      // than failing the whole upgrade.
+      continue
+    }
+    if (normalized === row.key) continue
+    db.prepare('UPDATE memories SET project_key = ? WHERE project_key = ?').run(
+      normalized,
+      row.key,
+    )
+  }
+
+  const projectRows = db
+    .prepare(
+      `SELECT id, l0, l1, l2, tags FROM memories
+        WHERE kind = 'project_index'`,
+    )
+    .all()
+  const rewrite = db.prepare(
+    `UPDATE memories
+        SET l0 = ?, l1 = ?, l2 = ?, tags = ?, search_text = ?,
+            pinned = 1, tier = 2
+      WHERE id = ?`,
+  )
+  for (const row of projectRows) {
+    const l0 = redactSecrets(typeof row.l0 === 'string' ? row.l0 : '')
+    const l1 = redactSecrets(typeof row.l1 === 'string' ? row.l1 : '')
+    const l2 = typeof row.l2 === 'string' ? redactSecrets(row.l2) : null
+    const tags = typeof row.tags === 'string' ? row.tags : '["project"]'
+    let tagList: string[] = ['project']
+    try {
+      const parsed: unknown = JSON.parse(tags)
+      if (Array.isArray(parsed)) {
+        tagList = parsed.filter((tag): tag is string => typeof tag === 'string')
+      }
+    } catch {
+      // Keep the default tag set.
+    }
+    rewrite.run(
+      l0,
+      l1 === '' ? 'Title: project file' : l1,
+      l2,
+      JSON.stringify(tagList),
+      buildSearchText({ l0, l1, ...(l2 === null ? {} : { body: l2 }), tags: tagList }),
+      row.id,
+    )
+  }
+}
+
+/** One migration step: a DDL block or a data migration run inside the transaction. */
+type MigrationStep = string | ((db: DatabaseSync) => void)
+
+const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   1: V1_DDL,
   2: V2_DDL,
   3: V3_DDL,
+  4: normalizeProjectKeysV4,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {
@@ -176,9 +264,10 @@ export function migrate(db: DatabaseSync, to: number = SCHEMA_VERSION): void {
     }
     if (current < to) {
       for (let version = current + 1; version <= to; version += 1) {
-        const ddl = MIGRATIONS[version]
-        if (ddl === undefined) throw new Error(`missing migration for schema version ${version}`)
-        db.exec(ddl)
+        const step = MIGRATIONS[version]
+        if (step === undefined) throw new Error(`missing migration for schema version ${version}`)
+        if (typeof step === 'string') db.exec(step)
+        else step(db)
       }
       db.prepare(
         `INSERT INTO meta (key, value) VALUES ('schema_version', ?)

@@ -195,7 +195,7 @@ test('saveMemory maintains search_text and the FTS index', () => {
 test('migrate creates the full current schema and is idempotent on an empty database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 3)
+    assert.equal(SCHEMA_VERSION, 4)
     migrate(db)
     migrate(db)
     migrate(db)
@@ -240,7 +240,7 @@ test('migrate creates the full current schema and is idempotent on an empty data
   }
 })
 
-test('migrate upgrades a v1 database to v3 without losing memories', () => {
+test('migrate upgrades a v1 database to the current schema without losing memories', () => {
   const db = new DatabaseSync(':memory:')
   try {
     migrate(db, 1)
@@ -260,7 +260,11 @@ test('migrate upgrades a v1 database to v3 without losing memories', () => {
     })
 
     migrate(db)
-    assert.equal(schemaVersionOf(db), '3', 'the v1 to v3 migration bumps the version')
+    assert.equal(
+      schemaVersionOf(db),
+      String(SCHEMA_VERSION),
+      'the v1 to current migration bumps the version',
+    )
 
     const row = db.prepare('SELECT pinned, summarized_at, l0 FROM memories WHERE id = ?').get(id) as
       | { pinned: number; summarized_at: number | null; l0: string }
@@ -274,14 +278,14 @@ test('migrate upgrades a v1 database to v3 without losing memories', () => {
     assert.equal(decoded.summarizedAt, null, 'the decoded row reports no summary yet')
 
     migrate(db)
-    migrate(db, 3)
-    assert.equal(schemaVersionOf(db), '3', 'repeating the migration is a no-op')
+    migrate(db, SCHEMA_VERSION)
+    assert.equal(schemaVersionOf(db), String(SCHEMA_VERSION), 'repeating the migration is a no-op')
   } finally {
     db.close()
   }
 })
 
-test('migrate upgrades a v2 database to v3 without losing memories or pins', () => {
+test('migrate upgrades a v2 database to the current schema without losing memories or pins', () => {
   const db = new DatabaseSync(':memory:')
   try {
     migrate(db, 2)
@@ -301,7 +305,11 @@ test('migrate upgrades a v2 database to v3 without losing memories or pins', () 
     db.prepare('UPDATE memories SET pinned = 1, tier = 1 WHERE id = ?').run(id)
 
     migrate(db)
-    assert.equal(schemaVersionOf(db), '3', 'the v2 to v3 migration bumps the version')
+    assert.equal(
+      schemaVersionOf(db),
+      String(SCHEMA_VERSION),
+      'the v2 to current migration bumps the version',
+    )
 
     const decoded = getMemory(db, id)!
     assert.equal(decoded.l0, 'Pinned before the upgrade', 'the text is preserved')
@@ -310,7 +318,90 @@ test('migrate upgrades a v2 database to v3 without losing memories or pins', () 
     assert.equal(decoded.summarizedAt, null, 'the new column starts empty')
 
     migrate(db)
-    assert.equal(schemaVersionOf(db), '3', 'repeating the migration is a no-op')
+    assert.equal(schemaVersionOf(db), String(SCHEMA_VERSION), 'repeating the migration is a no-op')
+  } finally {
+    db.close()
+  }
+})
+
+test('migrate v4 rewrites legacy project keys to one canonical key', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    migrate(db)
+    // Rows written by an older build carry whatever spelling its component used:
+    // the raw session cwd, a slash form, or a trailing separator.
+    const legacyKeys = ['E:\\Repo', 'E:/Repo/', 'e:/Repo']
+    const ids = legacyKeys.map((projectKey, index) =>
+      saveMemory(db, {
+        scope: 'project',
+        kind: 'decision',
+        projectKey,
+        l0: `Legacy row ${index}`,
+        l1: 'One project stored under three spellings.',
+      }),
+    )
+    // An index row from the first project-index build: unpinned, tiered down by
+    // a dream run, with a credential in its text and no body in search_text.
+    const secret = 'sk-test1234567890abcdefghij'
+    const projectIndexId = saveMemory(db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: 'E:/Repo/',
+      l0: `secrets.yaml — ${secret}`,
+      l1: `Title: ${secret}`,
+      l2: `token: ${secret} zzbodytoken`,
+    })
+    db.prepare('UPDATE memories SET pinned = 0, tier = 3 WHERE id = ?').run(projectIndexId)
+
+    // Re-run the v4 step on a database labelled v3, as an older build would be.
+    db.prepare("UPDATE meta SET value = '3' WHERE key = 'schema_version'").run()
+    migrate(db)
+
+    const keys = (
+      db
+        .prepare('SELECT DISTINCT project_key AS key FROM memories ORDER BY key')
+        .all() as Array<{ key: string }>
+    ).map((row) => row.key)
+    assert.deepEqual(keys, ['e:/Repo'], 'every spelling collapses into one project key')
+    for (const id of ids) {
+      assert.equal(getMemory(db, id)?.projectKey, 'e:/Repo', 'the row content survives the rewrite')
+    }
+
+    const projectRow = db
+      .prepare('SELECT pinned, tier, l0, l1, l2, search_text FROM memories WHERE id = ?')
+      .get(projectIndexId) as {
+      pinned: number
+      tier: number
+      l0: string
+      l1: string
+      l2: string
+      search_text: string
+    }
+    assert.equal(projectRow.pinned, 1, 'an upgraded index row is pinned (R14b)')
+    assert.equal(projectRow.tier, 2, 'an upgraded index row is back in tier 2')
+    assert.ok(!JSON.stringify(projectRow).includes(secret), 'the stored text is redacted (R14d)')
+    assert.ok(projectRow.l0.includes('[REDACTED:'), projectRow.l0)
+    assert.ok(
+      projectRow.search_text.includes('zzbodytoken'),
+      'the body is backfilled into the FTS source (T13 body search)',
+    )
+
+    // The step is idempotent: running it a second time changes nothing.
+    db.prepare("UPDATE meta SET value = '3' WHERE key = 'schema_version'").run()
+    migrate(db)
+    const after = (
+      db.prepare('SELECT DISTINCT project_key AS key FROM memories ORDER BY key').all() as Array<{
+        key: string
+      }>
+    ).map((row) => row.key)
+    assert.deepEqual(after, ['e:/Repo'])
+    const repeat = db
+      .prepare('SELECT pinned, tier, l2, search_text FROM memories WHERE id = ?')
+      .get(projectIndexId) as { pinned: number; tier: number; l2: string; search_text: string }
+    assert.equal(repeat.pinned, 1)
+    assert.equal(repeat.tier, 2)
+    assert.equal(repeat.l2, projectRow.l2)
+    assert.equal(repeat.search_text, projectRow.search_text)
   } finally {
     db.close()
   }

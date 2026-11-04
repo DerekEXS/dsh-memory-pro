@@ -192,13 +192,18 @@ export function rebuildFts(db: DatabaseSync): void {
   db.exec('BEGIN IMMEDIATE')
   try {
     db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
-    const rows = db.prepare('SELECT id, l0, l1, tags FROM memories').all()
+    const rows = db.prepare('SELECT id, kind, l0, l1, l2, tags FROM memories').all()
     const update = db.prepare('UPDATE memories SET search_text = ? WHERE id = ?')
     for (const row of rows) {
       const id = typeof row.id === 'string' ? row.id : ''
       const l0 = typeof row.l0 === 'string' ? row.l0 : ''
       const l1 = typeof row.l1 === 'string' ? row.l1 : ''
-      update.run(buildSearchText({ l0, l1, tags: decodeTags(row.tags) }), id)
+      const tags = decodeTags(row.tags)
+      // Project index rows index their body too (T13), so a repair keeps the
+      // same retrieval coverage the writer established.
+      const body =
+        row.kind === 'project_index' && typeof row.l2 === 'string' ? row.l2 : undefined
+      update.run(buildSearchText({ l0, l1, ...(body === undefined ? {} : { body }), tags }), id)
     }
     db.exec('COMMIT')
   } catch (error) {

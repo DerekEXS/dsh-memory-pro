@@ -65,6 +65,7 @@ import { searchFts } from './store/fts.ts'
 import { loadMemoriesByIds, recordHit } from './store/hits.ts'
 import type { MemoryRow } from './store/memories.ts'
 import { estimateTokens } from './util/token.ts'
+import { normalizeProjectKey } from './util/project-key.ts'
 import { nowMs } from './util/time.ts'
 
 /** Source of every injected block: a memory is model-facing instructions data. */
@@ -77,8 +78,20 @@ const MEMORY_CONTEXT_SOURCE = {
 const UNTRUSTED_OPEN = '<memory-context trust="untrusted">'
 const UNTRUSTED_CLOSE = '</memory-context>'
 
+/** Wrapper open tag of a project-context block (T13). */
+const PROJECT_OPEN = '<project-context trust="untrusted">'
+
 /** Version prefix of the dedupe marker; bumping it re-injects old blocks. */
 const HASH_MARKER_PREFIX = 'memory-context:v1:'
+
+/**
+ * Version prefix of the project-block dedupe marker.
+ *
+ * A project-only message has no `<memory-context>` wrapper, so it carries its
+ * own marker: {@link alreadyInjected} only trusts a marker found inside the
+ * wrapper that renders it, and a repository document cannot forge either one.
+ */
+const PROJECT_HASH_MARKER_PREFIX = 'project-context:v1:'
 
 /** Default per-block item cap when the configuration carries no usable value. */
 const DEFAULT_L1_MAX_ITEMS = 12
@@ -280,22 +293,20 @@ function tokenBudget(config: InjectionConfig): number {
 }
 
 /**
- * Read the project keys that may match a session cwd.
+ * Read the project key that may match a session cwd.
  *
- * A project key is stored exactly as the saver wrote it, while DSH reports the
- * cwd in the platform's native form; both the native and the slash-normalized
- * spelling are tried so `E:\repo` and `E:/repo` address the same project.
+ * DSH reports the cwd in the platform's native form while rows store the
+ * canonical key; both go through {@link normalizeProjectKey} so `E:\repo`,
+ * `E:/repo/` and `e:/repo` address the same project (R14a).
  *
  * @param agent Live agent or structural test double.
- * @returns Unique keys to match, or `[]` when there is no usable cwd.
+ * @returns The key to match, or `[]` when there is no usable cwd.
  */
 function projectKeysOf(agent: AgentLike | undefined): string[] {
   try {
     const cwd = agent?.session?.header?.cwd
     if (typeof cwd !== 'string' || cwd.trim() === '') return []
-    const native = cwd.trim()
-    const normalized = native.replaceAll('\\', '/')
-    return [...new Set(native === normalized ? [native] : [native, normalized])]
+    return [normalizeProjectKey(cwd)]
   } catch {
     return []
   }
@@ -423,15 +434,31 @@ function historyOf(agent: AgentLike | undefined): unknown[] {
 /**
  * Whether this user message already received a block in this session.
  *
+ * A marker is only accepted from the envelope that renders it: the memory marker
+ * from a message that starts with the `<memory-context>` wrapper, the project
+ * marker from one that starts with `<project-context>`. It must also be a line
+ * of its own (memory lines are prefixed and collapsed, project docs neutralize
+ * markers), so untrusted repo or memory content cannot forge a marker and
+ * suppress a later injection.
+ *
  * @param agent Live agent or structural test double.
  * @param hash SHA-256 of the user message.
- * @returns `true` when the history carries the same marker.
+ * @returns `true` when the history carries the same marker inside its envelope.
  */
 function alreadyInjected(agent: AgentLike | undefined, hash: string): boolean {
-  const marker = `${HASH_MARKER_PREFIX}${hash}]`
-  return historyOf(agent).some(
-    (message) => isMemoryContextMessage(message) && messageText(message).includes(marker),
-  )
+  const memoryMarker = `[${HASH_MARKER_PREFIX}${hash}]`
+  const projectMarker = `[${PROJECT_HASH_MARKER_PREFIX}${hash}]`
+  return historyOf(agent).some((message) => {
+    if (!isMemoryContextMessage(message)) return false
+    const text = messageText(message)
+    if (text.startsWith(UNTRUSTED_OPEN)) {
+      return text.split('\n').some((line) => line.trim() === memoryMarker)
+    }
+    if (text.startsWith(PROJECT_OPEN)) {
+      return text.split('\n').some((line) => line.trim() === projectMarker)
+    }
+    return false
+  })
 }
 
 /**
@@ -573,10 +600,7 @@ function projectCacheKeyOf(agent: AgentLike | undefined): string {
   try {
     const cwd = agent?.session?.header?.cwd
     if (typeof cwd !== 'string' || cwd.trim() === '') return ''
-    return cwd
-      .trim()
-      .replaceAll('\\', '/')
-      .replace(/^([A-Za-z]):/, (_match, drive: string) => `${drive.toLowerCase()}:`)
+    return normalizeProjectKey(cwd)
   } catch {
     return ''
   }
@@ -843,11 +867,11 @@ export function createInjector(
       let text = memoryText
       if (projectText !== '') {
         // One message, two independent envelopes. Without a memory block the
-        // project segment carries the dedupe marker itself so the same turn is
+        // project segment carries its own dedupe marker so the same turn is
         // never stacked twice.
         text =
           memoryText === ''
-            ? `${projectText}\n[${HASH_MARKER_PREFIX}${hash}]`
+            ? `${projectText}\n[${PROJECT_HASH_MARKER_PREFIX}${hash}]`
             : `${memoryText}\n${projectText}`
       }
       return { text }

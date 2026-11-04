@@ -1,4 +1,5 @@
 import z from '@deepseek-ai/schemastery'
+import { DEFAULT_IGNORED_DIRECTORIES } from './project/scan.ts'
 
 const EMBEDDING_PROTOCOLS = ['openai-compatible', 'dashscope', 'custom'] as const
 const RERANK_PROTOCOLS = ['dashscope', 'jina', 'cohere', 'tei', 'generic'] as const
@@ -210,6 +211,12 @@ export const Config = z.object({
       maxFileBytes: z.natural().default(524288),
       /** Honour the root `.gitignore` (a deliberately simple subset). */
       gitignore: z.boolean().default(true),
+      /**
+       * Directory names the scanner never descends into. The default is the
+       * cache/VCS set; build output (`dist`, `build`, `out`, `vendor`) is not
+       * skipped unless a project adds it here or to its `.gitignore`.
+       */
+      ignoreDirs: z.array(z.string()).default([...DEFAULT_IGNORED_DIRECTORIES]),
       /** Token budget of the injected `<project-context>` block. */
       projectMaxTokens: z.natural().default(600),
       /** Minutes before the next automatic refresh of a registered root. */

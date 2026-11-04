@@ -10,11 +10,14 @@
  * changed since the last scan.
  *
  * Why a hand-written walk instead of a glob dependency: the plugin ships with
- * zero runtime dependencies, the ignore set is a fixed list of build/VCS
- * directories, and the gitignore subset is deliberately small (comments,
- * trailing-slash directories, root anchoring and a single-level `*`). Anything
- * more would need the real gitignore engine and is out of scope; a pattern the
- * subset does not understand is simply not applied.
+ * zero runtime dependencies, the ignore set is a configurable list of
+ * never-indexable directories (`.git`, `node_modules`, caches, …), and the
+ * gitignore subset is deliberately small (comments, trailing-slash directories,
+ * root anchoring and a single-level `*`). Anything more would need the real
+ * gitignore engine and is out of scope; a pattern the subset does not understand
+ * is simply not applied. Build output directories (`dist`, `build`, `out`,
+ * `vendor`) are not skipped by default — a project decides that through its own
+ * `.gitignore` or `project.ignoreDirs`.
  *
  * The scan is bounded and deterministic. `maxFileBytes` is checked before a file
  * is read, only the first {@link BINARY_SNIFF_BYTES} decide whether a file is
@@ -68,25 +71,34 @@ export interface ScanProjectOptions {
   maxFileBytes: number
   /** Whether the root `.gitignore` subset is applied. */
   gitignore: boolean
+  /**
+   * Directory names never walked. Defaults to
+   * {@link DEFAULT_IGNORED_DIRECTORIES}; the plugin passes
+   * `project.ignoreDirs`, and build output directories are deliberately not in
+   * the default (the repository's own `.gitignore` names them, and a project may
+   * legitimately keep source under `build/` or `vendor/`).
+   */
+  ignoreDirs?: readonly string[]
 }
 
-/** Directories never walked, regardless of `.gitignore`. */
-export const IGNORED_DIRECTORIES: ReadonlySet<string> = new Set([
+/**
+ * Directories never walked, regardless of `.gitignore`.
+ *
+ * Only directories that never hold indexable source belong here. `dist`,
+ * `build`, `out` and `vendor` are intentionally absent: they are project policy,
+ * so they are left to `.gitignore` or to an explicit `project.ignoreDirs`.
+ */
+export const DEFAULT_IGNORED_DIRECTORIES: readonly string[] = [
   '.git',
   'node_modules',
-  'dist',
-  'build',
-  'out',
   '.next',
   '.cache',
   'coverage',
-  'vendor',
+  '__pycache__',
+  '.venv',
   'tmp',
   'temp',
-  '.venv',
-  '__pycache__',
-  '.turbo',
-])
+]
 
 /**
  * Extensions indexed as text.
@@ -95,7 +107,7 @@ export const IGNORED_DIRECTORIES: ReadonlySet<string> = new Set([
  * full of binaries with text-like extensions nowhere near their name, and the
  * scanner cannot afford to open every one of them.
  */
-export const TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
+const TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
   'md',
   'txt',
   'ts',
@@ -166,13 +178,15 @@ function globToRegExp(pattern: string): RegExp {
  * Parse the root `.gitignore` subset.
  *
  * Supported: blank lines, `#` comments, `/`-anchored patterns, trailing-slash
- * directory patterns and `*` inside one segment. Negation (`!`) and `**` are not
- * supported; such lines are ignored rather than misapplied.
+ * directory patterns and `*` inside one segment. A leading `/` anchors the
+ * pattern at the repository root, so `/secret.txt` matches only the top-level
+ * file and never `src/secret.txt`. Negation (`!`) and `**` are not supported;
+ * such lines are ignored rather than misapplied.
  *
  * @param text Raw `.gitignore` content.
  * @returns Parsed rules in file order.
  */
-export function parseGitignore(text: string): IgnoreRule[] {
+function parseGitignore(text: string): IgnoreRule[] {
   const rules: IgnoreRule[] = []
   for (const raw of text.split(/\r?\n/)) {
     let pattern = raw.trim()
@@ -180,9 +194,12 @@ export function parseGitignore(text: string): IgnoreRule[] {
     if (pattern.startsWith('!')) continue
     const directoryOnly = pattern.endsWith('/')
     if (directoryOnly) pattern = pattern.slice(0, -1)
-    if (pattern.startsWith('/')) pattern = pattern.slice(1)
+    // A leading slash is root anchoring, not part of the pattern: it makes the
+    // pattern match the whole relative path even when it contains no other `/`.
+    const rootAnchored = pattern.startsWith('/')
+    if (rootAnchored) pattern = pattern.slice(1)
     if (pattern === '') continue
-    const hasSlash = pattern.includes('/')
+    const hasSlash = rootAnchored || pattern.includes('/')
     rules.push({ regex: globToRegExp(pattern), hasSlash, directoryOnly })
   }
   return rules
@@ -211,7 +228,7 @@ function matchesRule(target: string, rule: IgnoreRule): boolean {
  * @param rules Parsed ignore rules.
  * @returns `true` when the file must be skipped.
  */
-export function isGitignored(relativePath: string, rules: readonly IgnoreRule[]): boolean {
+function isGitignored(relativePath: string, rules: readonly IgnoreRule[]): boolean {
   if (rules.length === 0) return false
   const segments = relativePath.split('/')
   for (const rule of rules) {
@@ -248,6 +265,7 @@ function extensionOf(path: string): string {
  *
  * @param root Absolute, resolved project root.
  * @param rules Parsed gitignore rules.
+ * @param ignoredDirectories Directory names never descended into.
  * @param counts Skipped counters mutated by the walk.
  * @param maxFileBytes Size limit applied here so an oversized file is never read.
  * @returns Candidate paths in walk order.
@@ -255,6 +273,7 @@ function extensionOf(path: string): string {
 async function collectCandidates(
   root: string,
   rules: readonly IgnoreRule[],
+  ignoredDirectories: ReadonlySet<string>,
   counts: ScanSkipped,
   maxFileBytes: number,
 ): Promise<Candidate[]> {
@@ -273,7 +292,7 @@ async function collectCandidates(
     for (const entry of entries) {
       const relative = relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`
       if (entry.isDirectory()) {
-        if (IGNORED_DIRECTORIES.has(entry.name)) continue
+        if (ignoredDirectories.has(entry.name)) continue
         await visit(relative)
         continue
       }
@@ -328,9 +347,15 @@ export async function scanProject(root: string, opts: ScanProjectOptions): Promi
   const absoluteRoot = resolveRoot(root)
   const rules = opts.gitignore ? await readGitignore(absoluteRoot) : []
   const skipped: ScanSkipped = { binary: 0, tooLarge: 0, ignored: 0 }
+  const ignoredDirectories = new Set(
+    (opts.ignoreDirs ?? DEFAULT_IGNORED_DIRECTORIES).filter(
+      (name): name is string => typeof name === 'string' && name !== '',
+    ),
+  )
   const candidates = await collectCandidates(
     absoluteRoot,
     rules,
+    ignoredDirectories,
     skipped,
     opts.maxFileBytes,
   )
