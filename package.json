@@ -17,8 +17,11 @@
   "files": [
     "dist",
     "client",
+    "docs",
     "cordis.patch.yml",
-    "README*"
+    "README*",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

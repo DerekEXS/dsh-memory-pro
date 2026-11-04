@@ -1,0 +1,923 @@
+/**
+ * Import/export tests (Task 18): the JSON document, its optional passphrase
+ * envelope, the merge/replace strategies, vault metadata and the two tools.
+ *
+ * Every test runs against a real temporary SQLite database and real
+ * AES-256-GCM/scrypt cryptography. The vault runtime is a scripted in-memory
+ * double (no key file, no protector, no OS call), the clock is injected and no
+ * test touches the network.
+ */
+import { after, test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { Context } from '@deepseek-ai/cordis'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import { Config, type PluginConfig } from '../../src/config.ts'
+import {
+  ExportError,
+  MAX_IMPORT_BYTES,
+  exportJson,
+  importJson,
+  validateExportDocument,
+  type ExportDocument,
+} from '../../src/export.ts'
+import { createMemoryRemote, type VaultSession } from '../../src/remote.ts'
+import { createMemoryTools } from '../../src/tools.ts'
+import { openDb } from '../../src/store/db.ts'
+import { searchFts } from '../../src/store/fts.ts'
+import { recordHit } from '../../src/store/hits.ts'
+import { migrate } from '../../src/store/migrations.ts'
+import { addMemoryLink, getMemory, saveMemory } from '../../src/store/memories.ts'
+import { addVaultEntry, countVaultEntries, getVaultEntry, listVaultEntries } from '../../src/store/vault.ts'
+import { fingerprintOf, randomBytes, type SealedBlob } from '../../src/vault/crypto.ts'
+import { openEntry as openSealed, sealEntry } from '../../src/vault/keyguard.ts'
+import { vaultEntryAad, type VaultRuntime } from '../../src/vault/use.ts'
+
+/** Cheap-but-real scrypt cost for tests; the envelope records what it used. */
+const FAST_SCRYPT = { N: 1024, r: 8, p: 1 }
+
+/** A secret that must never appear in an export that did not opt into it. */
+const CANARY_SECRET = 'sk-live-EXPORT-CANARY-9f8e7d6c5b4a'
+
+const createdDirs: string[] = []
+
+function makeDataDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-export-'))
+  createdDirs.push(dir)
+  return dir
+}
+
+after(() => {
+  for (const dir of createdDirs) rmSync(dir, { recursive: true, force: true })
+})
+
+function makeDb(): DatabaseSync {
+  const db = new DatabaseSync(':memory:')
+  migrate(db)
+  return db
+}
+
+/** One temporary file database inside a fresh data directory. */
+function makeFileDb(): { dir: string; db: DatabaseSync } {
+  const dir = makeDataDir()
+  return { dir, db: openDb(dir) }
+}
+
+/** An unlocked runtime over a real AES-256-GCM master key. */
+interface TestRuntime extends VaultRuntime {
+  readonly mk: Buffer
+  setUnlocked(value: boolean): void
+  fingerprint(secret: string): string
+}
+
+function makeRuntime(options: { unlocked?: boolean } = {}): TestRuntime {
+  const mk = randomBytes(32)
+  let unlocked = options.unlocked ?? true
+  return {
+    cfg: { maxEntryBytes: 65536 },
+    dataDir: makeDataDir(),
+    mk,
+    isUnlocked: () => unlocked,
+    setUnlocked(value: boolean) {
+      unlocked = value
+    },
+    lock() {
+      unlocked = false
+    },
+    sealEntry(secret: string, aad: Buffer): SealedBlob {
+      if (!unlocked) throw new Error('vault is locked')
+      return sealEntry(mk, secret, aad)
+    },
+    openEntry(blob: SealedBlob, aad: Buffer): string {
+      if (!unlocked) throw new Error('vault is locked')
+      return openSealed(mk, blob, aad)
+    },
+    fingerprint(secret: string): string {
+      return fingerprintOf(mk, secret)
+    },
+  }
+}
+
+/** Store one real sealed vault entry and return its id. */
+function seedVault(db: DatabaseSync, runtime: TestRuntime, id: string, secret = CANARY_SECRET): void {
+  const blob = runtime.sealEntry(secret, vaultEntryAad(id))
+  addVaultEntry(db, {
+    id,
+    name: 'openai key',
+    ciphertext: blob.ciphertext,
+    nonce: blob.nonce,
+    tag: blob.tag,
+    allowlist: ['api.example.com'],
+    auto: true,
+    fingerprint: runtime.fingerprint(secret),
+    meta: { source: 'test' },
+    createdAt: 100,
+    updatedAt: 200,
+  })
+}
+
+/** Every string leaf of a JSON value. */
+function stringsIn(value: unknown, out: string[] = []): string[] {
+  if (typeof value === 'string') out.push(value)
+  else if (Array.isArray(value)) for (const item of value) stringsIn(item, out)
+  else if (typeof value === 'object' && value !== null) {
+    for (const item of Object.values(value as Record<string, unknown>)) stringsIn(item, out)
+  }
+  return out
+}
+
+/** Seed three memories and one link; returns the ids in seed order. */
+function seed(db: DatabaseSync): { globalId: string; projectId: string; archivedId: string } {
+  const globalId = saveMemory(db, {
+    scope: 'global',
+    kind: 'fact',
+    l0: 'Alpha global fact',
+    l1: 'A global fact for the export round trip',
+    l2: 'Alpha detail body that only l2 holds',
+    tags: ['alpha', 'export'],
+    importance: 0.8,
+    confidence: 0.7,
+    provenance: { sessionId: 'session-alpha', messageIds: ['m1', 'm2'] },
+  })
+  const projectId = saveMemory(db, {
+    scope: 'project',
+    kind: 'decision',
+    l0: 'Beta project decision',
+    l1: 'A project decision with a project key',
+    projectKey: '/work/beta',
+    tags: ['beta'],
+    importance: 0.4,
+  })
+  const archivedId = saveMemory(db, {
+    scope: 'user',
+    kind: 'preference',
+    l0: 'Gamma archived preference',
+    l1: 'An archived preference keeps its status',
+    tags: ['gamma'],
+  })
+  db.prepare("UPDATE memories SET status = 'archived', tier = 3, category = 'style' WHERE id = ?").run(
+    archivedId,
+  )
+  addMemoryLink(db, globalId, projectId, 'supersede', 1234)
+  return { globalId, projectId, archivedId }
+}
+
+function count(db: DatabaseSync, table: string): number {
+  return (db.prepare(`SELECT COUNT(*) AS total FROM ${table}`).get() as { total: number }).total
+}
+
+/** Register the tools over one database and index them by name. */
+function toolOf(
+  db: DatabaseSync,
+  dataDir: string,
+  options: { vault?: { runtime: VaultRuntime } } = {},
+): Map<string, ToolDefinition> {
+  const tools = createMemoryTools(db, {
+    dataDir,
+    ...options,
+  })
+  return new Map(tools.map((tool) => [tool.name, tool]))
+}
+
+// ---------------------------------------------------------------------------
+// Document round trip
+// ---------------------------------------------------------------------------
+
+test('export then merge-import preserves memories, tags, provenance and links, and FTS still finds them', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const ids = seed(source)
+    const exported = await exportJson(source, { now: 1_000 })
+    assert.equal(exported.encrypted, false)
+    assert.equal(exported.memories, 3)
+    assert.equal(exported.links, 1)
+    assert.equal(exported.vaultEntries, 0)
+    assert.equal(exported.bytes, Buffer.byteLength(exported.text, 'utf8'))
+
+    const imported = await importJson(target, exported.text, { strategy: 'merge', now: 2_000 })
+    assert.deepEqual(
+      { imported: imported.imported, updated: imported.updated, skipped: imported.skipped, links: imported.links },
+      { imported: 3, updated: 0, skipped: 0, links: 1 },
+    )
+
+    const alpha = getMemory(target, ids.globalId)
+    assert.ok(alpha)
+    assert.equal(alpha.l0, 'Alpha global fact')
+    assert.equal(alpha.l2, 'Alpha detail body that only l2 holds')
+    assert.deepEqual(alpha.tags, ['alpha', 'export'])
+    assert.deepEqual(alpha.provenance, { sessionId: 'session-alpha', messageIds: ['m1', 'm2'] })
+    assert.equal(alpha.importance, 0.8)
+    assert.equal(alpha.confidence, 0.7)
+
+    const project = getMemory(target, ids.projectId)
+    assert.equal(project?.projectKey, '/work/beta')
+    assert.equal(project?.kind, 'decision')
+
+    const archived = getMemory(target, ids.archivedId)
+    assert.equal(archived?.status, 'archived')
+    assert.equal(archived?.tier, 3)
+    assert.equal(archived?.category, 'style')
+
+    const links = target.prepare('SELECT from_id, to_id, rel, created_at FROM memory_links').all()
+    assert.deepEqual(
+      links.map((row) => ({ ...row })),
+      [{ from_id: ids.globalId, to_id: ids.projectId, rel: 'supersede', created_at: 1234 }],
+    )
+
+    // The import bypasses no trigger, but it must leave the FTS index usable.
+    const hits = searchFts(target, 'Alpha global', { status: 'all' })
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].id, ids.globalId)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('the exported document never carries vectors, hit counters or audit data', async () => {
+  const db = makeDb()
+  try {
+    const ids = seed(db)
+    recordHit(db, ids.globalId, 'tool', { now: 5000 })
+    const exported = await exportJson(db)
+    const document = JSON.parse(exported.text) as ExportDocument
+    const strings = stringsIn(document)
+    assert.equal(strings.some((value) => value.includes('vector')), false)
+    assert.equal(exported.text.includes('embedding_signature'), false)
+    assert.equal(exported.text.includes('search_text'), false)
+    assert.equal(exported.text.includes('memory_hits'), false)
+    assert.equal(exported.text.includes('audit_log'), false)
+    const row = document.memories.find((memory) => memory.id === ids.globalId)
+    assert.ok(row)
+    assert.equal('vector' in row, false)
+    assert.equal('embeddingSignature' in row, false)
+  } finally {
+    db.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Vault metadata and secrets
+// ---------------------------------------------------------------------------
+
+test('default export writes vault metadata only: no ciphertext, nonce, tag, fingerprint or secret', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  try {
+    seed(db)
+    seedVault(db, runtime, 'vault-export-1')
+    const stored = getVaultEntry(db, 'vault-export-1')
+    assert.ok(stored)
+
+    const exported = await exportJson(db, { now: 10 })
+    assert.equal(exported.vaultEntries, 1)
+    const document = JSON.parse(exported.text) as ExportDocument
+    assert.equal(document.vault?.count, 1)
+    assert.equal(document.vault?.entries.length, 1)
+    assert.equal('secretsCipher' in (document.vault ?? {}), false)
+    assert.equal(document.vault?.entries[0].id, 'vault-export-1')
+    assert.deepEqual(document.vault?.entries[0].allowlist, ['api.example.com'])
+    assert.equal(document.vault?.entries[0].auto, true)
+
+    // Deep scan: only the metadata fields may appear, never the blob or secret.
+    const forbidden = [
+      CANARY_SECRET,
+      stored.ciphertext.toString('base64'),
+      stored.nonce.toString('base64'),
+      stored.tag.toString('base64'),
+      stored.ciphertext.toString('hex'),
+      stored.fingerprint ?? 'no-fingerprint',
+    ]
+    for (const value of stringsIn(document)) {
+      for (const needle of forbidden) {
+        assert.equal(value.includes(needle), false, `exported string leaked ${needle.slice(0, 12)}...`)
+      }
+    }
+    for (const key of ['ciphertext', 'nonce', 'tag', 'fingerprint', 'secret']) {
+      assert.equal(exported.text.includes(`"${key}"`), false, `exported document has a ${key} field`)
+    }
+  } finally {
+    db.close()
+  }
+})
+
+test('includeVault without a passphrase, or with a locked vault, fails closed', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  try {
+    seedVault(db, runtime, 'vault-locked-1')
+    await assert.rejects(
+      exportJson(db, { includeVault: true }, { vault: runtime, scrypt: FAST_SCRYPT }),
+      (error: unknown) => error instanceof ExportError && error.code === 'vault-passphrase-required',
+    )
+    await assert.rejects(
+      exportJson(db, { includeVault: true, passphrase: 'secret-pass' }, { scrypt: FAST_SCRYPT }),
+      (error: unknown) => error instanceof ExportError && error.code === 'vault-locked',
+    )
+    const locked = makeRuntime({ unlocked: false })
+    await assert.rejects(
+      exportJson(db, { includeVault: true, passphrase: 'secret-pass' }, { vault: locked, scrypt: FAST_SCRYPT }),
+      (error: unknown) => error instanceof ExportError && error.code === 'vault-locked',
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('includeVault encrypts the secrets into vault.secretsCipher and a new vault can restore them', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  const sourceRuntime = makeRuntime()
+  const targetRuntime = makeRuntime()
+  try {
+    seed(source)
+    seedVault(source, sourceRuntime, 'vault-move-1')
+
+    const exported = await exportJson(
+      source,
+      { includeVault: true, passphrase: 'move-this-vault', now: 77 },
+      { vault: sourceRuntime, scrypt: FAST_SCRYPT },
+    )
+    assert.equal(exported.encrypted, false, 'the document stays readable; only the secrets blob is encrypted')
+    assert.equal(exported.vaultEntries, 1)
+    assert.equal(exported.text.includes(CANARY_SECRET), false)
+    const document = JSON.parse(exported.text) as ExportDocument
+    assert.equal(typeof document.vault?.secretsCipher, 'string')
+
+    const imported = await importJson(
+      target,
+      exported.text,
+      { strategy: 'merge', passphrase: 'move-this-vault', now: 88 },
+      { vault: targetRuntime },
+    )
+    assert.equal(imported.vaultImported, 1)
+    assert.equal(imported.imported, 3)
+    assert.equal(countVaultEntries(target), 1)
+    const row = getVaultEntry(target, 'vault-move-1')
+    assert.ok(row)
+    assert.deepEqual(row.allowlist, ['api.example.com'])
+    assert.equal(row.auto, true)
+    assert.equal(targetRuntime.openEntry({ ciphertext: row.ciphertext, nonce: row.nonce, tag: row.tag }, vaultEntryAad(row.id)), CANARY_SECRET)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('importing a secrets blob needs an unlocked vault and the right passphrase', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  const sourceRuntime = makeRuntime()
+  const targetRuntime = makeRuntime()
+  try {
+    seedVault(source, sourceRuntime, 'vault-guard-1')
+    const exported = await exportJson(
+      source,
+      { includeVault: true, passphrase: 'right-pass', now: 1 },
+      { vault: sourceRuntime, scrypt: FAST_SCRYPT },
+    )
+
+    await assert.rejects(
+      importJson(target, exported.text, { strategy: 'merge', passphrase: 'right-pass' }),
+      (error: unknown) => error instanceof ExportError && error.code === 'vault-locked',
+    )
+    const locked = makeRuntime({ unlocked: false })
+    await assert.rejects(
+      importJson(target, exported.text, { strategy: 'merge', passphrase: 'right-pass' }, { vault: locked }),
+      (error: unknown) => error instanceof ExportError && error.code === 'vault-locked',
+    )
+    await assert.rejects(
+      importJson(target, exported.text, { strategy: 'merge', passphrase: 'wrong-pass' }, { vault: targetRuntime }),
+      (error: unknown) => error instanceof ExportError && error.code === 'wrong-passphrase',
+    )
+    assert.equal(countVaultEntries(target), 0, 'a failed vault import wrote nothing')
+
+    const imported = await importJson(
+      target,
+      exported.text,
+      { strategy: 'merge', passphrase: 'right-pass' },
+      { vault: targetRuntime },
+    )
+    assert.equal(imported.vaultImported, 1)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Whole-document passphrase encryption
+// ---------------------------------------------------------------------------
+
+test('a passphrase wraps the whole document and import rejects a missing or wrong passphrase', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const ids = seed(source)
+    const exported = await exportJson(
+      source,
+      { passphrase: 'correct horse battery staple', now: 5 },
+      { scrypt: FAST_SCRYPT },
+    )
+    assert.equal(exported.encrypted, true)
+    const envelope = JSON.parse(exported.text) as Record<string, unknown>
+    assert.equal(envelope.encrypted, true)
+    assert.equal(envelope.version, 1)
+    assert.equal(typeof envelope.kdf, 'object')
+    const kdf = envelope.kdf as Record<string, unknown>
+    assert.equal(kdf.N, FAST_SCRYPT.N)
+    assert.equal(kdf.r, FAST_SCRYPT.r)
+    assert.equal(kdf.p, FAST_SCRYPT.p)
+    assert.equal(typeof kdf.salt, 'string')
+    assert.equal(typeof envelope.nonce, 'string')
+    assert.equal(typeof envelope.tag, 'string')
+    assert.equal(typeof envelope.ciphertext, 'string')
+    assert.equal(exported.text.includes('Alpha global fact'), false)
+    assert.equal(exported.text.includes(ids.globalId), false)
+
+    await assert.rejects(
+      importJson(target, exported.text, { strategy: 'merge' }),
+      (error: unknown) => error instanceof ExportError && error.code === 'wrong-passphrase',
+    )
+    await assert.rejects(
+      importJson(target, exported.text, { strategy: 'merge', passphrase: 'wrong' }),
+      (error: unknown) => error instanceof ExportError && error.code === 'wrong-passphrase',
+    )
+    assert.equal(count(target, 'memories'), 0)
+
+    const imported = await importJson(target, exported.text, {
+      strategy: 'merge',
+      passphrase: 'correct horse battery staple',
+      now: 9,
+    })
+    assert.equal(imported.imported, 3)
+    assert.equal(getMemory(target, ids.globalId)?.l0, 'Alpha global fact')
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Import strategies
+// ---------------------------------------------------------------------------
+
+test('replace clears memories, links and hits but keeps the local vault', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  const runtime = makeRuntime()
+  try {
+    const sourceIds = seed(source)
+    seedVault(target, runtime, 'vault-keep-1')
+    const oldId = saveMemory(target, {
+      scope: 'global',
+      kind: 'fact',
+      l0: 'Old local memory that replace must drop',
+      l1: 'old',
+    })
+    addMemoryLink(target, oldId, oldId, 'related', 1)
+    recordHit(target, oldId, 'tool', { now: 2 })
+    assert.equal(count(target, 'memory_hits'), 1)
+
+    const exported = await exportJson(source, { now: 3 })
+    const imported = await importJson(target, exported.text, { strategy: 'replace', now: 4 })
+    assert.deepEqual(
+      { imported: imported.imported, updated: imported.updated, skipped: imported.skipped, links: imported.links },
+      { imported: 3, updated: 0, skipped: 0, links: 1 },
+    )
+    assert.equal(count(target, 'memories'), 3)
+    assert.equal(getMemory(target, oldId), undefined)
+    assert.equal(count(target, 'memory_hits'), 0)
+    assert.equal(count(target, 'memory_links'), 1)
+    assert.equal(getMemory(target, sourceIds.globalId)?.l0, 'Alpha global fact')
+    assert.equal(countVaultEntries(target), 1, 'replace never clears vault entries')
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('merge updates an existing id from the file, inserts new ids and skips a no-op re-import', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const ids = seed(source)
+    const first = await exportJson(source, { now: 10 })
+    await importJson(target, first.text, { strategy: 'merge', now: 10 })
+
+    // The file wins over a locally edited row, while updatedAt keeps the max.
+    target.prepare("UPDATE memories SET l0 = 'local edit', updated_at = 1 WHERE id = ?").run(ids.globalId)
+    const second = await exportJson(source, { now: 20 })
+    const merged = await importJson(target, second.text, { strategy: 'merge', now: 30 })
+    assert.deepEqual(
+      { imported: merged.imported, updated: merged.updated, skipped: merged.skipped },
+      { imported: 0, updated: 1, skipped: 2 },
+    )
+    const alpha = getMemory(target, ids.globalId)
+    assert.equal(alpha?.l0, 'Alpha global fact')
+    // The file's timestamp wins only when it is newer; the local edit had 1.
+    assert.equal(alpha?.updatedAt, getMemory(source, ids.globalId)?.updatedAt)
+
+    // A new memory in the file is inserted.
+    const newId = saveMemory(source, {
+      scope: 'global',
+      kind: 'lesson',
+      l0: 'Delta new lesson',
+      l1: 'added after the first export',
+    })
+    const third = await exportJson(source, { now: 40 })
+    const inserted = await importJson(target, third.text, { strategy: 'merge', now: 50 })
+    assert.equal(inserted.imported, 1)
+    assert.equal(inserted.updated, 0)
+    assert.equal(inserted.skipped, 3)
+    assert.equal(getMemory(target, newId)?.l0, 'Delta new lesson')
+
+    // Re-importing the same document changes nothing and reports the skip.
+    const again = await importJson(target, third.text, { strategy: 'merge', now: 60 })
+    assert.deepEqual(
+      { imported: again.imported, updated: again.updated, skipped: again.skipped },
+      { imported: 0, updated: 0, skipped: 4 },
+    )
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Strict validation
+// ---------------------------------------------------------------------------
+
+test('validateExportDocument rejects malformed documents and unsupported versions', () => {
+  assert.throws(
+    () => validateExportDocument(null),
+    (error: unknown) => error instanceof ExportError && error.code === 'invalid-document',
+  )
+  assert.throws(
+    () => validateExportDocument({ version: 2, plugin: 'dsh-memory-pro' }),
+    (error: unknown) => error instanceof ExportError && error.code === 'unsupported-version',
+  )
+  assert.throws(
+    () => validateExportDocument({ version: 1, plugin: 'someone-else' }),
+    (error: unknown) => error instanceof ExportError && error.code === 'invalid-document',
+  )
+  const base = {
+    version: 1,
+    plugin: 'dsh-memory-pro',
+    exportedAt: 1,
+    memories: [],
+    links: [],
+  }
+  assert.doesNotThrow(() => validateExportDocument(base))
+  assert.throws(
+    () => validateExportDocument({ ...base, memories: [{ id: 'x', scope: 'nowhere' }] }),
+    (error: unknown) => error instanceof ExportError && error.code === 'invalid-document',
+  )
+  assert.throws(
+    () =>
+      validateExportDocument({
+        ...base,
+        memories: [
+          { id: 'same', scope: 'global', kind: 'fact', tier: 2, status: 'active', l0: 'a', l1: 'b', tags: [] },
+          { id: 'same', scope: 'global', kind: 'fact', tier: 2, status: 'active', l0: 'a', l1: 'b', tags: [] },
+        ],
+      }),
+    (error: unknown) => error instanceof ExportError && error.code === 'invalid-document',
+  )
+  assert.throws(
+    () => validateExportDocument({ ...base, encrypted: true }),
+    (error: unknown) => error instanceof ExportError && error.code === 'invalid-document',
+  )
+})
+
+test('import rejects a corrupt payload and an unsupported version without touching the database', async () => {
+  const db = makeDb()
+  try {
+    seed(db)
+    await assert.rejects(
+      importJson(db, '{not json', { strategy: 'merge' }),
+      (error: unknown) => error instanceof ExportError && error.code === 'corrupt-payload',
+    )
+    await assert.rejects(
+      importJson(
+        db,
+        JSON.stringify({ version: 3, plugin: 'dsh-memory-pro', exportedAt: 1, memories: [], links: [] }),
+        { strategy: 'merge' },
+      ),
+      (error: unknown) => error instanceof ExportError && error.code === 'unsupported-version',
+    )
+    await assert.rejects(
+      importJson(db, JSON.stringify({ version: 1, plugin: 'dsh-memory-pro', exportedAt: 1 }), {
+        strategy: 'merge',
+      }),
+      (error: unknown) => error instanceof ExportError && error.code === 'invalid-document',
+    )
+    assert.equal(count(db, 'memories'), 3)
+  } finally {
+    db.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+test('memory_export writes an atomic file under the data dir and returns no content', async () => {
+  const { dir, db } = makeFileDb()
+  const runtime = makeRuntime()
+  try {
+    seed(db)
+    seedVault(db, runtime, 'vault-tool-1')
+    const tools = toolOf(db, dir, { vault: { runtime } })
+    const exportTool = tools.get('memory_export')
+    assert.ok(exportTool, 'memory_export is registered')
+
+    const result = (await exportTool.execute({}, {} as never)) as Record<string, unknown>
+    assert.equal(result.ok, true)
+    assert.equal(typeof result.path, 'string')
+    const path = result.path as string
+    assert.ok(path.startsWith(join(dir, 'exports')), `default export lives under the data dir: ${path}`)
+    assert.match(path, /memory-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.json$/)
+    assert.ok(existsSync(path))
+    assert.equal(statSync(path).size, result.bytes)
+    assert.equal(result.memories, 3)
+    assert.equal(result.links, 1)
+    assert.equal(result.vaultEntries, 1)
+    assert.equal(result.encrypted, false)
+    assert.equal('text' in result, false, 'the tool result never carries the document')
+
+    const directory = join(dir, 'exports')
+    assert.deepEqual(
+      readdirSync(directory).filter((name) => name.endsWith('.tmp')),
+      [],
+      'the temp file was renamed away',
+    )
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(path).mode & 0o777, 0o600)
+    }
+
+    // An explicit absolute path is honoured (and its directory is created).
+    const explicit = join(dir, 'custom', 'nested', 'backup.json')
+    const explicitResult = (await exportTool.execute({ path: explicit }, {} as never)) as Record<string, unknown>
+    assert.equal(explicitResult.ok, true)
+    assert.equal(explicitResult.path, explicit)
+    assert.ok(existsSync(explicit))
+  } finally {
+    db.close()
+  }
+})
+
+test('memory_export fails closed for vault secrets and memory_import reads the file back', async () => {
+  const { dir, db } = makeFileDb()
+  const runtime = makeRuntime()
+  try {
+    seed(db)
+    seedVault(db, runtime, 'vault-tool-2')
+    const tools = toolOf(db, dir, { vault: { runtime } })
+    const exportTool = tools.get('memory_export')!
+    const importTool = tools.get('memory_import')!
+
+    const denied = (await exportTool.execute({ includeVault: true }, {} as never)) as Record<string, unknown>
+    assert.equal(denied.ok, false)
+    assert.equal(denied.error, 'export-failed')
+
+    const exported = (await exportTool.execute(
+      { includeVault: true, passphrase: 'tool-pass' },
+      {} as never,
+    )) as Record<string, unknown>
+    assert.equal(exported.ok, true)
+    assert.equal(exported.encrypted, false)
+    assert.equal(exported.vaultEntries, 1)
+
+    const targetFile = makeFileDb()
+    try {
+      const targetTools = toolOf(targetFile.db, targetFile.dir, { vault: { runtime: makeRuntime() } })
+      const imported = (await targetTools
+        .get('memory_import')!
+        .execute({ path: exported.path, passphrase: 'tool-pass', strategy: 'merge' }, {} as never)) as Record<
+        string,
+        unknown
+      >
+      assert.equal(imported.ok, true)
+      assert.equal(imported.imported, 3)
+      assert.equal(imported.vaultImported, 1)
+      assert.equal(count(targetFile.db, 'memories'), 3)
+    } finally {
+      targetFile.db.close()
+    }
+    assert.equal(typeof importTool, 'object')
+  } finally {
+    db.close()
+  }
+})
+
+test('memory_import rejects an oversized file before reading it', async () => {
+  const { dir, db } = makeFileDb()
+  try {
+    seed(db)
+    const tools = toolOf(db, dir)
+    const importTool = tools.get('memory_import')!
+    const big = join(dir, 'too-big.json')
+    writeFileSync(big, '')
+    truncateSync(big, MAX_IMPORT_BYTES + 1)
+    const result = (await importTool.execute({ path: big, strategy: 'merge' }, {} as never)) as Record<
+      string,
+      unknown
+    >
+    assert.equal(result.ok, false)
+    assert.equal(result.error, 'import-failed')
+    assert.equal(count(db, 'memories'), 3)
+  } finally {
+    db.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Remote (UI) backup surface
+// ---------------------------------------------------------------------------
+
+/** Scripted vault session for the Remote adapter (prefix-sealed, no key file). */
+function makeSession(options: { unlocked?: boolean } = {}): VaultSession {
+  let unlocked = options.unlocked ?? true
+  const fingerprintKey = randomBytes(32)
+  return {
+    status: () => ({ enabled: true, initialized: true, unlocked }),
+    isUnlocked: () => unlocked,
+    async initialize(): Promise<void> {
+      throw new Error('the test session is initialized')
+    },
+    async unlock(): Promise<void> {
+      unlocked = true
+    },
+    lock(): void {
+      unlocked = false
+    },
+    sealEntry(secret: string) {
+      if (!unlocked) throw new Error('vault is locked')
+      return {
+        ciphertext: Buffer.from(`sealed:${secret}`, 'utf8'),
+        nonce: randomBytes(12),
+        tag: randomBytes(16),
+      }
+    },
+    openEntry(blob: { ciphertext: Buffer }) {
+      if (!unlocked) throw new Error('vault is locked')
+      const value = Buffer.from(blob.ciphertext).toString('utf8')
+      if (!value.startsWith('sealed:')) throw new Error('unreadable')
+      return value.slice('sealed:'.length)
+    },
+    fingerprint: (secret: string) => fingerprintOf(fingerprintKey, secret),
+  }
+}
+
+function makeRemote(
+  db: DatabaseSync,
+  dir: string,
+  session: VaultSession,
+): ReturnType<typeof createMemoryRemote> {
+  const config: PluginConfig = Config({ dataDir: dir, vault: { enabled: true } })
+  return createMemoryRemote(new Context(), {
+    db,
+    config,
+    vaultStatus: () => session.status(),
+    vaultSession: session,
+    scrypt: FAST_SCRYPT,
+  })
+}
+
+test('remote exportBackup returns the document text without ever exposing a vault secret', async () => {
+  const { dir, db } = makeFileDb()
+  const session = makeSession()
+  try {
+    seed(db)
+    const blob = session.sealEntry(CANARY_SECRET, vaultEntryAad('vault-ui-1'))
+    addVaultEntry(db, {
+      id: 'vault-ui-1',
+      name: 'ui key',
+      ciphertext: blob.ciphertext,
+      nonce: blob.nonce,
+      tag: blob.tag,
+      allowlist: ['api.example.com'],
+      auto: false,
+      createdAt: 1,
+      updatedAt: 2,
+    })
+    const remote = makeRemote(db, dir, session)
+
+    const plain = await remote.exportBackup({})
+    assert.equal(plain.ok, true)
+    assert.equal(plain.encrypted, false)
+    assert.equal(plain.counts.memories, 3)
+    assert.equal(plain.counts.links, 1)
+    assert.equal(plain.counts.vaultEntries, 1)
+    assert.equal(plain.bytes, Buffer.byteLength(plain.text, 'utf8'))
+    assert.equal(plain.text.includes(CANARY_SECRET), false)
+
+    const encrypted = await remote.exportBackup({ passphrase: 'remote-pass' })
+    assert.equal(encrypted.encrypted, true)
+    assert.equal(encrypted.text.includes('Alpha global fact'), false)
+
+    const withVault = await remote.exportBackup({ passphrase: 'vault-pass', includeVault: true })
+    assert.equal(withVault.ok, true)
+    assert.equal(withVault.text.includes(CANARY_SECRET), false)
+    assert.equal(withVault.encrypted, false)
+
+    session.lock()
+    await assert.rejects(
+      () => remote.exportBackup({ passphrase: 'vault-pass', includeVault: true }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'vault-locked',
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('remote importBackup restores a backup produced by exportBackup', async () => {
+  const source = makeFileDb()
+  const target = makeFileDb()
+  const sourceSession = makeSession()
+  const targetSession = makeSession()
+  try {
+    const ids = seed(source.db)
+    const blob = sourceSession.sealEntry(CANARY_SECRET, vaultEntryAad('vault-ui-2'))
+    addVaultEntry(source.db, {
+      id: 'vault-ui-2',
+      name: 'ui key 2',
+      ciphertext: blob.ciphertext,
+      nonce: blob.nonce,
+      tag: blob.tag,
+      allowlist: [],
+      auto: false,
+      createdAt: 1,
+      updatedAt: 2,
+    })
+    const sourceRemote = makeRemote(source.db, source.dir, sourceSession)
+    const targetRemote = makeRemote(target.db, target.dir, targetSession)
+
+    const backup = await sourceRemote.exportBackup({ passphrase: 'backup-pass', includeVault: true })
+    const imported = await targetRemote.importBackup({
+      text: backup.text,
+      passphrase: 'backup-pass',
+      strategy: 'merge',
+    })
+    assert.equal(imported.ok, true)
+    assert.equal(imported.imported, 3)
+    assert.equal(imported.links, 1)
+    assert.equal(imported.vaultImported, 1)
+    assert.equal(getMemory(target.db, ids.globalId)?.l0, 'Alpha global fact')
+    assert.equal(countVaultEntries(target.db), 1)
+
+    await assert.rejects(
+      () =>
+        targetRemote.importBackup({
+          text: backup.text,
+          passphrase: 'wrong-pass',
+          strategy: 'merge',
+        }),
+      (error: unknown) => error instanceof RemoteError,
+    )
+  } finally {
+    source.db.close()
+    target.db.close()
+  }
+})
+
+// A tiny guard that the exported vault metadata keeps its listable shape.
+test('exported vault metadata stays listable and never includes the secret', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  try {
+    seedVault(db, runtime, 'vault-list-1')
+    const exported = await exportJson(db)
+    const document = JSON.parse(exported.text) as ExportDocument
+    const entry = document.vault?.entries[0]
+    assert.ok(entry)
+    assert.deepEqual(Object.keys(entry).sort(), [
+      'allowlist',
+      'auto',
+      'createdAt',
+      'id',
+      'lastUsedAt',
+      'meta',
+      'name',
+      'updatedAt',
+      'uses',
+    ])
+    assert.equal(document.vault?.count, listVaultEntries(db).length)
+  } finally {
+    db.close()
+  }
+})

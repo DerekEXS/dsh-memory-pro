@@ -66,6 +66,8 @@ window.__ModuleLoader__.load({
       { method: 'vaultSetAllowlist', parameters: ['input'] },
       { method: 'vaultRemove', parameters: ['input'] },
       { method: 'vaultAudit', parameters: ['input'] },
+      { method: 'exportBackup', parameters: ['input'] },
+      { method: 'importBackup', parameters: ['input'] },
       { method: 'dreamRun', parameters: ['input'] },
       { method: 'dreamHistory', parameters: ['input'] },
       { method: 'health', parameters: [] },

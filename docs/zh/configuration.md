@@ -1,0 +1,280 @@
+# 配置
+
+`dsh-memory-pro` 的配置是插件行上的一个对象。schema 定义在 `src/config.ts`，由 Schemastery 在加载时
+校验：所有字段都可省略、都有默认值，`config: {}` 合法，会以可用的降级状态启动（关键词检索、手动保存
+与保险库可用；在配置模型路由与 provider 之前不会自动抽取）。
+
+Web 设置页可以把**白名单子集**持久化为数据库覆盖值。它们会立即回显，并在插件下次重载后生效；其余值
+始终来自插件配置行，配置行是权威来源。
+
+```jsonc
+{
+  "plugins": {
+    "dsh-memory-pro": {
+      "dataDir": "",
+      "injection": { "injectMaxTokens": 1200 },
+      "embedding": { "model": "text-embedding-v4", "baseURL": "https://…/v1", "apiKeyRef": "bailian" }
+    }
+  }
+}
+```
+
+外层包装取决于你的 DSH profile 格式；真正重要的是插件 `config` 键下的对象。
+
+## 顶层
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `dataDir` | `""` | 记忆数据库目录。空 = `<DSH_HOME>/memory-pro`；支持 `~`；相对路径按进程工作目录解析。 |
+
+## `injection`
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `enabled` | `true` | 自动注入总开关。`false` 同时关闭项目区块。 |
+| `injectMaxTokens` | `1200` | 整个注入记忆区块的 token 预算。 |
+| `l1MaxItems` | `12` | 区块中 L1 记忆条数上限；`0` 关闭 L1 注入。 |
+| `l1MaxTokens` | `1200` | L1 部分的 token 预算；`0` 关闭 L1 注入。 |
+| `order` | `100` | 静态记忆使用说明在 system prompt 中的顺序。 |
+| `includeProjectMemories` | `true` | 是否注入当前 workspace 的 project scope 记忆。 |
+| `includeProjectIndex` | `true` | 是否注入 `<project-context>` 区块。 |
+| `projectIndexMaxEntries` | `50` | 项目区块中最多列出的索引文件数。 |
+| `subagentIncludeUser` | `false` | 默认子代理只收到 global 记忆；开启后包含 user 记忆。 |
+
+## `tiers`
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `l1IdleDays` | `7` | 未 pin 的 L1 记忆空闲多少天后降级。 |
+| `l2IdleDays` | `30` | 未 pin 的 L2 记忆空闲多少天后降级。 |
+| `promoteHits` | `3` | 晋升窗口内需要的命中次数。 |
+| `promoteWindowDays` | `30` | 统计命中的窗口。 |
+| `l3ReviveWindowDays` | `30` | L3 命中被视作有效复活信号的时间窗口。 |
+| `forgetAfterDays` | `90` | 冷记忆多少天后归档/遗忘。 |
+| `l3FallbackThreshold` | `0.35` | 归一化融合分低于该值时视为"没有相关结果"并回退 L3。 |
+| `hitDedupWindowMinutes` | `30` | 同一记忆同类型命中在该窗口内只计一次。 |
+
+## `embedding`
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `enabled` | `true` | 配置了 provider 时是否尝试 embedding。 |
+| `protocol` | `openai-compatible` | `openai-compatible` \| `dashscope` \| `custom`。三者都用 OpenAI 形状的 `POST {baseURL}/embeddings`。 |
+| `baseURL` | `""` | provider 端点基址（末尾不带斜杠）。可用的 embedding 必须配置。 |
+| `apiKeyRef` | `bailian` | DSH credential store 中的 key 名称；key 本身永远不会写入本配置。 |
+| `model` | `""` | embedding 模型名。可用的 embedding 必须配置。 |
+| `dimensions` | `1024` | 期望向量维度，必须与模型一致；每个向量都带 `protocol\|model\|dimensions` 签名存储。 |
+| `batchSize` | `16` | 每次 HTTP 请求的文本数，更大的列表会分批。 |
+| `timeoutMs` | `20000` | 单请求超时。 |
+| `queryPrefix` | `""` | 查询侧可选前缀。 |
+| `passagePrefix` | `""` | 文档侧可选前缀。 |
+
+示例：
+
+```jsonc
+// 阿里云 DashScope 的 OpenAI 兼容模式
+"embedding": {
+  "enabled": true,
+  "protocol": "dashscope",
+  "baseURL": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "apiKeyRef": "bailian",
+  "model": "text-embedding-v4",
+  "dimensions": 1024
+}
+
+// 任意 OpenAI 兼容端点（OpenAI、vLLM、LM Studio、Ollama 的 OpenAI API 等）
+"embedding": {
+  "enabled": true,
+  "protocol": "openai-compatible",
+  "baseURL": "http://127.0.0.1:1234/v1",
+  "apiKeyRef": "local-lm-studio",
+  "model": "text-embedding-model",
+  "dimensions": 768
+}
+
+// 自建、但暴露相同形状的端点
+"embedding": {
+  "enabled": true,
+  "protocol": "custom",
+  "baseURL": "https://embeddings.example.internal/v1",
+  "apiKeyRef": "embeddings",
+  "model": "e5-large",
+  "dimensions": 1024,
+  "queryPrefix": "query: ",
+  "passagePrefix": "passage: "
+}
+```
+
+降级：缺少 `baseURL`、`model` 或凭据，provider 报错，超时或维度不匹配，只会关闭检索的向量部分；
+FTS 检索继续工作，`memory_stats` 报告 `degraded: true`。
+
+## `rerank`
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `enabled` | `true` | 配置后是否尝试 rerank。 |
+| `protocol` | `dashscope` | `dashscope` \| `jina` \| `cohere` \| `tei` \| `generic`。 |
+| `baseURL` | `""` | provider 端点基址（末尾不带斜杠）；适配器会追加协议路径。 |
+| `apiKeyRef` | `bailian` | credential store 中的 key 名称。所有协议（包括本地 TEI）都要求能解析到非空凭据。 |
+| `model` | `""` | rerank 模型名。除 `tei` 外的协议都需要。 |
+| `topN` | `20` | 向 provider 请求并打分的候选数。 |
+| `timeoutMs` | `5000` | 单请求超时。 |
+| `blendWeight` | `0.6` | `0` = 只用融合分，`1` = 只用 rerank 分。 |
+
+协议路径与示例：
+
+| 协议 | 请求路径 | `baseURL` / `model` 示例 |
+| --- | --- | --- |
+| `dashscope` | `/api/v1/services/rerank/text-rerank/text-rerank` | `https://dashscope.aliyuncs.com` / `qwen3-rerank` |
+| `jina` | `/v1/rerank` | `https://api.jina.ai` / `jina-reranker-v2-base-multilingual` |
+| `cohere` | `/v2/rerank` | `https://api.cohere.com` / `rerank-v3.5` |
+| `tei` | `/rerank` | `http://127.0.0.1:8080` / 不发送 model |
+| `generic` | `/rerank` | 请求 `{query, documents, top_n}`，响应 `{results:[{index, score}]}` |
+
+```jsonc
+"rerank": {
+  "enabled": true,
+  "protocol": "jina",
+  "baseURL": "https://api.jina.ai",
+  "apiKeyRef": "jina",
+  "model": "jina-reranker-v2-base-multilingual",
+  "topN": 20,
+  "blendWeight": 0.6
+}
+```
+
+rerank 失败或超时会保留融合排序，并通过 `memory_search` 的 diagnostics 报告；检索本身不会失败。
+
+## `retrieval`
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `decayHalfLifeDays` | `30` | 检索分数的时间衰减半衰期；`0` 关闭。 |
+| `importanceWeight` | `0.2` | `0` 忽略重要度，`1` 完全由重要度决定因子。 |
+| `mmrLambda` | `0.7` | MMR 相关性/多样性权衡；`1` = 只看相关性。 |
+| `minVectorSimilarity` | `0.2` | 视为有效向量信号的余弦下限。 |
+| `candidateLimit` | `50` | 衰减/MMR 裁剪前每路取回的候选数。 |
+| `topK` | `20` | 调用方未给 limit 时的默认返回条数。 |
+
+## `extraction`
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `enabled` | `true` | 一轮对话结束后是否自动抽取。 |
+| `model` | `session` | `session` 表示每次调用跟随 DSH 默认模型选择；具体模型名则与 `provider` 组成专用路由。 |
+| `provider` | `""` | 专用路由的 provider 名；`model` 为 `session` 时忽略。 |
+| `apiKeyRef` | `bailian` | 预留给专用 provider 适配器；内置路由使用 DSH `llm` 服务及其凭据。 |
+| `temperature` | `0` | 采样温度（0–2）。 |
+| `thinking` | `false` | 预留给专用适配器；内置 `llm.stream` 路由没有 thinking 开关。 |
+| `maxInputTokens` | `6000` | 单次抽取调用的输入预算。 |
+| `minNewMessages` | `2` | 一轮对话至少新增多少条消息才有资格抽取。 |
+| `dedupThreshold` | `0.7` | 余弦相似度高于该值时，已有记忆成为判重候选。 |
+| `dedupTopK` | `3` | 每条候选最多拿多少条相似记忆给判重模型。 |
+| `admission.minImportance` | `0.35` | 最低抽取重要度（0–1）。 |
+| `admission.minConfidence` | `0.3` | 最低抽取置信度（0–1）。 |
+| `admission.minTextLength` | `8` | 去空白后的 `l0` 最小长度；更短的片段视为噪声。 |
+| `debounceMs` | `3000` | 把同一会话的 turn-stopping 事件合并为一次调用的静默期；`0` 立即抽取。 |
+| `maxCandidates` | `5` | 单次抽取响应最多产生的候选数硬上限。 |
+
+```jsonc
+// 跟随会话模型（默认）
+"extraction": { "enabled": true, "model": "session" }
+
+// 专用抽取路由（llm 服务必须认识该 provider）
+"extraction": {
+  "enabled": true,
+  "model": "deepseek-chat",
+  "provider": "deepseek",
+  "temperature": 0
+}
+```
+
+若路由缺失、provider 调用失败或响应格式错误，抽取只记录一条不含值的警告并跳过该轮；不写库、不抛错，
+手动保存仍然可用。
+
+## `vault`
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `enabled` | `true` | 是否注册 `vault_*` 工具与 Vault 页面。 |
+| `autoCapture` | `true` | 是否把一轮对话中识别到的凭证**在抽取模型看到文本之前**写入保险库。 |
+| `keyProtector` | `auto` | `auto` 在 Windows 映射为 DPAPI，其他平台（或 DPAPI 不可用）使用 passphrase protector。`dpapi`/`passphrase` 只对**新建**密钥文件生效；已有密钥文件沿用文件内记录的 protector。 |
+| `autoLockMinutes` | `15` | 内存主密钥空闲多少分钟后清除；`0` 关闭自动锁定。封存或打开条目会重置计时。 |
+| `maxEntryBytes` | `65536` | 单条目最大 secret 字节数。 |
+| `passphraseCacheHours` | `0` | 预留字段。已解锁的主密钥会一直保留到手动锁定或空闲自动锁定；本版本没有按小时重问的缓存，因此该值目前没有额外效果。 |
+| `revealRequiresApproval` | `true` | 本版本的安全不变量：reveal 每次调用都请求审批；设为 `false` 不会关闭提示。 |
+| `useAllowlistRequired` | `true` | 本版本的安全不变量：`vault_use` 始终要求命中 allowlist 的 host；设为 `false` 不会绕过 allowlist。 |
+
+passphrase 在 Vault 页面输入，只用于解锁/导出/导入；永不写日志、不返回、不写数据库。保险库密钥文件
+（`vault-key.json`）与数据库同目录，并与机器绑定。见 [security.md](security.md)。
+
+## `dream`
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `enabled` | `true` | 自动每日/空闲维护 + 手动运行。 |
+| `dailyAt` | `04:00` | 每日运行本地时间 `HH:MM`。 |
+| `idleMinutes` | `15` | 空闲多少分钟后触发空闲运行；`0` 关闭空闲触发。 |
+| `hitRetentionDays` | `180` | 超过该天数的命中行会被裁剪。 |
+| `vacuumEveryDays` | `7` | 两次 VACUUM 间隔天数；`0` = 每次运行都 VACUUM。 |
+| `llmMaxCalls` | `20` | 单次语义段的模型调用硬上限。 |
+| `llmMaxTokens` | `60000` | 这些调用的近似 token 预算。 |
+| `semantic.enabled` | `true` | `false` 时只运行机械段。 |
+| `semantic.batchSize` | `10` | 每个合并批次考察的活跃记忆数。 |
+| `semantic.maxRows` | `500` | 每次运行判重任务考察的活跃记忆上限。 |
+| `semantic.maxMerges` | `10` | 单次运行最多应用的合并对数。 |
+| `semantic.mergeThreshold` | `0.9` | 余弦相似度达到该值的记忆对才会交给模型判断。 |
+| `semantic.summaryMaxChars` | `2000` | 概览超过该长度时触发摘要重写。 |
+
+已在运行的梦境会被跳过（数据库级锁 + 内存标记），所以定时、空闲与手动点击不会重叠。
+
+## `project`
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `enabled` | `true` | 项目知识索引总开关。 |
+| `maxFiles` | `500` | 一次刷新最多读取的文件数；其余截断并报告。 |
+| `maxFileBytes` | `524288` | 超过该大小的文件跳过。 |
+| `gitignore` | `true` | 是否遵循根 `.gitignore`。解析器是刻意做小的子集：空行、`#` 注释、以 `/` 锚定的模式、以 `/` 结尾的目录规则、单段内的 `*`。不支持 `!` 取反与 `**`，这类行会被忽略而不是误用。 |
+| `ignoreDirs` | `.git`、`node_modules`、`.next`、`.cache`、`coverage`、`__pycache__`、`.venv`、`tmp`、`temp` | 永不进入的目录名。构建产物目录（`dist`、`build`、`out`、`vendor`）默认**不**跳过；需要时加入这里或 `.gitignore`。 |
+| `projectMaxTokens` | `600` | 注入的 `<project-context>` 区块 token 预算。 |
+| `refreshMinutes` | `30` | 已注册根目录两次自动后台刷新之间的最小分钟数。 |
+| `docNames` | `AGENTS.md`、`CLAUDE.md`、`README.md` | 注入区块中引用开头的文档文件。 |
+
+索引为每个被索引文件保存一条 `project_index` 记忆（路径、标题、大小/mtime），因此检索能找到它，注入
+区块也能指向真实文件。项目根目录由 agent 的会话工作目录注册。
+
+## 设置页覆盖值
+
+以下点路径可以在 **设置 → 记忆** 中持久化，并在重载后生效：
+
+- `injection.enabled`、`injection.l1MaxItems`、`injection.l1MaxTokens`
+- `retrieval.topK`、`retrieval.candidateLimit`、`retrieval.decayHalfLifeDays`
+- `project.enabled`、`project.refreshMinutes`
+- `dream.enabled`、`dream.idleMinutes`、`dream.dailyAt`
+
+其余字段在 UI 中只读，必须修改插件配置行。provider URL、key 引用与 secret 永远不会被设置页显示或
+持久化。
+
+## 凭据与环境
+
+- `apiKeyRef` 指向 DSH credential store 中的条目（`ctx.get('credentials').get(ref)`）；值在每次请求时
+  解析，只放进 HTTP `Authorization` 头。插件本身不读取环境变量中的 provider key。
+- `DSH_HOME` 决定 DSH 数据的默认根；记忆目录默认 `<DSH_HOME>/memory-pro`。显式 `dataDir` 优先。
+- 无遥测、无外部配置服务：只有本地文件与你配置的 provider。
+
+## 权限
+
+- 插件注册的是普通 DSH 工具；agent 能否调用由宿主的工具权限决定，插件不会放宽该策略。
+- 在工具权限之上，`vault_reveal`、`vault_delete`、`vault_export` **每次**调用都请求 DSH 审批服务；
+  服务缺失、拒绝或调用被取消都 fail closed。这与用户的权限预设无关。
+- `vault_use` 还要求目标 host 在条目由用户维护的 allowlist 中。模型创建与自动入库的条目从空
+  allowlist 开始，拒绝所有 host。
+- 设置页/记忆页上的操作是用户操作：不弹审批，并以 `actor='ui'` 写入审计。
+
+## 校验与失败行为
+
+- 插件加载时校验配置；不支持的枚举值或越界值会被拒绝，而不是静默改写。
+- provider 问题永远不会让插件加载失败：embedding、rerank、抽取都是惰性创建、调用时降级，并通过
+  `memory_stats`、`memory_search` diagnostics 与健康页报告。
+- 被更新 schema 版本写过的数据库会被拒绝，而不是向下迁移。

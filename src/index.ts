@@ -1838,6 +1838,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   })
 
   registerMemoryTools(ctx, db, {
+    dataDir,
     search: { search },
     providers: {
       embeddingConfigured: isEmbeddingConfigured(config),

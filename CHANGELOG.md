@@ -1,0 +1,112 @@
+# Changelog
+
+All notable changes to `dsh-memory-pro` are documented in this file.
+
+The project follows [Semantic Versioning](https://semver.org/) and
+[Conventional Commits](https://www.conventionalcommits.org/).
+
+## 0.1.0 — 2026-11-05
+
+First functional milestone: a complete local memory system for DeepSeek Harness (M0–M6 plus Web UI,
+import/export and release preparation).
+
+### Added
+
+**Storage and retrieval (M0–M1)**
+
+- SQLite store via `node:sqlite` with WAL, a 5 s busy timeout and schema migrations up to v6.
+- `memory_save`, `memory_get`, `memory_delete`, `memory_pin`, `memory_unpin`, `memory_search`,
+  `memory_stats`.
+- FTS5 search with CJK bigram tokenization, vector search over stored embeddings, RRF fusion,
+  decay/importance/MMR post-processing, optional provider rerank, and keyword-only degradation when a
+  model provider is missing or failing.
+
+**Injection (M2)**
+
+- Automatic L1 memory block prepended to a user message inside
+  `<memory-context trust="untrusted">`, with a token/item budget.
+- A static usage section in the system prompt that marks memory and project blocks as reference data.
+- Project-scope memories for registered workspaces, global-only memories for subagents by default.
+
+**Extraction (M3)**
+
+- Turn-stopping collection with a debounce queue; dedicated provider/model route or the active
+  session model.
+- Admission thresholds, embedding-based similarity, model-assisted dedupe with a similarity fallback,
+  merge and supersede with provenance.
+- Secret redaction before storage; credentials are moved to the vault first when it is enabled.
+
+**Tiers and dream (M4)**
+
+- L1/L2/L3 state machine with hit recording, promotion, demotion, revival and forgetting; pinned
+  memories are exempt.
+- Dream scheduler (daily, idle, manual) with a mechanical phase and a budgeted semantic phase
+  (dedupe merge, supersede, summary rewrite, project re-index) and a stored run report.
+
+**Project knowledge index (M5)**
+
+- Bounded incremental scan of text/code files with a `.gitignore` subset and configurable ignore
+  directories.
+- `project_index` memories per file, a `<project-context trust="untrusted">` block, automatic
+  background refresh and `/memory project`.
+
+**Encrypted vault (M6)**
+
+- AES-256-GCM entry encryption under a random master key; key wrapping by
+  `HKDF-SHA256(R || scrypt(passphrase))` with machine binding, DPAPI/Keychain/`secret-tool` protectors
+  and a passphrase fallback.
+- `vault_add`, `vault_list`, `vault_rotate`, `vault_use`, `vault_reveal`, `vault_delete`,
+  `vault_export`, `vault_import`.
+- `{{vault:<id>}}` placeholders that never expand in prompts, HTTP(S)-only `vault_use` with a
+  user-authoritative host allowlist, bounded request/response and redacted output.
+- Per-call DSH approval for reveal, delete and export; audit rows for every vault action.
+- Automatic credential capture before extraction, with redaction fallback when the vault is
+  unavailable.
+
+**Web UI**
+
+- Settings section: read-only provider/vault summary plus a whitelisted editable subset.
+- Memory panel with Memories, Tiers, Vault and Dream & health tabs.
+- Remote namespace `memory` covering settings, memory browsing, tier board, vault maintenance and
+  dream control.
+
+**Import/export (T18)**
+
+- `memory_export` writes the store to a JSON file (atomic temp+rename, `0600` where supported) and
+  returns only the path and counts; optional whole-document passphrase encryption using scrypt +
+  AES-256-GCM.
+- `memory_import` with `merge` (upsert by id, file wins, `updatedAt` keeps the newer value) and
+  `replace` (clears memories, links and hits; the vault is preserved) strategies, strict document
+  validation and a 50 MiB limit.
+- Optional passphrase-encrypted `vault.secretsCipher` blob (reusing `exportVault`) so vault entries can
+  follow a backup to another machine.
+- UI `exportBackup` / `importBackup` Remote methods for the backup page planned for a later release.
+- Embeddings, hit history, audit rows and dream runs are deliberately not exported; imported rows are
+  re-embedded and FTS is rebuilt after an import.
+
+**Documentation and release**
+
+- English README plus a complete Chinese translation, installation/configuration/security guides in
+  both languages, this changelog, a contributing guide and a GitHub Actions CI workflow.
+- MIT license.
+
+### Security model
+
+- Injected memory and project content is untrusted reference data; stored text is escaped so it
+  cannot forge the wrapper markers.
+- Vault entries are unreadable without both the machine-bound key file and the passphrase; losing
+  either makes them unrecoverable, while ordinary memories are unaffected.
+- Vault secrets are encrypted at rest, never logged, never returned by list/search tools, and only
+  leave the plugin through `vault_reveal` (per-call approval) or an encrypted export/`vault_use`.
+- `vault_use` is HTTP(S)-only, allowlist-bound, redirect-free, time- and size-bounded, and returns a
+  redacted excerpt.
+- No telemetry; no network request at load; provider credentials resolve from the DSH credential store
+  at call time.
+
+### Known limitations
+
+- No automated browser/E2E test: the Web UI must be verified in DSH Web after installation.
+- The Web UI ships without a dedicated import/export page and without a project-management page; the
+  backup Remote methods are available for a later UI iteration.
+- Symbol-level code intelligence is out of scope; pair the plugin with a codebase-memory MCP server.
+- The optional LanceDB cold-pool vector index (M8) is not part of this release.

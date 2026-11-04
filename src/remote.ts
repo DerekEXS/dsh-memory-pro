@@ -27,6 +27,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { PluginConfig } from './config.ts'
 import type { DreamStats } from './dream/mechanical.ts'
+import {
+  ExportError,
+  exportJson,
+  importJson,
+  type ExportSeams,
+  type ImportResult,
+} from './export.ts'
 import { recordAudit, type AuditEntry } from './store/audit.ts'
 import { DB_FILE_NAME, resolveDataDir } from './store/db.ts'
 import { buildFtsMatch, searchFts } from './store/fts.ts'
@@ -54,7 +61,8 @@ import { pinMemory, unpinMemory } from './tiers.ts'
 import { nowMs } from './util/time.ts'
 import { redactSecrets } from './util/redact.ts'
 import { assertEntrySize, VaultError } from './vault/keyguard.ts'
-import { newVaultId, removeVaultEntry, vaultEntryAad } from './vault/use.ts'
+import { newVaultId, removeVaultEntry, vaultEntryAad, type VaultRuntime } from './vault/use.ts'
+import type { ScryptParams } from './vault/crypto.ts'
 import { makePlaceholder } from './vault/placeholders.ts'
 
 /** Remote failure codes owned by this plugin, merged into the shared map. */
@@ -321,6 +329,31 @@ export interface RemoteDeps {
   vaultSession?: VaultSession
   /** Dream scheduler control (Task 17); omitted means manual runs are unavailable. */
   scheduler?: DreamSchedulerLike
+  /** Test-only scrypt cost override for encrypted backup export/import. */
+  scrypt?: Pick<ScryptParams, 'N' | 'r' | 'p'>
+}
+
+/** Counts carried by one UI backup export. */
+export interface BackupCounts {
+  memories: number
+  links: number
+  vaultEntries: number
+}
+
+/** One complete backup document as the UI receives it (text is not secret-redacted memory text). */
+export interface BackupExportResult {
+  ok: boolean
+  /** The serialized document, or its encryption envelope; ready for download. */
+  text: string
+  bytes: number
+  counts: BackupCounts
+  /** Whether the whole document is encrypted (vault secrets are encrypted separately). */
+  encrypted: boolean
+}
+
+/** How one UI backup import changed the store. */
+export interface BackupImportResult extends ImportResult {
+  ok: boolean
 }
 
 /** One list row; the detail view adds `l2`, provenance and hits. */
@@ -566,6 +599,8 @@ export const REMOTE_METHOD_NAMES = [
   'vaultSetAllowlist',
   'vaultRemove',
   'vaultAudit',
+  'exportBackup',
+  'importBackup',
   'dreamRun',
   'dreamHistory',
   'health',
@@ -1705,6 +1740,57 @@ export class MemoryRemote extends TypertRemoteService {
     return session
   }
 
+  /**
+   * Adapt the UI vault session to the runtime shape import/export expects.
+   *
+   * The session is the same object `vault_*` and automatic capture use, so a
+   * backup export sees the same unlocked key a `vault_add` would. No key material
+   * is copied here.
+   */
+  private backupSeams(): ExportSeams {
+    const session = this.deps.vaultSession
+    const runtime: VaultRuntime | undefined =
+      session === undefined
+        ? undefined
+        : {
+            cfg: { maxEntryBytes: this.deps.config.vault.maxEntryBytes ?? 65536 },
+            dataDir: resolveDataDir(this.deps.config.dataDir),
+            isUnlocked: () => session.isUnlocked(),
+            lock: () => session.lock(),
+            sealEntry: (secret: string, aad: Buffer) => session.sealEntry(secret, aad),
+            openEntry: (blob, aad) => session.openEntry(blob, aad),
+            fingerprint: (secret: string) => {
+              const value = typeof session.fingerprint === 'function' ? session.fingerprint(secret) : null
+              return typeof value === 'string' ? value : ''
+            },
+          }
+    return {
+      ...(runtime === undefined ? {} : { vault: runtime }),
+      ...(this.deps.scrypt === undefined ? {} : { scrypt: this.deps.scrypt }),
+    }
+  }
+
+  /** Map one import/export failure to the stable Remote code the UI renders. */
+  private backupFailure(error: unknown): RemoteError {
+    if (error instanceof ExportError) {
+      switch (error.code) {
+        case 'vault-locked':
+          return new RemoteError('vault-locked', 'the vault is locked', {})
+        case 'vault-passphrase-required':
+          return invalidInput('passphrase', 'is required to export vault secrets')
+        case 'wrong-passphrase':
+          return invalidInput('passphrase', 'does not open this document')
+        case 'unsupported-version':
+          return invalidInput('text', 'was written by an unsupported export version')
+        case 'corrupt-payload':
+        case 'invalid-document':
+          return invalidInput('text', 'is not a valid dsh-memory-pro export')
+      }
+    }
+    if (error instanceof VaultError) return vaultFailure(error)
+    throw error
+  }
+
   /** One tier column of the board. */
   private tierColumn(tier: number, perTier: number): TierBoardItem[] {
     const rows = this.deps.db
@@ -2218,6 +2304,121 @@ export class MemoryRemote extends TypertRemoteService {
       }
     })
     return { items }
+  }
+
+  /**
+   * Export the store as one downloadable backup document (Task 18).
+   *
+   * The document carries memory text, which is the point of a backup, so the
+   * page must treat the returned text as user data: it is shown to the user for
+   * download, never in a model context. A vault entry's secret is included only
+   * with `includeVault: true`, a passphrase and an unlocked vault, and even then
+   * only inside the passphrase-encrypted `vault.secretsCipher` blob produced by
+   * `exportVault`. Metadata (labels, allowlists, timestamps) is always included.
+   *
+   * @param input `{ passphrase?, includeVault? }`.
+   * @param signal Caller cancellation.
+   * @returns The document text and counts; never a plaintext secret.
+   */
+  async exportBackup(input: unknown, signal?: AbortSignal): Promise<BackupExportResult> {
+    throwIfAborted(signal)
+    const record = input === undefined ? {} : recordOf(input, 'input')
+    const passphrase =
+      record.passphrase === undefined ? undefined : requiredPassphrase(record.passphrase)
+    const includeVault = record.includeVault
+    if (includeVault !== undefined && typeof includeVault !== 'boolean') {
+      throw invalidInput('includeVault', 'must be a boolean')
+    }
+    if (includeVault === true) this.requireVault()
+    let exported
+    try {
+      exported = await exportJson(
+        this.deps.db,
+        {
+          ...(passphrase === undefined ? {} : { passphrase }),
+          ...(includeVault === undefined ? {} : { includeVault }),
+        },
+        this.backupSeams(),
+      )
+    } catch (error) {
+      throw this.backupFailure(error)
+    }
+    this.audit({
+      actor: 'ui',
+      action: 'memory_export',
+      detail: {
+        memories: exported.memories,
+        links: exported.links,
+        vaultEntries: exported.vaultEntries,
+        encrypted: exported.encrypted,
+        includeVault: includeVault === true,
+      },
+    })
+    return {
+      ok: true,
+      text: exported.text,
+      bytes: exported.bytes,
+      counts: {
+        memories: exported.memories,
+        links: exported.links,
+        vaultEntries: exported.vaultEntries,
+      },
+      encrypted: exported.encrypted,
+    }
+  }
+
+  /**
+   * Restore a backup produced by {@link exportBackup} (Task 18).
+   *
+   * The document is validated before anything is written. `merge` upserts by id
+   * and leaves unrelated local rows alone; `replace` clears memories, links and
+   * hits but never the vault table. A `secretsCipher` is imported through
+   * `importVault` and therefore needs an unlocked vault; importing a backup that
+   * carries no vault secrets works while the vault is locked.
+   *
+   * @param input `{ text, passphrase?, strategy? }`.
+   * @param signal Caller cancellation.
+   * @returns How many memories, links and vault entries changed.
+   */
+  async importBackup(input: unknown, signal?: AbortSignal): Promise<BackupImportResult> {
+    throwIfAborted(signal)
+    const record = recordOf(input, 'input')
+    if (typeof record.text !== 'string' || record.text === '') {
+      throw invalidInput('text', 'must be a non-empty string')
+    }
+    const passphrase =
+      record.passphrase === undefined ? undefined : requiredPassphrase(record.passphrase)
+    const strategyValue = record.strategy === undefined ? 'merge' : record.strategy
+    if (strategyValue !== 'merge' && strategyValue !== 'replace') {
+      throw invalidInput('strategy', 'must be merge or replace')
+    }
+    let imported: ImportResult
+    try {
+      imported = await importJson(
+        this.deps.db,
+        record.text,
+        {
+          strategy: strategyValue,
+          ...(passphrase === undefined ? {} : { passphrase }),
+        },
+        this.backupSeams(),
+      )
+    } catch (error) {
+      throw this.backupFailure(error)
+    }
+    this.audit({
+      actor: 'ui',
+      action: 'memory_import',
+      detail: {
+        strategy: strategyValue,
+        imported: imported.imported,
+        updated: imported.updated,
+        skipped: imported.skipped,
+        links: imported.links,
+        vaultImported: imported.vaultImported,
+      },
+    })
+    return { ok: true, ...imported }
   }
 
   /**

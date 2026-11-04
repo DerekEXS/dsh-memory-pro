@@ -126,7 +126,9 @@ test('save three memories, search one, record hits and report stats', async () =
 
     assert.deepEqual([...harness.registered.keys()].sort(), [
       'memory_delete',
+      'memory_export',
       'memory_get',
+      'memory_import',
       'memory_pin',
       'memory_save',
       'memory_search',

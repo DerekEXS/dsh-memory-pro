@@ -1,6 +1,19 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, JsonSchemaNode } from '@deepseek-ai/dsh-tools'
 import type { DatabaseSync } from 'node:sqlite'
+import { randomBytes } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import type { SearchInput, SearchOutput } from './retrieval/pipeline.ts'
 import {
   MEMORY_KINDS,
@@ -13,6 +26,14 @@ import {
   type MemoryScope,
   type SaveMemoryInput,
 } from './store/memories.ts'
+import { resolveDataDir } from './store/db.ts'
+import {
+  ExportError,
+  MAX_IMPORT_BYTES,
+  exportJson,
+  importJson,
+  type ExportSeams,
+} from './export.ts'
 import { pinMemory, unpinMemory } from './tiers.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets } from './util/redact.ts'
@@ -315,6 +336,12 @@ export interface MemoryToolsOptions {
   providers?: MemoryToolProviders
   /** Vault collaborators; omitted means the vault tools are not registered. */
   vault?: VaultToolsOptions
+  /**
+   * Directory that holds `memory.db`. `memory_export` writes its default file
+   * under `<dataDir>/exports` and resolves relative paths against it; omitted
+   * falls back to the configured store location.
+   */
+  dataDir?: string
 }
 
 /** A fixed approval service or a resolver read at every call. */
@@ -599,6 +626,243 @@ function publicMemory(row: MemoryRow): Record<string, unknown> {
 function text(value: unknown): Array<{ type: 'text'; text: string }> {
   const rendered = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
   return [{ type: 'text', text: rendered ?? String(value ?? '') }]
+}
+
+// ---------------------------------------------------------------------------
+// Import/export tools (T18)
+// ---------------------------------------------------------------------------
+
+/** Largest file path the data tools accept, in characters. */
+const MAX_DATA_PATH_CHARS = 1024
+
+/** In-band failure shape shared by `memory_export` and `memory_import`. */
+interface DataToolFailure {
+  ok: false
+  error: string
+  message: string
+}
+
+function dataFailure(error: string, message: string): DataToolFailure {
+  return { ok: false, error, message }
+}
+
+/**
+ * Object-rooted output schema of one data tool: a success object or an
+ * `{ok:false, error, message}` failure. A failure is data, never a throw, so a
+ * model can react to `vault-locked` or `wrong-passphrase` without a retry loop.
+ */
+function dataToolOutput(
+  properties: Record<string, JsonSchemaNode>,
+  required: readonly string[],
+): JsonSchemaNode {
+  return {
+    oneOf: [
+      {
+        type: 'object',
+        properties: { ok: { type: 'boolean', enum: [true] }, ...properties },
+        required: ['ok', ...required],
+        additionalProperties: false,
+      },
+      {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean', enum: [false] },
+          error: { type: 'string', description: 'Machine-readable failure code.' },
+          message: { type: 'string', description: 'Human-readable failure summary.' },
+        },
+        required: ['ok', 'error', 'message'],
+        additionalProperties: false,
+      },
+    ],
+  }
+}
+
+const MEMORY_EXPORT_PARAMETERS = {
+  type: 'object',
+  properties: {
+    path: {
+      type: 'string',
+      description:
+        'Destination file. Absolute paths are used as given; a relative path is resolved inside the data directory. Defaults to <dataDir>/exports/memory-<timestamp>.json.',
+    },
+    passphrase: {
+      type: 'string',
+      description:
+        'Protects the export. Required to include vault secrets; without vault secrets it encrypts the whole document.',
+    },
+    includeVault: {
+      type: 'boolean',
+      description:
+        'Also export vault secrets, encrypted with passphrase (requires an unlocked vault). Vault entry metadata is always exported; ciphertext, nonces, tags, fingerprints and plaintext secrets never are.',
+    },
+  },
+  required: [],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
+const MEMORY_EXPORT_OUTPUT = dataToolOutput(
+  {
+    path: { type: 'string', description: 'Absolute path the document was written to.' },
+    bytes: { type: 'integer', description: 'Size of the written document in bytes.' },
+    memories: { type: 'integer' },
+    links: { type: 'integer' },
+    vaultEntries: { type: 'integer' },
+    encrypted: {
+      type: 'boolean',
+      description: 'Whether the whole document is encrypted (vault secrets are encrypted separately).',
+    },
+  },
+  ['path', 'bytes', 'memories', 'links', 'vaultEntries', 'encrypted'],
+)
+
+const MEMORY_IMPORT_PARAMETERS = {
+  type: 'object',
+  properties: {
+    path: {
+      type: 'string',
+      description:
+        'Document to import. Absolute paths are used as given; a relative path is resolved inside the data directory.',
+    },
+    passphrase: {
+      type: 'string',
+      description:
+        'Passphrase of an encrypted document or of the encrypted vault secrets blob inside it.',
+    },
+    strategy: {
+      type: 'string',
+      enum: ['merge', 'replace'],
+      description:
+        'merge (default) upserts by id and keeps unrelated local rows; replace first clears memories, links and hits, but never the vault.',
+    },
+  },
+  required: ['path'],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
+const MEMORY_IMPORT_OUTPUT = dataToolOutput(
+  {
+    imported: { type: 'integer', description: 'New memories inserted.' },
+    updated: { type: 'integer', description: 'Existing memories rewritten from the file.' },
+    skipped: { type: 'integer', description: 'Rows already identical to the file.' },
+    links: { type: 'integer', description: 'Links inserted.' },
+    vaultImported: { type: 'integer', description: 'Vault entries restored from the secrets blob.' },
+  },
+  ['imported', 'updated', 'skipped', 'links', 'vaultImported'],
+)
+
+/**
+ * Resolve one tool-supplied path.
+ *
+ * A `~` prefix expands to the user's home directory, an absolute path is used
+ * as-is and a relative path is resolved inside the data directory (never the
+ * process working directory, which the model does not control).
+ */
+function resolveDataPath(dataDir: string, requested: string): string {
+  const trimmed = requested.trim()
+  if (trimmed === '') throw new Error('argument "path" must be a non-empty string')
+  if (trimmed.length > MAX_DATA_PATH_CHARS) throw new Error('argument "path" is too long')
+  if (trimmed === '~') return homedir()
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(homedir(), trimmed.slice(2))
+  }
+  return isAbsolute(trimmed) ? resolve(trimmed) : resolve(dataDir, trimmed)
+}
+
+/** Default export path: `<dataDir>/exports/memory-<ISO timestamp>.json`. */
+function defaultExportPath(dataDir: string): string {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  let candidate = join(dataDir, 'exports', `memory-${stamp}.json`)
+  for (let index = 1; existsSync(candidate); index += 1) {
+    candidate = join(dataDir, 'exports', `memory-${stamp}-${index}.json`)
+  }
+  return candidate
+}
+
+/**
+ * Write one file atomically: a 0600 temp file in the destination directory is
+ * renamed over the target, so a reader never sees a half-written backup.
+ *
+ * The mode is best effort: POSIX honours it, while Windows only models the
+ * read-only bit. The file still lives under the user's data directory.
+ */
+function writeFileAtomic(path: string, content: string): void {
+  const dir = dirname(path)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const temp = join(dir, `.${basename(path)}.${randomBytes(6).toString('hex')}.tmp`)
+  let created = false
+  try {
+    writeFileSync(temp, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    created = true
+    try {
+      chmodSync(temp, 0o600)
+    } catch {
+      // Windows has no POSIX permission bits; the write is still owner-only.
+    }
+    renameSync(temp, path)
+  } catch (error) {
+    if (created) {
+      try {
+        unlinkSync(temp)
+      } catch {
+        // The temp file may already be gone; the original failure is reported.
+      }
+    }
+    throw error
+  }
+}
+
+/** Map any export failure to the tool's stable error code. */
+function exportFailure(error: unknown): DataToolFailure {
+  if (error instanceof ExportError) {
+    if (error.code === 'vault-locked' || error.code === 'wrong-passphrase') {
+      return dataFailure(error.code, error.message)
+    }
+    return dataFailure('export-failed', error.message)
+  }
+  if (error instanceof VaultExportError) {
+    return dataFailure(
+      error.code === 'wrong-export-passphrase' ? 'wrong-passphrase' : 'export-failed',
+      'the vault export failed',
+    )
+  }
+  if (error instanceof VaultError) {
+    return dataFailure(error.code === 'locked' ? 'vault-locked' : 'export-failed', 'the vault is unavailable')
+  }
+  return dataFailure('export-failed', 'the memory export failed')
+}
+
+/** Map any import failure to the tool's stable error code. */
+function importFailure(error: unknown): DataToolFailure {
+  if (error instanceof ExportError) {
+    switch (error.code) {
+      case 'vault-locked':
+      case 'wrong-passphrase':
+      case 'invalid-document':
+      case 'unsupported-version':
+        return dataFailure(error.code, error.message)
+      default:
+        return dataFailure('invalid-document', error.message)
+    }
+  }
+  if (error instanceof VaultExportError) {
+    return error.code === 'wrong-export-passphrase'
+      ? dataFailure('wrong-passphrase', 'the vault secrets passphrase is wrong')
+      : dataFailure('invalid-document', 'the vault secrets blob is invalid')
+  }
+  if (error instanceof VaultError) {
+    return dataFailure(error.code === 'locked' ? 'vault-locked' : 'import-failed', 'the vault is unavailable')
+  }
+  return dataFailure('import-failed', 'the memory import failed')
+}
+
+/** Vault seams of one export/import call; omitted when the vault is disabled. */
+function vaultSeamsOf(options: MemoryToolsOptions): ExportSeams {
+  const vault = options.vault
+  if (vault?.runtime === null || vault?.runtime === undefined) return {}
+  return {
+    vault: vault.runtime,
+    ...(vault.scrypt === undefined ? {} : { scrypt: vault.scrypt }),
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1282,6 +1546,7 @@ export function createMemoryTools(
   db: DatabaseSync,
   options: MemoryToolsOptions = {},
 ): ToolDefinition[] {
+  const dataDir = options.dataDir ?? resolveDataDir('')
   const tools: ToolDefinition[] = [
     {
       name: 'memory_save',
@@ -1411,6 +1676,121 @@ export function createMemoryTools(
           degraded: !embeddingConfigured || !rerankConfigured,
           embeddingConfigured,
           rerankConfigured,
+        }
+      },
+    },
+    {
+      name: 'memory_export',
+      description:
+        'Write the long-term memory store to one JSON file and return its path and counts, never its content. The export can contain sensitive memory text: protect it with passphrase before moving it off this machine. Vault entry metadata is always exported; vault secrets are included only with includeVault + passphrase + an unlocked vault, and even then only as a passphrase-encrypted blob. Ciphertext, nonces, tags, fingerprints and plaintext secrets are never exported.',
+      parameters: MEMORY_EXPORT_PARAMETERS,
+      output: {
+        schema: MEMORY_EXPORT_OUTPUT,
+        render: (_args, value) => {
+          const result = value as { ok: boolean; error?: string; path?: string; memories?: number }
+          return text(
+            result.ok
+              ? `Exported ${result.memories} memories to ${result.path}`
+              : `Memory export failed (${result.error})`,
+          )
+        },
+      },
+      async execute(args: unknown): Promise<unknown> {
+        try {
+          const record = args === undefined ? {} : requireRecord(args)
+          const requested = optionalString(record, 'path')
+          const passphrase = optionalString(record, 'passphrase')
+          const includeVault = record.includeVault
+          if (includeVault !== undefined && typeof includeVault !== 'boolean') {
+            throw new Error('argument "includeVault" must be a boolean')
+          }
+          const target =
+            requested === undefined ? defaultExportPath(dataDir) : resolveDataPath(dataDir, requested)
+          const exported = await exportJson(
+            db,
+            {
+              ...(passphrase === undefined ? {} : { passphrase }),
+              ...(includeVault === undefined ? {} : { includeVault }),
+              now: nowMs(),
+            },
+            vaultSeamsOf(options),
+          )
+          writeFileAtomic(target, exported.text)
+          return {
+            ok: true,
+            path: target,
+            bytes: exported.bytes,
+            memories: exported.memories,
+            links: exported.links,
+            vaultEntries: exported.vaultEntries,
+            encrypted: exported.encrypted,
+          }
+        } catch (error) {
+          return exportFailure(error)
+        }
+      },
+    },
+    {
+      name: 'memory_import',
+      description:
+        'Import a JSON document written by memory_export (or the UI backup). merge upserts by id and leaves unrelated local memories alone; replace first clears memories, links and hits but never the vault. A whole-document encryption envelope is opened automatically with passphrase, and vault secrets are restored from their encrypted blob when the vault is unlocked. Hit history, audit rows and dream runs are not part of the document.',
+      parameters: MEMORY_IMPORT_PARAMETERS,
+      output: {
+        schema: MEMORY_IMPORT_OUTPUT,
+        render: (_args, value) => {
+          const result = value as {
+            ok: boolean
+            error?: string
+            imported?: number
+            updated?: number
+          }
+          return text(
+            result.ok
+              ? `Imported ${result.imported} memories (${result.updated} updated)`
+              : `Memory import failed (${result.error})`,
+          )
+        },
+      },
+      async execute(args: unknown): Promise<unknown> {
+        try {
+          const record = requireRecord(args)
+          const requested = requireString(record, 'path')
+          const passphrase = optionalString(record, 'passphrase')
+          const strategyValue = record.strategy
+          if (strategyValue !== undefined && strategyValue !== 'merge' && strategyValue !== 'replace') {
+            throw new Error('argument "strategy" must be "merge" or "replace"')
+          }
+          const strategy: 'merge' | 'replace' = strategyValue === 'replace' ? 'replace' : 'merge'
+          const source = resolveDataPath(dataDir, requested)
+          let info
+          try {
+            info = statSync(source)
+          } catch {
+            return dataFailure('import-failed', 'the import file does not exist')
+          }
+          if (!info.isFile()) {
+            return dataFailure('import-failed', 'the import path is not a regular file')
+          }
+          if (info.size > MAX_IMPORT_BYTES) {
+            return dataFailure(
+              'import-failed',
+              `the import file exceeds the ${Math.floor(MAX_IMPORT_BYTES / (1024 * 1024))} MiB limit`,
+            )
+          }
+          const content = readFileSync(source, 'utf8')
+          const imported = await importJson(
+            db,
+            content,
+            {
+              strategy,
+              ...(passphrase === undefined ? {} : { passphrase }),
+              now: nowMs(),
+            },
+            vaultSeamsOf(options),
+          )
+          return { ok: true, ...imported }
+        } catch (error) {
+          return importFailure(error)
         }
       },
     },
