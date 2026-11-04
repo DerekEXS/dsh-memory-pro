@@ -271,6 +271,7 @@ test('apply registers all memory tools against a real database', async () => {
       'memory_get',
       'memory_import',
       'memory_pin',
+      'memory_reindex',
       'memory_save',
       'memory_search',
       'memory_stats',

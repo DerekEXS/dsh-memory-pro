@@ -13,14 +13,17 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { SearchInput, SearchOutput } from './retrieval/pipeline.ts'
+import { encodeVector } from './retrieval/vectors.ts'
+import type { Embedder } from './model/embedding.ts'
 import {
   MEMORY_KINDS,
   MEMORY_SCOPES,
   deleteMemory,
   getMemory,
   saveMemory,
+  setMemoryVector,
   type MemoryKind,
   type MemoryRow,
   type MemoryScope,
@@ -342,6 +345,12 @@ export interface MemoryToolsOptions {
    * falls back to the configured store location.
    */
   dataDir?: string
+  /**
+   * Lazy embedder used by `memory_reindex`. Omitted, `null`, or a thrown
+   * construction error makes the tool report `degraded: true` instead of
+   * failing: keyword retrieval stays usable without an embedding provider.
+   */
+  embedder?: () => Embedder | null
 }
 
 /** A fixed approval service or a resolver read at every call. */
@@ -683,7 +692,7 @@ const MEMORY_EXPORT_PARAMETERS = {
     path: {
       type: 'string',
       description:
-        'Destination file. Absolute paths are used as given; a relative path is resolved inside the data directory. Defaults to <dataDir>/exports/memory-<timestamp>.json.',
+        'Destination file, relative to <dataDir>/exports. Absolute paths, ~ and .. escapes are refused with path-not-allowed. Defaults to <dataDir>/exports/memory-<timestamp>.json.',
     },
     passphrase: {
       type: 'string',
@@ -711,8 +720,13 @@ const MEMORY_EXPORT_OUTPUT = dataToolOutput(
       type: 'boolean',
       description: 'Whether the whole document is encrypted (vault secrets are encrypted separately).',
     },
+    warnings: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Value-free notes about content truncated to fit the import limits.',
+    },
   },
-  ['path', 'bytes', 'memories', 'links', 'vaultEntries', 'encrypted'],
+  ['path', 'bytes', 'memories', 'links', 'vaultEntries', 'encrypted', 'warnings'],
 )
 
 const MEMORY_IMPORT_PARAMETERS = {
@@ -746,8 +760,14 @@ const MEMORY_IMPORT_OUTPUT = dataToolOutput(
     skipped: { type: 'integer', description: 'Rows already identical to the file.' },
     links: { type: 'integer', description: 'Links inserted.' },
     vaultImported: { type: 'integer', description: 'Vault entries restored from the secrets blob.' },
+    warnings: {
+      type: 'array',
+      items: { type: 'string' },
+      description:
+        'Value-free notes about work that did not happen (for example vault secrets skipped because the vault is locked).',
+    },
   },
-  ['imported', 'updated', 'skipped', 'links', 'vaultImported'],
+  ['imported', 'updated', 'skipped', 'links', 'vaultImported', 'warnings'],
 )
 
 /**
@@ -755,7 +775,9 @@ const MEMORY_IMPORT_OUTPUT = dataToolOutput(
  *
  * A `~` prefix expands to the user's home directory, an absolute path is used
  * as-is and a relative path is resolved inside the data directory (never the
- * process working directory, which the model does not control).
+ * process working directory, which the model does not control). This is the
+ * read-path rule of `memory_import`; the write path of `memory_export` is
+ * stricter (see {@link exportPathOf}).
  */
 function resolveDataPath(dataDir: string, requested: string): string {
   const trimmed = requested.trim()
@@ -766,6 +788,51 @@ function resolveDataPath(dataDir: string, requested: string): string {
     return join(homedir(), trimmed.slice(2))
   }
   return isAbsolute(trimmed) ? resolve(trimmed) : resolve(dataDir, trimmed)
+}
+
+/** Thrown when an export destination escapes `<dataDir>/exports` (R18a). */
+class ExportPathError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ExportPathError'
+  }
+}
+
+/** Whether `target` is `directory` itself or one of its descendants. */
+function isInsideDirectory(directory: string, target: string): boolean {
+  const caseFold = (value: string): string =>
+    process.platform === 'win32' ? value.toLowerCase() : value
+  const root = caseFold(directory)
+  const candidate = caseFold(target)
+  return candidate === root || candidate.startsWith(`${root}${sep}`)
+}
+
+/**
+ * Resolve one `memory_export` destination inside `<dataDir>/exports`.
+ *
+ * R18a: the model may name a file, never a location. Absolute paths, `~`
+ * expansion and any `..` escape are refused, so one tool call can never
+ * overwrite `memory.db`, `vault-key.json` or an arbitrary user file. The
+ * default path uses the same directory.
+ *
+ * @param dataDir Resolved plugin data directory.
+ * @param requested Model-supplied path.
+ * @returns An absolute path guaranteed to be inside `<dataDir>/exports`.
+ * @throws {ExportPathError} when the path is empty, absolute or escapes.
+ */
+function exportPathOf(dataDir: string, requested: string): string {
+  const trimmed = requested.trim()
+  if (trimmed === '') throw new ExportPathError('the export path must not be empty')
+  if (trimmed.length > MAX_DATA_PATH_CHARS) throw new ExportPathError('the export path is too long')
+  if (trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\') || isAbsolute(trimmed)) {
+    throw new ExportPathError('the export path must be a relative path inside <dataDir>/exports')
+  }
+  const directory = resolve(dataDir, 'exports')
+  const target = resolve(directory, trimmed)
+  if (target === directory || !isInsideDirectory(directory, target)) {
+    throw new ExportPathError('the export path must name a file inside <dataDir>/exports')
+  }
+  return target
 }
 
 /** Default export path: `<dataDir>/exports/memory-<ISO timestamp>.json`. */
@@ -813,8 +880,15 @@ function writeFileAtomic(path: string, content: string): void {
 
 /** Map any export failure to the tool's stable error code. */
 function exportFailure(error: unknown): DataToolFailure {
+  if (error instanceof ExportPathError) {
+    return dataFailure('path-not-allowed', error.message)
+  }
   if (error instanceof ExportError) {
-    if (error.code === 'vault-locked' || error.code === 'wrong-passphrase') {
+    if (
+      error.code === 'vault-locked' ||
+      error.code === 'wrong-passphrase' ||
+      error.code === 'invalid-passphrase'
+    ) {
       return dataFailure(error.code, error.message)
     }
     return dataFailure('export-failed', error.message)
@@ -837,6 +911,7 @@ function importFailure(error: unknown): DataToolFailure {
     switch (error.code) {
       case 'vault-locked':
       case 'wrong-passphrase':
+      case 'invalid-passphrase':
       case 'invalid-document':
       case 'unsupported-version':
         return dataFailure(error.code, error.message)
@@ -853,6 +928,129 @@ function importFailure(error: unknown): DataToolFailure {
     return dataFailure(error.code === 'locked' ? 'vault-locked' : 'import-failed', 'the vault is unavailable')
   }
   return dataFailure('import-failed', 'the memory import failed')
+}
+
+const MEMORY_REINDEX_PARAMETERS = {
+  type: 'object',
+  properties: {
+    limit: {
+      type: 'integer',
+      default: 100,
+      description:
+        'Maximum number of memories to embed in this run (default 100; values above 500 are rejected).',
+    },
+  },
+  required: [],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
+const MEMORY_REINDEX_OUTPUT = dataToolOutput(
+  {
+    embedded: { type: 'integer', description: 'Memories that received a fresh embedding.' },
+    skipped: {
+      type: 'integer',
+      description: 'Active memories that already had a vector and were left alone.',
+    },
+    degraded: {
+      type: 'boolean',
+      description: 'True when no embedder ran; keyword retrieval keeps working.',
+    },
+  },
+  ['embedded', 'skipped', 'degraded'],
+)
+
+/** Default and hard cap of one `memory_reindex` run. */
+const DEFAULT_REINDEX_LIMIT = 100
+const MAX_REINDEX_LIMIT = 500
+
+/**
+ * Parse and bound the `limit` argument of `memory_reindex`.
+ */
+function reindexLimit(value: unknown): number {
+  if (value === undefined) return DEFAULT_REINDEX_LIMIT
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > MAX_REINDEX_LIMIT
+  ) {
+    throw new Error(`argument "limit" must be an integer between 1 and ${MAX_REINDEX_LIMIT}`)
+  }
+  return value
+}
+
+/** Count active memories that already carry a vector. */
+function vectorizedActiveCount(db: DatabaseSync): number {
+  const row = db
+    .prepare("SELECT COUNT(*) AS total FROM memories WHERE status = 'active' AND vector IS NOT NULL")
+    .get() as { total?: number } | undefined
+  return typeof row?.total === 'number' ? row.total : 0
+}
+
+/**
+ * Embed active memories that have no vector (R18e).
+ *
+ * The whole batch is embedded before the transaction opens, so a provider
+ * failure leaves every row untouched instead of a half-updated store. Missing
+ * or failing embedders are a `degraded` result, never a tool error: keyword
+ * search remains usable and the model can retry after configuring a provider.
+ *
+ * @param db Open memory database.
+ * @param limit Maximum rows this run processes.
+ * @param embedder Embedding client, or `null` when none is configured.
+ * @returns Counts and the degraded flag.
+ */
+async function reindexMemories(
+  db: DatabaseSync,
+  limit: number,
+  embedder: Embedder | null,
+): Promise<{ ok: true; embedded: number; skipped: number; degraded: boolean }> {
+  const skipped = vectorizedActiveCount(db)
+  if (embedder === null) return { ok: true, embedded: 0, skipped, degraded: true }
+  const rows = db
+    .prepare(
+      `SELECT id, l0, l1 FROM memories
+        WHERE status = 'active' AND vector IS NULL
+        ORDER BY updated_at DESC, id ASC
+        LIMIT ?`,
+    )
+    .all(limit) as Array<{ id: unknown; l0: unknown; l1: unknown }>
+  if (rows.length === 0) return { ok: true, embedded: 0, skipped, degraded: false }
+
+  let encoded: Buffer[]
+  try {
+    const result = await embedder.embed(
+      rows.map((row) => `${typeof row.l0 === 'string' ? row.l0 : ''}\n${typeof row.l1 === 'string' ? row.l1 : ''}`),
+      { inputType: 'document' },
+    )
+    if (!Array.isArray(result?.vectors) || result.vectors.length !== rows.length) {
+      throw new Error('the embedder returned a mismatched vector list')
+    }
+    // Validate every vector before writing anything: a provider that answers
+    // with one malformed vector must not leave a partially embedded batch.
+    encoded = result.vectors.map((vector) => encodeVector(vector))
+  } catch {
+    return { ok: true, embedded: 0, skipped, degraded: true }
+  }
+
+  let embedded = 0
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    rows.forEach((row, index) => {
+      const id = typeof row.id === 'string' ? row.id : ''
+      if (id === '') return
+      if (setMemoryVector(db, id, encoded[index], embedder.signature)) embedded += 1
+    })
+    db.exec('COMMIT')
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // The original failure is the one worth reporting.
+    }
+    throw error
+  }
+  return { ok: true, embedded, skipped, degraded: false }
 }
 
 /** Vault seams of one export/import call; omitted when the vault is disabled. */
@@ -1680,9 +1878,45 @@ export function createMemoryTools(
       },
     },
     {
+      name: 'memory_reindex',
+      description:
+        'Recompute embeddings for active memories that have none, for example after importing a backup (vectors are never exported). Run it again for more rows; each run processes at most limit memories. Without a configured embedding provider it reports degraded=true instead of failing and keyword search keeps working.',
+      parameters: MEMORY_REINDEX_PARAMETERS,
+      output: {
+        schema: MEMORY_REINDEX_OUTPUT,
+        render: (_args, value) => {
+          const result = value as {
+            ok: boolean
+            error?: string
+            embedded?: number
+            skipped?: number
+            degraded?: boolean
+          }
+          if (result.ok !== true) return text(`Memory reindex failed (${result.error})`)
+          const note = result.degraded === true ? ' (degraded: no embedding provider)' : ''
+          return text(
+            `Embedded ${result.embedded} memories (${result.skipped} already embedded)${note}`,
+          )
+        },
+      },
+      async execute(args: unknown): Promise<unknown> {
+        const record = args === undefined ? {} : requireRecord(args)
+        const limit = reindexLimit(record.limit)
+        let embedder: Embedder | null = null
+        try {
+          embedder = options.embedder?.() ?? null
+        } catch {
+          // A provider that cannot even be constructed is a degradation, not a
+          // failed tool: the memories are still fully readable through FTS.
+          embedder = null
+        }
+        return await reindexMemories(db, limit, embedder)
+      },
+    },
+    {
       name: 'memory_export',
       description:
-        'Write the long-term memory store to one JSON file and return its path and counts, never its content. The export can contain sensitive memory text: protect it with passphrase before moving it off this machine. Vault entry metadata is always exported; vault secrets are included only with includeVault + passphrase + an unlocked vault, and even then only as a passphrase-encrypted blob. Ciphertext, nonces, tags, fingerprints and plaintext secrets are never exported.',
+        'Write the long-term memory store to one JSON file under <dataDir>/exports and return its path, counts and truncation warnings, never its content. The path must be a file name relative to that directory: absolute paths, ~ and .. escapes are refused. An export applies the same field limits as an import, so it can always be imported again. The export can contain sensitive memory text: protect it with passphrase before moving it off this machine (an explicitly empty passphrase is rejected, an omitted one writes plaintext). Vault entry metadata is always exported; vault secrets are included only with includeVault + passphrase + an unlocked vault, and even then only as a passphrase-encrypted blob. Ciphertext, nonces, tags, fingerprints and plaintext secrets are never exported.',
       parameters: MEMORY_EXPORT_PARAMETERS,
       output: {
         schema: MEMORY_EXPORT_OUTPUT,
@@ -1704,8 +1938,14 @@ export function createMemoryTools(
           if (includeVault !== undefined && typeof includeVault !== 'boolean') {
             throw new Error('argument "includeVault" must be a boolean')
           }
-          const target =
-            requested === undefined ? defaultExportPath(dataDir) : resolveDataPath(dataDir, requested)
+          let target: string
+          try {
+            // R18a: the model chooses a file name, never a location.
+            target =
+              requested === undefined ? defaultExportPath(dataDir) : exportPathOf(dataDir, requested)
+          } catch (error) {
+            return exportFailure(error)
+          }
           const exported = await exportJson(
             db,
             {
@@ -1724,6 +1964,7 @@ export function createMemoryTools(
             links: exported.links,
             vaultEntries: exported.vaultEntries,
             encrypted: exported.encrypted,
+            warnings: exported.warnings,
           }
         } catch (error) {
           return exportFailure(error)
@@ -1733,7 +1974,7 @@ export function createMemoryTools(
     {
       name: 'memory_import',
       description:
-        'Import a JSON document written by memory_export (or the UI backup). merge upserts by id and leaves unrelated local memories alone; replace first clears memories, links and hits but never the vault. A whole-document encryption envelope is opened automatically with passphrase, and vault secrets are restored from their encrypted blob when the vault is unlocked. Hit history, audit rows and dream runs are not part of the document.',
+        'Import a JSON document written by memory_export (or the UI backup). merge upserts by id and leaves unrelated local memories alone; replace first clears memories, links and hits but never the vault. A whole-document encryption envelope is opened automatically with passphrase, and vault secrets are restored from their encrypted blob when the vault is unlocked. Vectors, hit history, audit rows and dream runs are not part of the document: keyword search works immediately after an import, and memory_reindex rebuilds the vectors. A locked vault or wrong secrets passphrase is reported as a partial result with warning entries, never as a silent success.',
       parameters: MEMORY_IMPORT_PARAMETERS,
       output: {
         schema: MEMORY_IMPORT_OUTPUT,

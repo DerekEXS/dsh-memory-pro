@@ -1602,6 +1602,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         config,
         vaultStatus,
         vaultSession,
+        vaultRuntime,
         scheduler: {
           runNow: () => dreamScheduler.runNow(),
           isRunning: () => dreamScheduler.isRunning(),
@@ -1845,5 +1846,15 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       rerankConfigured: isRerankConfigured(config),
     },
     vault: vaultTools,
+    // `memory_reindex` shares the one retrieval runtime: no second embedder is
+    // ever constructed, and a missing provider degrades instead of failing.
+    embedder: () => {
+      if (!isEmbeddingConfigured(config)) return null
+      try {
+        return retrieval().embedder
+      } catch {
+        return null
+      }
+    },
   })
 }

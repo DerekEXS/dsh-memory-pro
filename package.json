@@ -17,7 +17,8 @@
   "files": [
     "dist",
     "client",
-    "docs",
+    "docs/en",
+    "docs/zh",
     "cordis.patch.yml",
     "README*",
     "CHANGELOG.md",

@@ -81,6 +81,8 @@ const MAX_L1_CHARS = 100_000
 const MAX_L2_CHARS = 1_000_000
 const MAX_TAGS = 64
 const MAX_TAG_CHARS = 128
+/** Largest serialized `provenance` value an import accepts or an export writes. */
+const MAX_PROVENANCE_CHARS = 16_384
 const MAX_MEMORIES = 200_000
 const MAX_LINKS = 200_000
 const MAX_VAULT_ENTRIES = 10_000
@@ -207,6 +209,14 @@ export interface ExportResult {
   vaultEntries: number
   /** `true` only when the whole document is encrypted. */
   encrypted: boolean
+  /**
+   * Value-free notes about content dropped to fit the import limits.
+   *
+   * An export always applies the same bounds an import enforces, so a document
+   * this module wrote can always be imported again; a truncation is reported
+   * here rather than silently losing data.
+   */
+  warnings: string[]
 }
 
 /** What {@link importJson} changed. */
@@ -216,6 +226,11 @@ export interface ImportResult {
   skipped: number
   links: number
   vaultImported: number
+  /**
+   * Value-free notes about work that did not happen, for example vault secrets
+   * that could not be imported. Never silent: a partial import is reported.
+   */
+  warnings: string[]
 }
 
 /** Failure modes of the document layer. */
@@ -223,6 +238,7 @@ export type ExportErrorCode =
   | 'invalid-document'
   | 'unsupported-version'
   | 'corrupt-payload'
+  | 'invalid-passphrase'
   | 'vault-locked'
   | 'vault-passphrase-required'
   | 'wrong-passphrase'
@@ -247,6 +263,8 @@ function defaultExportMessage(code: ExportErrorCode): string {
       return 'the import document was written by an unsupported export version'
     case 'corrupt-payload':
       return 'the import document is corrupt'
+    case 'invalid-passphrase':
+      return 'the passphrase must be a non-empty string'
     case 'vault-locked':
       return 'the vault must be unlocked to export or import its secrets'
     case 'vault-passphrase-required':
@@ -295,6 +313,22 @@ function tagsOf(value: SQLOutputValue): string[] {
 
 function invalid(message?: string): ExportError {
   return new ExportError('invalid-document', message)
+}
+
+/**
+ * Bound one provenance value by its serialized size.
+ *
+ * Provenance is free-form JSON, so unlike the text columns it has no natural
+ * character limit; the import rejects a value that would make a single row
+ * arbitrarily large and the export drops the same value with a warning.
+ */
+function provenanceOf(value: unknown): unknown {
+  if (value === undefined) return null
+  const text = JSON.stringify(value)
+  if (typeof text === 'string' && text.length > MAX_PROVENANCE_CHARS) {
+    throw invalid(`"provenance" is larger than ${MAX_PROVENANCE_CHARS} characters when serialized`)
+  }
+  return value
 }
 
 /** Require a plain object field. */
@@ -418,7 +452,7 @@ function memoryOf(value: unknown, at: number): ExportMemory {
     pinned,
     promoteScore: numberField(value.promoteScore, 'promoteScore', { fallback: 0 }),
     hitCount: integerField(value.hitCount, 'hitCount', 0),
-    provenance: value.provenance === undefined ? null : value.provenance,
+    provenance: provenanceOf(value.provenance),
     createdAt: numberField(value.createdAt, 'createdAt', { fallback: at, min: 0 }),
     updatedAt: numberField(value.updatedAt, 'updatedAt', { fallback: at, min: 0 }),
     lastHitAt: optionalNumber(value.lastHitAt, 'lastHitAt', null),
@@ -615,7 +649,175 @@ function readVaultMeta(db: DatabaseSync): ExportVault {
 
 /** A normalized passphrase, or `undefined` when none was supplied. */
 function passphraseOf(value: string | undefined): string | undefined {
-  return typeof value === 'string' && value !== '' ? value : undefined
+  if (value === undefined) return undefined
+  // R18b: an explicit empty passphrase is a caller error, never a silent
+  // downgrade to an unencrypted export.
+  if (typeof value !== 'string' || value === '') throw new ExportError('invalid-passphrase')
+  return value
+}
+
+/** How many rows each export bound changed, one counter per field. */
+interface ExportTruncation {
+  l0: number
+  l1: number
+  l2: number
+  tags: number
+  provenance: number
+  projectKey: number
+  category: number
+  linkRel: number
+  memories: number
+  links: number
+  vaultEntries: number
+}
+
+/** Fresh counters of one export. */
+function noTruncation(): ExportTruncation {
+  return {
+    l0: 0,
+    l1: 0,
+    l2: 0,
+    tags: 0,
+    provenance: 0,
+    projectKey: 0,
+    category: 0,
+    linkRel: 0,
+    memories: 0,
+    links: 0,
+    vaultEntries: 0,
+  }
+}
+
+/** Cut one string to `max` characters, reporting whether it changed. */
+function clampText(value: string, max: number): { value: string; changed: boolean } {
+  return value.length > max
+    ? { value: value.slice(0, max), changed: true }
+    : { value, changed: false }
+}
+
+/**
+ * Normalize one memory's tags to what an import accepts.
+ *
+ * Non-string, blank and over-long tags and any tag past the count limit are
+ * dropped or cut, so an export can never produce a document its own import
+ * rejects.
+ */
+function clampTags(tags: readonly string[]): { tags: string[]; changed: boolean } {
+  const kept: string[] = []
+  let changed = false
+  for (const tag of tags) {
+    if (typeof tag !== 'string' || tag.trim() === '') {
+      changed = true
+      continue
+    }
+    if (kept.length >= MAX_TAGS) {
+      changed = true
+      continue
+    }
+    const clamped = clampText(tag, MAX_TAG_CHARS)
+    if (clamped.changed) changed = true
+    kept.push(clamped.value)
+  }
+  return { tags: kept, changed }
+}
+
+/**
+ * Apply every import bound to one exported memory (R18c).
+ *
+ * Text is truncated, an over-long provenance is dropped and the counters record
+ * what changed so the caller can report a warning. The result is guaranteed to
+ * pass {@link validateExportDocument}.
+ */
+function clampMemoryForExport(memory: ExportMemory, counts: ExportTruncation): ExportMemory {
+  const l0 = clampText(memory.l0, MAX_L0_CHARS)
+  const l1 = clampText(memory.l1, MAX_L1_CHARS)
+  const l2 =
+    memory.l2 === null ? null : clampText(memory.l2, MAX_L2_CHARS)
+  const tags = clampTags(memory.tags)
+  let provenance = memory.provenance
+  if (provenance !== null && provenance !== undefined) {
+    const serialized = JSON.stringify(provenance)
+    if (typeof serialized === 'string' && serialized.length > MAX_PROVENANCE_CHARS) {
+      provenance = null
+      counts.provenance += 1
+    }
+  }
+  if (l0.changed) counts.l0 += 1
+  if (l1.changed) counts.l1 += 1
+  if (l2 !== null && l2.changed) counts.l2 += 1
+  if (tags.changed) counts.tags += 1
+  const projectKey =
+    memory.projectKey === null ? null : clampText(memory.projectKey, MAX_ID_CHARS)
+  const category = memory.category === null ? null : clampText(memory.category, MAX_ID_CHARS)
+  if (projectKey !== null && projectKey.changed) counts.projectKey += 1
+  if (category !== null && category.changed) counts.category += 1
+  return {
+    ...memory,
+    l0: l0.value,
+    l1: l1.value,
+    l2: l2 === null ? null : l2.value,
+    tags: tags.tags,
+    provenance,
+    projectKey: projectKey === null ? null : projectKey.value,
+    category: category === null ? null : category.value,
+  }
+}
+
+/** Render the truncation counters as value-free warnings. */
+function exportWarnings(counts: ExportTruncation): string[] {
+  const warnings: string[] = []
+  if (counts.memories > 0) {
+    warnings.push(`${counts.memories} memories exceeded the ${MAX_MEMORIES}-memory export limit and were left out`)
+  }
+  if (counts.links > 0) {
+    warnings.push(`${counts.links} links exceeded the ${MAX_LINKS}-link export limit and were left out`)
+  }
+  if (counts.vaultEntries > 0) {
+    warnings.push(
+      `${counts.vaultEntries} vault entries exceeded the ${MAX_VAULT_ENTRIES}-entry metadata export limit`,
+    )
+  }
+  if (counts.l0 > 0) {
+    warnings.push(`${counts.l0} memories had l0 truncated to ${MAX_L0_CHARS} characters`)
+  }
+  if (counts.l1 > 0) {
+    warnings.push(`${counts.l1} memories had l1 truncated to ${MAX_L1_CHARS} characters`)
+  }
+  if (counts.l2 > 0) {
+    warnings.push(`${counts.l2} memories had l2 truncated to ${MAX_L2_CHARS} characters`)
+  }
+  if (counts.tags > 0) {
+    warnings.push(
+      `${counts.tags} memories had their tags normalized to at most ${MAX_TAGS} tags of ${MAX_TAG_CHARS} characters`,
+    )
+  }
+  if (counts.provenance > 0) {
+    warnings.push(
+      `${counts.provenance} memories had provenance larger than ${MAX_PROVENANCE_CHARS} characters dropped`,
+    )
+  }
+  if (counts.projectKey > 0) {
+    warnings.push(`${counts.projectKey} memories had projectKey truncated to ${MAX_ID_CHARS} characters`)
+  }
+  if (counts.category > 0) {
+    warnings.push(`${counts.category} memories had category truncated to ${MAX_ID_CHARS} characters`)
+  }
+  if (counts.linkRel > 0) {
+    warnings.push(`${counts.linkRel} links had rel truncated to ${MAX_TAG_CHARS * 4} characters`)
+  }
+  return warnings
+}
+
+/**
+ * Apply the import bounds to one exported link.
+ *
+ * The relationship label is the only free-form column of an edge; ids are
+ * generated values and are checked by the import without truncation.
+ */
+function clampLinkForExport(link: ExportLink, counts: ExportTruncation): ExportLink {
+  const rel = clampText(link.rel, MAX_TAG_CHARS * 4)
+  if (rel.changed) counts.linkRel += 1
+  return rel.changed ? { ...link, rel: rel.value } : link
 }
 
 /** Seal one document into its envelope. Binary fields are base64. */
@@ -729,9 +931,28 @@ export async function exportJson(
 ): Promise<ExportResult> {
   const at = typeof opts.now === 'number' && Number.isFinite(opts.now) ? opts.now : nowMs()
   const passphrase = passphraseOf(opts.passphrase)
-  const memories = readMemories(db)
-  const links = readLinks(db)
+  const counts = noTruncation()
+
+  // R18c: apply the import bounds before writing, so a document this module
+  // produces is always importable. Truncations are reported, never silent.
+  let memories = readMemories(db)
+  if (memories.length > MAX_MEMORIES) {
+    counts.memories = memories.length - MAX_MEMORIES
+    memories = memories.slice(0, MAX_MEMORIES)
+  }
+  memories = memories.map((memory) => clampMemoryForExport(memory, counts))
+  let links = readLinks(db)
+  if (links.length > MAX_LINKS) {
+    counts.links = links.length - MAX_LINKS
+    links = links.slice(0, MAX_LINKS)
+  }
+  links = links.map((link) => clampLinkForExport(link, counts))
   const vault = readVaultMeta(db)
+  if (vault.entries.length > MAX_VAULT_ENTRIES) {
+    counts.vaultEntries = vault.entries.length - MAX_VAULT_ENTRIES
+    vault.entries = vault.entries.slice(0, MAX_VAULT_ENTRIES)
+    vault.count = vault.entries.length
+  }
 
   if (opts.includeVault === true) {
     if (passphrase === undefined) throw new ExportError('vault-passphrase-required')
@@ -752,10 +973,14 @@ export async function exportJson(
       }
       throw error
     }
+    // The metadata cap and the secrets blob are independent: the blob always
+    // carries every entry, while the document describes at most the cap.
+    if (exported.entries > vault.entries.length) counts.vaultEntries += exported.entries - vault.entries.length
     vault.secretsCipher = exported.blob
-    vault.count = exported.entries
+    vault.count = vault.entries.length
   }
 
+  const warnings = exportWarnings(counts)
   const document: ExportDocument = {
     version: EXPORT_VERSION,
     plugin: EXPORT_PLUGIN,
@@ -776,6 +1001,7 @@ export async function exportJson(
     links: links.length,
     vaultEntries: vault.count,
     encrypted: passphrase !== undefined && vault.secretsCipher === undefined,
+    warnings,
   }
 }
 
@@ -796,9 +1022,9 @@ function insertMemory(db: DatabaseSync, memory: ExportMemory, searchText: string
     `INSERT INTO memories (
        id, scope, kind, project_key, tier, status, l0, l1, l2, category,
        importance, confidence, tags, provenance, search_text, created_at, updated_at,
-       last_hit_at, last_injected_at, hit_count, promote_score, pinned,
+       last_hit_at, last_injected_at, hit_count, promote_score, pinned, summarized_at,
        embedding_signature, vector
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
   ).run(
     memory.id,
     memory.scope,
@@ -824,6 +1050,7 @@ function insertMemory(db: DatabaseSync, memory: ExportMemory, searchText: string
     memory.hitCount,
     memory.promoteScore,
     memory.pinned ? 1 : 0,
+    memory.summarizedAt,
   )
 }
 
@@ -865,7 +1092,7 @@ function updateMemory(
             l0 = ?, l1 = ?, l2 = ?, category = ?, importance = ?, confidence = ?,
             tags = ?, provenance = ?, search_text = ?, created_at = ?, updated_at = ?,
             last_hit_at = ?, last_injected_at = ?, hit_count = ?, promote_score = ?,
-            pinned = ?${clearVector ? ', embedding_signature = NULL, vector = NULL' : ''}
+            pinned = ?, summarized_at = ?${clearVector ? ', embedding_signature = NULL, vector = NULL' : ''}
       WHERE id = ?`,
   ).run(
     memory.scope,
@@ -891,6 +1118,7 @@ function updateMemory(
     memory.hitCount,
     memory.promoteScore,
     memory.pinned ? 1 : 0,
+    memory.summarizedAt,
     memory.id,
   )
 }
@@ -931,10 +1159,11 @@ function sameContent(memory: ExportMemory, existing: ExportMemory): boolean {
  * Import one document.
  *
  * The document (or its envelope) is fully validated before anything is written.
- * A `vault.secretsCipher` is imported first, through `importVault`, so a wrong
- * passphrase or a locked vault fails before any memory row changes. The memory
- * import then runs in one transaction and, once committed, `rebuildFts` repairs
- * the external-content index from the content table.
+ * The memory rows and links are applied in one transaction, then `rebuildFts`
+ * repairs the external-content index and finally a `vault.secretsCipher` is
+ * imported through `importVault`. The order matters: a locked vault or a wrong
+ * secrets passphrase must not discard a valid memory import, so that half is
+ * reported as a warning on a partial result instead of thrown.
  *
  * @param db Open memory database.
  * @param text Serialized document or encrypted envelope.
@@ -978,31 +1207,6 @@ export async function importJson(
     document = validateExportDocument(inner)
   } else {
     document = validateExportDocument(parsed)
-  }
-
-  let vaultImported = 0
-  const vault = document.vault
-  if (vault?.secretsCipher !== undefined) {
-    if (passphrase === undefined) throw new ExportError('wrong-passphrase')
-    const runtime = seams.vault
-    if (runtime === undefined || !runtime.isUnlocked()) throw new ExportError('vault-locked')
-    try {
-      const imported = await importVault({
-        db,
-        runtime,
-        passphrase,
-        blob: vault.secretsCipher,
-        now: () => at,
-      })
-      vaultImported = imported.imported
-    } catch (error) {
-      if (error instanceof VaultError) throw new ExportError('vault-locked')
-      if (error instanceof VaultExportError) {
-        if (error.code === 'wrong-export-passphrase') throw new ExportError('wrong-passphrase')
-        throw new ExportError('corrupt-payload')
-      }
-      throw error
-    }
   }
 
   let imported = 0
@@ -1065,5 +1269,46 @@ export async function importJson(
   // was written around the triggers; it runs outside the import transaction
   // because it owns one of its own.
   rebuildFts(db)
-  return { imported, updated, skipped, links, vaultImported }
+
+  // Vault secrets are restored only after the memory transaction committed: a
+  // wrong passphrase or a locked vault must not discard memories that were
+  // valid, so the vault half is reported as a warning on a partial result.
+  const warnings: string[] = []
+  let vaultImported = 0
+  const vault = document.vault
+  if (vault?.secretsCipher !== undefined) {
+    const unavailable = (reason: string): void => {
+      warnings.push(`vault secrets were not imported: ${reason}`)
+    }
+    if (passphrase === undefined) {
+      unavailable('the document does not carry a passphrase')
+    } else if (seams.vault === undefined || !seams.vault.isUnlocked()) {
+      unavailable('the vault is locked; unlock it and import again')
+    } else {
+      try {
+        const result = await importVault({
+          db,
+          runtime: seams.vault,
+          passphrase,
+          blob: vault.secretsCipher,
+          now: () => at,
+        })
+        vaultImported = result.imported
+      } catch (error) {
+        if (error instanceof VaultExportError) {
+          unavailable(
+            error.code === 'wrong-export-passphrase'
+              ? 'the passphrase does not open the secrets blob'
+              : 'the secrets blob is corrupt',
+          )
+        } else if (error instanceof VaultError) {
+          unavailable(error.code === 'locked' ? 'the vault is locked' : 'the vault is unavailable')
+        } else {
+          unavailable('the vault import failed')
+        }
+      }
+    }
+  }
+
+  return { imported, updated, skipped, links, vaultImported, warnings }
 }

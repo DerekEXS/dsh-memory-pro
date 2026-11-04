@@ -13,6 +13,7 @@ import {
   existsSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   truncateSync,
@@ -377,12 +378,13 @@ test('includeVault encrypts the secrets into vault.secretsCipher and a new vault
   }
 })
 
-test('importing a secrets blob needs an unlocked vault and the right passphrase', async () => {
+test('vault secrets import after the memory transaction: a vault failure is a partial result with a warning', async () => {
   const source = makeDb()
   const target = makeDb()
   const sourceRuntime = makeRuntime()
   const targetRuntime = makeRuntime()
   try {
+    seed(source)
     seedVault(source, sourceRuntime, 'vault-guard-1')
     const exported = await exportJson(
       source,
@@ -390,21 +392,45 @@ test('importing a secrets blob needs an unlocked vault and the right passphrase'
       { vault: sourceRuntime, scrypt: FAST_SCRYPT },
     )
 
-    await assert.rejects(
-      importJson(target, exported.text, { strategy: 'merge', passphrase: 'right-pass' }),
-      (error: unknown) => error instanceof ExportError && error.code === 'vault-locked',
+    // Locked vault: memories commit, the vault section is reported instead of thrown.
+    const withoutRuntime = await importJson(
+      target,
+      exported.text,
+      { strategy: 'merge', passphrase: 'right-pass' },
     )
-    const locked = makeRuntime({ unlocked: false })
-    await assert.rejects(
-      importJson(target, exported.text, { strategy: 'merge', passphrase: 'right-pass' }, { vault: locked }),
-      (error: unknown) => error instanceof ExportError && error.code === 'vault-locked',
-    )
-    await assert.rejects(
-      importJson(target, exported.text, { strategy: 'merge', passphrase: 'wrong-pass' }, { vault: targetRuntime }),
-      (error: unknown) => error instanceof ExportError && error.code === 'wrong-passphrase',
-    )
-    assert.equal(countVaultEntries(target), 0, 'a failed vault import wrote nothing')
+    assert.equal(withoutRuntime.imported, 3)
+    assert.equal(withoutRuntime.vaultImported, 0)
+    assert.equal(withoutRuntime.warnings.length, 1, 'the vault failure is explained, not silent')
+    assert.match(withoutRuntime.warnings[0], /vault/i)
+    assert.equal(count(target, 'memories'), 3)
+    assert.equal(countVaultEntries(target), 0, 'a failed vault import writes no entry')
 
+    // Wrong secrets passphrase: same partial result, memory rows stay committed.
+    const wrongPass = await importJson(
+      target,
+      exported.text,
+      { strategy: 'merge', passphrase: 'wrong-pass' },
+      { vault: targetRuntime },
+    )
+    assert.equal(wrongPass.imported, 0)
+    assert.equal(wrongPass.skipped, 3)
+    assert.equal(wrongPass.vaultImported, 0)
+    assert.equal(wrongPass.warnings.length, 1)
+    assert.equal(countVaultEntries(target), 0)
+
+    // A locked runtime behaves like no runtime: partial, warned.
+    const locked = makeRuntime({ unlocked: false })
+    const lockedResult = await importJson(
+      target,
+      exported.text,
+      { strategy: 'merge', passphrase: 'right-pass' },
+      { vault: locked },
+    )
+    assert.equal(lockedResult.updated, 0)
+    assert.equal(lockedResult.vaultImported, 0)
+    assert.equal(lockedResult.warnings.length, 1)
+
+    // Re-running with the right passphrase then restores the vault entries.
     const imported = await importJson(
       target,
       exported.text,
@@ -412,6 +438,7 @@ test('importing a secrets blob needs an unlocked vault and the right passphrase'
       { vault: targetRuntime },
     )
     assert.equal(imported.vaultImported, 1)
+    assert.deepEqual(imported.warnings, [])
   } finally {
     source.close()
     target.close()
@@ -669,12 +696,14 @@ test('memory_export writes an atomic file under the data dir and returns no cont
       assert.equal(statSync(path).mode & 0o777, 0o600)
     }
 
-    // An explicit absolute path is honoured (and its directory is created).
-    const explicit = join(dir, 'custom', 'nested', 'backup.json')
-    const explicitResult = (await exportTool.execute({ path: explicit }, {} as never)) as Record<string, unknown>
-    assert.equal(explicitResult.ok, true)
-    assert.equal(explicitResult.path, explicit)
-    assert.ok(existsSync(explicit))
+    // A relative path resolves inside `<dataDir>/exports` (its directory is created).
+    const relativeResult = (await exportTool.execute(
+      { path: 'custom/nested/backup.json' },
+      {} as never,
+    )) as Record<string, unknown>
+    assert.equal(relativeResult.ok, true)
+    assert.equal(relativeResult.path, join(directory, 'custom', 'nested', 'backup.json'))
+    assert.ok(existsSync(join(directory, 'custom', 'nested', 'backup.json')))
   } finally {
     db.close()
   }
@@ -880,15 +909,17 @@ test('remote importBackup restores a backup produced by exportBackup', async () 
     assert.equal(getMemory(target.db, ids.globalId)?.l0, 'Alpha global fact')
     assert.equal(countVaultEntries(target.db), 1)
 
-    await assert.rejects(
-      () =>
-        targetRemote.importBackup({
-          text: backup.text,
-          passphrase: 'wrong-pass',
-          strategy: 'merge',
-        }),
-      (error: unknown) => error instanceof RemoteError,
-    )
+    // A wrong secrets passphrase no longer discards the memory import: the
+    // vault half is reported as a warning on a partial result.
+    const partial = await targetRemote.importBackup({
+      text: backup.text,
+      passphrase: 'wrong-pass',
+      strategy: 'merge',
+    })
+    assert.equal(partial.ok, true)
+    assert.equal(partial.vaultImported, 0)
+    assert.equal(partial.warnings.length, 1)
+    assert.equal(countVaultEntries(target.db), 1, 'the earlier import is still there')
   } finally {
     source.db.close()
     target.db.close()
@@ -921,3 +952,324 @@ test('exported vault metadata stays listable and never includes the secret', asy
     db.close()
   }
 })
+
+// ---------------------------------------------------------------------------
+// Fix round 1 (R18a-R18e)
+// ---------------------------------------------------------------------------
+
+test('summarized_at survives a round trip and a second merge is a no-op', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const ids = seed(source)
+    source.prepare('UPDATE memories SET summarized_at = 4242 WHERE id = ?').run(ids.globalId)
+    const exported = await exportJson(source, { now: 10 })
+    const document = JSON.parse(exported.text) as ExportDocument
+    assert.equal(
+      document.memories.find((memory) => memory.id === ids.globalId)?.summarizedAt,
+      4242,
+    )
+
+    const first = await importJson(target, exported.text, { strategy: 'merge', now: 20 })
+    assert.equal(first.imported, 3)
+    assert.equal(getMemory(target, ids.globalId)?.summarizedAt, 4242)
+
+    // Before the fix the column was never written: the file's 4242 kept counting
+    // as a difference and every re-import reported updated=1 forever.
+    const second = await importJson(target, exported.text, { strategy: 'merge', now: 30 })
+    assert.deepEqual(
+      { imported: second.imported, updated: second.updated, skipped: second.skipped },
+      { imported: 0, updated: 0, skipped: 3 },
+    )
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('export truncates oversized fields to the import limits, warns, and the document still imports', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const id = saveMemory(source, {
+      scope: 'global',
+      kind: 'fact',
+      l0: 'small',
+      l1: 'small',
+      tags: ['t'],
+    })
+    source
+      .prepare(
+        `UPDATE memories
+            SET scope = 'project', project_key = ?, category = ?, l0 = ?, l1 = ?, l2 = ?,
+                tags = ?, provenance = ?
+          WHERE id = ?`,
+      )
+      .run(
+        'k'.repeat(300),
+        'c'.repeat(200),
+        'A'.repeat(4001),
+        'B'.repeat(100_001),
+        'C'.repeat(1_000_001),
+        JSON.stringify(Array.from({ length: 65 }, (_, index) => `tag-${index}-${'z'.repeat(130)}`)),
+        JSON.stringify({ blob: 'D'.repeat(20_000) }),
+        id,
+      )
+    addMemoryLink(source, id, id, 'R'.repeat(600), 5)
+
+    const exported = await exportJson(source, { now: 1 })
+    assert.equal(exported.memories, 1)
+    assert.ok(exported.warnings.length > 0, 'the export reports what it truncated')
+    const document = validateExportDocument(JSON.parse(exported.text))
+    const memory = document.memories[0]
+    assert.ok(memory.l0.length <= 4000)
+    assert.ok(memory.l1.length <= 100_000)
+    assert.ok((memory.l2 ?? '').length <= 1_000_000)
+    assert.ok(memory.tags.length <= 64)
+    for (const tag of memory.tags) assert.ok(tag.length <= 128)
+    assert.equal(memory.provenance, null, 'an unbounded provenance is dropped, not exported')
+    assert.ok((memory.projectKey ?? '').length <= 128)
+    assert.ok((memory.category ?? '').length <= 128)
+    assert.ok((document.links[0].rel ?? '').length <= 512)
+
+    const imported = await importJson(target, exported.text, { strategy: 'merge', now: 2 })
+    assert.equal(imported.imported, 1, 'a truncated export always imports')
+    const stored = getMemory(target, id)
+    assert.ok(stored)
+    assert.equal(stored.l0.length, 4000)
+    assert.equal(stored.l1.length, 100_000)
+    assert.equal(stored.tags.length, 64)
+    assert.equal(stored.provenance, null)
+    assert.equal(stored.projectKey?.length, 128)
+    assert.equal(stored.category?.length, 128)
+    const link = target.prepare('SELECT rel FROM memory_links WHERE from_id = ?').get(id) as {
+      rel: string
+    }
+    assert.equal(link.rel.length, 512)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('an explicit empty passphrase is rejected instead of silently exporting plaintext (R18b)', async () => {
+  const source = makeDb()
+  try {
+    seed(source)
+    const plain = await exportJson(source, { now: 1 })
+    await assert.rejects(
+      exportJson(source, { passphrase: '', now: 1 }),
+      (error: unknown) => error instanceof ExportError && error.code === 'invalid-passphrase',
+    )
+    await assert.rejects(
+      exportJson(source, { passphrase: '', includeVault: true }, { scrypt: FAST_SCRYPT }),
+      (error: unknown) => error instanceof ExportError && error.code === 'invalid-passphrase',
+    )
+    const encrypted = await exportJson(source, { passphrase: 'real-pass', now: 1 }, { scrypt: FAST_SCRYPT })
+    await assert.rejects(
+      importJson(source, encrypted.text, { strategy: 'merge', passphrase: '' }),
+      (error: unknown) => error instanceof ExportError && error.code === 'invalid-passphrase',
+    )
+    await assert.rejects(
+      importJson(source, plain.text, { strategy: 'merge', passphrase: '' }),
+      (error: unknown) => error instanceof ExportError && error.code === 'invalid-passphrase',
+    )
+  } finally {
+    source.close()
+  }
+})
+
+test('a metadata-only vault section never writes vault_entries rows on import', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  const runtime = makeRuntime()
+  try {
+    seedVault(source, runtime, 'vault-meta-1')
+    const exported = await exportJson(source, { now: 1 })
+    assert.equal(exported.vaultEntries, 1)
+    const document = JSON.parse(exported.text) as ExportDocument
+    assert.equal('secretsCipher' in (document.vault ?? {}), false)
+
+    const imported = await importJson(
+      target,
+      exported.text,
+      { strategy: 'merge', now: 2 },
+      { vault: runtime },
+    )
+    assert.equal(imported.imported, 0)
+    assert.equal(imported.vaultImported, 0)
+    assert.equal(countVaultEntries(target), 0, 'metadata alone cannot create a readable entry')
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('memory_export confines the destination to <dataDir>/exports and creates nothing when it refuses (R18a)', async () => {
+  const { dir, db } = makeFileDb()
+  try {
+    seed(db)
+    const exportTool = toolOf(db, dir).get('memory_export')!
+    const exportsDir = join(dir, 'exports')
+
+    // A legal relative name and a nested one stay inside the export directory.
+    const legal = (await exportTool.execute({ path: 'backup.json' }, {} as never)) as Record<string, unknown>
+    assert.equal(legal.ok, true)
+    assert.equal(legal.path, join(exportsDir, 'backup.json'))
+    assert.ok(existsSync(join(exportsDir, 'backup.json')))
+    assert.equal(readFileSync(join(exportsDir, 'backup.json'), 'utf8').includes('"plugin"'), true)
+
+    const nested = (await exportTool.execute({ path: 'a/../b/backup.json' }, {} as never)) as Record<
+      string,
+      unknown
+    >
+    assert.equal(nested.ok, true)
+    assert.equal(nested.path, join(exportsDir, 'b', 'backup.json'))
+
+    // Every escape shape is refused before any file is created or overwritten.
+    const outsidePath = join(dir, 'vault-key.json')
+    writeFileSync(outsidePath, 'sentinel-not-a-backup')
+    const escapeAttempts: Array<{ path: string; created?: string }> = [
+      { path: '../vault-key.json' },
+      { path: '..' },
+      { path: '.' },
+      { path: '../../escape.json', created: join(dir, 'escape.json') },
+      { path: 'a/../../escape.json', created: join(dir, 'escape.json') },
+      { path: outsidePath },
+      { path: join(dir, 'memory.db') },
+      { path: '~' },
+      { path: '~/backup.json' },
+    ]
+    for (const attempt of escapeAttempts) {
+      const denied = (await exportTool.execute({ path: attempt.path }, {} as never)) as Record<
+        string,
+        unknown
+      >
+      assert.equal(denied.ok, false, `path ${attempt.path} must be refused`)
+      assert.equal(denied.error, 'path-not-allowed', `path ${attempt.path} reports path-not-allowed`)
+      if (attempt.created !== undefined) {
+        assert.equal(existsSync(attempt.created), false, `${attempt.path} created no file`)
+      }
+    }
+    assert.equal(readFileSync(outsidePath, 'utf8'), 'sentinel-not-a-backup', 'no outside file was overwritten')
+    assert.equal(existsSync(join(dir, 'memory.db-copy.json')), false)
+
+    // The default path stays under the same directory (already covered above, re-asserted here).
+    const defaulted = (await exportTool.execute({}, {} as never)) as Record<string, unknown>
+    assert.equal(defaulted.ok, true)
+    assert.ok(String(defaulted.path).startsWith(exportsDir))
+  } finally {
+    db.close()
+  }
+})
+
+test('the data tools reject an empty passphrase with a stable code (R18b)', async () => {
+  const { dir, db } = makeFileDb()
+  try {
+    seed(db)
+    const exportTool = toolOf(db, dir).get('memory_export')!
+    const denied = (await exportTool.execute({ passphrase: '' }, {} as never)) as Record<string, unknown>
+    assert.equal(denied.ok, false)
+    assert.equal(denied.error, 'invalid-passphrase')
+
+    const exported = (await exportTool.execute({}, {} as never)) as Record<string, unknown>
+    const importTool = toolOf(db, dir).get('memory_import')!
+    const importDenied = (await importTool.execute(
+      { path: exported.path, passphrase: '' },
+      {} as never,
+    )) as Record<string, unknown>
+    assert.equal(importDenied.ok, false)
+    assert.equal(importDenied.error, 'invalid-passphrase')
+  } finally {
+    db.close()
+  }
+})
+
+test('memory_export reports its truncation warnings in the tool result', async () => {
+  const { dir, db } = makeFileDb()
+  try {
+    const id = saveMemory(db, { scope: 'global', kind: 'fact', l0: 'x', l1: 'y' })
+    db.prepare('UPDATE memories SET l0 = ? WHERE id = ?').run('Q'.repeat(4001), id)
+    const exportTool = toolOf(db, dir).get('memory_export')!
+    const result = (await exportTool.execute({ path: 'warned.json' }, {} as never)) as Record<
+      string,
+      unknown
+    >
+    assert.equal(result.ok, true)
+    assert.ok(Array.isArray(result.warnings))
+    assert.ok((result.warnings as string[]).length > 0)
+  } finally {
+    db.close()
+  }
+})
+
+test('remote importBackup stores every distinct vault secret (no incorrect fingerprint)', async () => {
+  const source = makeFileDb()
+  const target = makeFileDb()
+  const sourceSession = makeSession()
+  const targetSession = makeSession()
+  try {
+    seed(source.db)
+    for (const [id, secret] of [
+      ['vault-distinct-1', 'sk-first-secret-aaaaaaaa'],
+      ['vault-distinct-2', 'sk-second-secret-bbbbbbbb'],
+    ] as const) {
+      const blob = sourceSession.sealEntry(secret, vaultEntryAad(id))
+      addVaultEntry(source.db, {
+        id,
+        name: id,
+        ciphertext: blob.ciphertext,
+        nonce: blob.nonce,
+        tag: blob.tag,
+        allowlist: [],
+        auto: false,
+        createdAt: 1,
+        updatedAt: 2,
+      })
+    }
+    const sourceRemote = makeRemote(source.db, source.dir, sourceSession)
+    const targetRemote = makeRemote(target.db, target.dir, targetSession)
+    const backup = await sourceRemote.exportBackup({ passphrase: 'two-secrets', includeVault: true })
+
+    const imported = await targetRemote.importBackup({
+      text: backup.text,
+      passphrase: 'two-secrets',
+      strategy: 'merge',
+    })
+    assert.equal(imported.vaultImported, 2)
+    assert.equal(countVaultEntries(target.db), 2)
+    const rows = target.db
+      .prepare('SELECT fingerprint FROM vault_entries ORDER BY id')
+      .all() as Array<{ fingerprint: string | null }>
+    assert.equal(rows.length, 2)
+    for (const row of rows) {
+      assert.equal(typeof row.fingerprint, 'string')
+      assert.notEqual(row.fingerprint, '', 'the adapter must not fabricate an empty fingerprint')
+    }
+  } finally {
+    source.db.close()
+    target.db.close()
+  }
+})
+
+test('remote backup methods reject an empty passphrase', async () => {
+  const { dir, db } = makeFileDb()
+  const remote = makeRemote(db, dir, makeSession())
+  try {
+    seed(db)
+    await assert.rejects(
+      () => remote.exportBackup({ passphrase: '' }),
+      (error: unknown) =>
+        error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+    const exported = await remote.exportBackup({})
+    await assert.rejects(
+      () => remote.importBackup({ text: exported.text, passphrase: '' }),
+      (error: unknown) =>
+        error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+  } finally {
+    db.close()
+  }
+})
+

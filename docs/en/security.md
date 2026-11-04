@@ -44,11 +44,11 @@ keeps using it, even if the configuration later asks for DPAPI.
 Protectors:
 
 - **Windows**: DPAPI (CurrentUser) via PowerShell, so the key file is bound to the Windows account.
-- **macOS**: Keychain (`security`).
-- **Linux**: `secret-tool` (libsecret).
-- **Passphrase fallback**: used when the OS facility is unavailable, or explicitly with
-  `vault.keyProtector: "passphrase"`. The UI reports the degradation; security is then reduced to the
-  passphrase plus the machine binding.
+- **macOS / Linux**: the pure-Node passphrase protector. `vault.keyProtector: "auto"` maps to
+  `passphrase` on every non-Windows platform; there is no OS-keyring integration.
+- **Passphrase**: always available, selected explicitly with `vault.keyProtector: "passphrase"`, used
+  on non-Windows platforms, and used on Windows when DPAPI is unavailable. The UI reports the
+  degradation; security is then reduced to the passphrase plus the machine binding.
 - **Memory**: test-only.
 
 **Device binding.** The HKDF salt includes a digest of the machine identity (`MachineGuid` on Windows,
@@ -119,8 +119,10 @@ reports the referenced ids without touching the vault.
   not ask the user to approve their own click; the pages call the internal operations directly and
   write their own audit rows.
 - `memory_export`/`exportBackup` are not approval-gated: the model receives only a file path and
-  counts, never the document, and the file is written inside the user's data directory. The UI
-  backup method returns text to the **user's** browser for download.
+  counts, never the document. A tool export is confined to `<dataDir>/exports`: the model supplies a
+  file name, and an absolute path, `~` expansion or `..` escape is refused with `path-not-allowed`, so
+  a tool call cannot overwrite `memory.db`, `vault-key.json` or an arbitrary user file. The UI backup
+  method returns text to the **user's** browser for download.
 
 ## 7. Export and backup
 
@@ -131,13 +133,23 @@ reports the referenced ids without touching the vault.
   secret and for the stored blob bytes.
 - `passphrase` alone wraps the whole document in AES-256-GCM under a fresh scrypt salt
   (`{encrypted:true, kdf, nonce, tag, ciphertext}`). Import detects and opens it; a missing or wrong
-  passphrase is reported as `wrong-passphrase` before anything is written.
+  passphrase is reported as `wrong-passphrase` before anything is written. An explicitly empty
+  passphrase is rejected (`invalid-passphrase`) and never degrades to a plaintext export; only an
+  omitted argument writes an unencrypted document.
 - Vault secrets are exported only through the existing `exportVault` path: an AES-256-GCM blob under
-  `scrypt(passphrase)` with new salt, stored as `vault.secretsCipher`. Importing it requires the same
-  passphrase and an unlocked vault.
+  `scrypt(passphrase)` with new salt, stored as `vault.secretsCipher`. Importing it uses the same
+  passphrase and an unlocked vault. Memory rows are imported first and committed, then the vault
+  blob is applied; when the vault is locked or its passphrase is wrong the result is a partial
+  import with a `warnings` entry, never a discarded memory import and never a silent success.
+- Export applies the same bounds as import (`l0` 4000 characters, `l1` 100k, `l2` 1M, 64 tags of 128
+  characters, bounded provenance JSON). Oversized values are truncated (an oversized provenance is
+  dropped) and counted in `warnings`, so a document the plugin wrote always passes its own import.
 - Import is strict: unknown properties are ignored, known ones are type-checked, lengths are bounded,
   numeric ranges are clamped, duplicate ids are rejected, and the file size is capped at 50 MiB.
   `replace` clears memories, links and hits in one transaction but **never** clears the vault.
+- Vectors are never exported. A fresh import has none, keyword (FTS) search works immediately, and
+  `memory_reindex` recomputes embeddings for active memories without one (default 100 per run, 500
+  maximum) and reports `degraded` when no embedding provider is configured.
 - A metadata-only vault section is informational. It is never turned into `vault_entries` rows,
   because an entry without ciphertext would be permanently unreadable and would look like a lost key
   file.

@@ -27,6 +27,8 @@ const {
   SmallButton,
   Field,
   TextInput,
+  Select,
+  Checkbox,
   Badge,
   Section,
   DataTable,
@@ -114,6 +116,28 @@ function VaultStatusCard(props) {
 }
 
 /**
+ * Save one backup document through the browser's download path.
+ *
+ * The text is user data: it is written to a Blob and handed to an anchor
+ * click, never logged and never rendered.
+ *
+ * @param {string} text Backup document or encryption envelope.
+ * @param {string} filename Suggested file name.
+ */
+function downloadBackup(text, filename) {
+  const blob = new Blob([text], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  // Revoke after the click had a chance to consume the URL.
+  setTimeout(() => URL.revokeObjectURL(url), 0)
+}
+
+/**
  * Vault page component rendered inside the memory tab shell.
  */
 function VaultPage(props) {
@@ -131,6 +155,14 @@ function VaultPage(props) {
   const [allowlistEditId, setAllowlistEditId] = React.useState(null)
   const [allowlistDraft, setAllowlistDraft] = React.useState('')
   const [toast, setToast] = React.useState(null)
+  // Minimal backup controls (Task 18): one passphrase field shared by export
+  // and import, a vault-secrets opt-in and an import strategy.
+  const [backupPassphrase, setBackupPassphrase] = React.useState('')
+  const [backupIncludeVault, setBackupIncludeVault] = React.useState(false)
+  const [backupStrategy, setBackupStrategy] = React.useState('merge')
+  const [backupBusy, setBackupBusy] = React.useState(null)
+  const [backupError, setBackupError] = React.useState(null)
+  const [backupNotice, setBackupNotice] = React.useState(null)
 
   const call = React.useCallback(async () => {
     const status = await callRemote(remote, ready, 'vaultStatus', [], t)
@@ -236,6 +268,73 @@ function VaultPage(props) {
       // The masked input is cleared whether the entry was stored or not.
       setEntrySecret('')
       setBusy(null)
+    }
+  }
+
+  /** Input fields shared by the export and import calls; empty means "no passphrase". */
+  const backupInput = () => {
+    const input = {}
+    if (backupPassphrase !== '') input.passphrase = backupPassphrase
+    return input
+  }
+
+  /** Download the whole store as one backup document. */
+  const onExportBackup = async () => {
+    setBackupBusy('export')
+    setBackupError(null)
+    setBackupNotice(null)
+    try {
+      const result = await callRemote(
+        remote,
+        ready,
+        'exportBackup',
+        [{ ...backupInput(), ...(backupIncludeVault ? { includeVault: true } : {}) }],
+        t,
+      )
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      downloadBackup(result.text, `dsh-memory-backup-${stamp}.json`)
+      const warnings = Array.isArray(result.warnings) ? result.warnings : []
+      setBackupNotice(
+        warnings.length === 0
+          ? t('backupExportedNotice')
+          : `${t('backupExportedNotice')} ${t('backupWarningLabel')}: ${warnings.join('; ')}`,
+      )
+    } catch (failure) {
+      setBackupError(localizedFailure(t, failure))
+    } finally {
+      setBackupBusy(null)
+    }
+  }
+
+  /** Read one chosen file and restore it into the store. */
+  const onImportBackup = async (event) => {
+    const file = event.target.files && event.target.files[0]
+    if (!file) return
+    setBackupBusy('import')
+    setBackupError(null)
+    setBackupNotice(null)
+    try {
+      const text = await file.text()
+      const result = await callRemote(
+        remote,
+        ready,
+        'importBackup',
+        [{ text, strategy: backupStrategy, ...backupInput() }],
+        t,
+      )
+      const warnings = Array.isArray(result.warnings) ? result.warnings : []
+      setBackupNotice(
+        warnings.length === 0
+          ? t('backupImportedNotice')
+          : `${t('backupImportedNotice')} ${t('backupWarningLabel')}: ${warnings.join('; ')}`,
+      )
+      refresh()
+    } catch (failure) {
+      setBackupError(localizedFailure(t, failure))
+    } finally {
+      setBackupBusy(null)
+      // Allow choosing the same file again after a failure.
+      event.target.value = ''
     }
   }
 
@@ -502,6 +601,60 @@ function VaultPage(props) {
             onClick: onAdd,
           }),
         ),
+      ),
+      h(
+        Section,
+        { title: t('backupTitle'), hint: t('backupHint') },
+        backupError === null ? null : h(ErrorBox, { t, error: backupError }),
+        h(
+          'div',
+          { style: styles.grid },
+          h(
+            Field,
+            { label: t('backupPassphrase'), hint: t('backupPassphraseHint') },
+            h(TextInput, {
+              type: 'password',
+              value: backupPassphrase,
+              onChange: setBackupPassphrase,
+            }),
+          ),
+          h(
+            Field,
+            { label: t('backupStrategy') },
+            h(Select, {
+              value: backupStrategy,
+              onChange: setBackupStrategy,
+              options: [
+                { value: 'merge', label: t('backupStrategyMerge') },
+                { value: 'replace', label: t('backupStrategyReplace') },
+              ],
+            }),
+          ),
+        ),
+        h(
+          'div',
+          { style: styles.toolbar },
+          h(Checkbox, {
+            checked: backupIncludeVault,
+            onChange: setBackupIncludeVault,
+            label: t('backupIncludeVault'),
+          }),
+          h(Button, {
+            label: backupBusy === 'export' ? t('backupExporting') : t('backupExport'),
+            variant: 'primary',
+            disabled: busy !== null || backupBusy !== null,
+            onClick: onExportBackup,
+          }),
+        ),
+        h('p', { style: styles.hint }, t('backupImportHint')),
+        h('input', {
+          type: 'file',
+          accept: '.json,application/json',
+          disabled: backupBusy !== null,
+          onChange: onImportBackup,
+          style: styles.input,
+        }),
+        backupNotice === null ? null : h('p', { style: styles.hint }, backupNotice),
       ),
     )
   } else {

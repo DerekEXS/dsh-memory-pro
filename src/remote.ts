@@ -327,6 +327,13 @@ export interface RemoteDeps {
    * reports `vault-protector-failed`.
    */
   vaultSession?: VaultSession
+  /**
+   * The real vault runtime behind {@link RemoteDeps.vaultSession}, when the
+   * plugin has one. Backup export/import prefers it so a re-imported secret is
+   * fingerprinted by the actual master key; the session adapter remains the
+   * fallback for tests and UI-only hosts.
+   */
+  vaultRuntime?: VaultRuntime
   /** Dream scheduler control (Task 17); omitted means manual runs are unavailable. */
   scheduler?: DreamSchedulerLike
   /** Test-only scrypt cost override for encrypted backup export/import. */
@@ -349,6 +356,8 @@ export interface BackupExportResult {
   counts: BackupCounts
   /** Whether the whole document is encrypted (vault secrets are encrypted separately). */
   encrypted: boolean
+  /** Value-free notes about content truncated to fit the import limits. */
+  warnings: string[]
 }
 
 /** How one UI backup import changed the store. */
@@ -1748,7 +1757,15 @@ export class MemoryRemote extends TypertRemoteService {
    * is copied here.
    */
   private backupSeams(): ExportSeams {
+    const scrypt = this.deps.scrypt === undefined ? {} : { scrypt: this.deps.scrypt }
+    // The real runtime is authoritative: its fingerprint comes from the vault
+    // master key, exactly like every other vault_* path.
+    if (this.deps.vaultRuntime !== undefined) {
+      return { vault: this.deps.vaultRuntime, ...scrypt }
+    }
     const session = this.deps.vaultSession
+    const fingerprint =
+      typeof session?.fingerprint === 'function' ? session.fingerprint.bind(session) : undefined
     const runtime: VaultRuntime | undefined =
       session === undefined
         ? undefined
@@ -1759,14 +1776,16 @@ export class MemoryRemote extends TypertRemoteService {
             lock: () => session.lock(),
             sealEntry: (secret: string, aad: Buffer) => session.sealEntry(secret, aad),
             openEntry: (blob, aad) => session.openEntry(blob, aad),
-            fingerprint: (secret: string) => {
-              const value = typeof session.fingerprint === 'function' ? session.fingerprint(secret) : null
-              return typeof value === 'string' ? value : ''
-            },
+            // Report the session's own value, or no value at all. An empty
+            // string would become a shared identity and make two different
+            // secrets look like the same one.
+            ...(fingerprint === undefined
+              ? {}
+              : { fingerprint: (secret: string) => fingerprint(secret) ?? null }),
           }
     return {
       ...(runtime === undefined ? {} : { vault: runtime }),
-      ...(this.deps.scrypt === undefined ? {} : { scrypt: this.deps.scrypt }),
+      ...scrypt,
     }
   }
 
@@ -1778,6 +1797,8 @@ export class MemoryRemote extends TypertRemoteService {
           return new RemoteError('vault-locked', 'the vault is locked', {})
         case 'vault-passphrase-required':
           return invalidInput('passphrase', 'is required to export vault secrets')
+        case 'invalid-passphrase':
+          return invalidInput('passphrase', 'must not be empty')
         case 'wrong-passphrase':
           return invalidInput('passphrase', 'does not open this document')
         case 'unsupported-version':
@@ -2319,6 +2340,9 @@ export class MemoryRemote extends TypertRemoteService {
    * @param input `{ passphrase?, includeVault? }`.
    * @param signal Caller cancellation.
    * @returns The document text and counts; never a plaintext secret.
+   * @throws {RemoteError} `memory/invalid-input` for an empty passphrase or a non-boolean
+   *   `includeVault`; `vault-locked`, `vault-disabled` or `vault-protector-failed` for a secrets
+   *   export that cannot read the vault. Other export failures are mapped to `memory/invalid-input`.
    */
   async exportBackup(input: unknown, signal?: AbortSignal): Promise<BackupExportResult> {
     throwIfAborted(signal)
@@ -2364,6 +2388,7 @@ export class MemoryRemote extends TypertRemoteService {
         vaultEntries: exported.vaultEntries,
       },
       encrypted: exported.encrypted,
+      warnings: exported.warnings,
     }
   }
 
@@ -2373,12 +2398,17 @@ export class MemoryRemote extends TypertRemoteService {
    * The document is validated before anything is written. `merge` upserts by id
    * and leaves unrelated local rows alone; `replace` clears memories, links and
    * hits but never the vault table. A `secretsCipher` is imported through
-   * `importVault` and therefore needs an unlocked vault; importing a backup that
-   * carries no vault secrets works while the vault is locked.
+   * `importVault` **after** the memory transaction commits, so a locked vault or
+   * a wrong secrets passphrase returns a partial result with a `warnings`
+   * entry; importing a backup that carries no vault secrets works while the
+   * vault is locked.
    *
    * @param input `{ text, passphrase?, strategy? }`.
    * @param signal Caller cancellation.
-   * @returns How many memories, links and vault entries changed.
+   * @returns How many memories, links and vault entries changed, plus warnings.
+   * @throws {RemoteError} `memory/invalid-input` for missing text, an empty
+   *   passphrase, an invalid strategy or a document that cannot be validated.
+   *   Vault-half failures are reported in `warnings`, never thrown.
    */
   async importBackup(input: unknown, signal?: AbortSignal): Promise<BackupImportResult> {
     throwIfAborted(signal)

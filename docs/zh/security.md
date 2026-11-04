@@ -40,10 +40,10 @@ R_cipher  KeyProtector.protect(R)
 Protector：
 
 - **Windows**：通过 PowerShell 调用 DPAPI（CurrentUser），密钥文件绑定到 Windows 账户。
-- **macOS**：Keychain（`security`）。
-- **Linux**：`secret-tool`（libsecret）。
-- **passphrase 兜底**：OS 设施不可用时，或显式配置 `vault.keyProtector: "passphrase"`。UI 会报告降级；
-  此时安全性降到 passphrase + 机器绑定。
+- **macOS / Linux**：纯 Node 的 passphrase protector。`vault.keyProtector: "auto"` 在所有非 Windows
+  平台都映射为 `passphrase`；没有系统钥匙串集成。
+- **passphrase**：始终可用，可用 `vault.keyProtector: "passphrase"` 显式选择；非 Windows 平台默认使用，
+  Windows 上 DPAPI 不可用时也使用。UI 会报告降级；此时安全性降到 passphrase + 机器绑定。
 - **memory**：仅测试使用。
 
 **设备绑定。** HKDF 的 salt 包含机器身份摘要（Windows 用 `MachineGuid`，其他平台用 hostname + 用户名
@@ -99,8 +99,10 @@ lost-keyfile 状态，而不是在旧行上静默初始化新库。需要可恢�
   作为失败码返回并审计。
 - 用户主动的 UI 操作（添加、轮换、删除、allowlist、页面导出）不会要求用户批准自己的点击；页面直接
   调用内部操作并写各自的审计行。
-- `memory_export`/`exportBackup` 不走审批：模型只拿到文件路径与计数，永远拿不到文档，文件写在用户的
-  data directory 内。UI 备份方法把文本返回给**用户**的浏览器下载。
+- `memory_export`/`exportBackup` 不走审批：模型只拿到文件路径与计数，永远拿不到文档。工具导出被限制在
+  `<dataDir>/exports` 内：模型只能给文件名，绝对路径、`~` 展开或 `..` 逃逸都会以 `path-not-allowed`
+  拒绝，因此一次工具调用无法覆盖 `memory.db`、`vault-key.json` 或任意用户文件。UI 备份方法把文本返回
+  给**用户**的浏览器下载。
 
 ## 7. 导出与备份
 
@@ -109,11 +111,20 @@ lost-keyfile 状态，而不是在旧行上静默初始化新库。需要可恢�
   secret。测试会用 canary secret 与已存 blob 字节深度扫描导出字符串。
 - 只给 `passphrase` 时，整个文档用全新 scrypt salt 派生的密钥做 AES-256-GCM 封装
   （`{encrypted:true, kdf, nonce, tag, ciphertext}`）。导入会自动识别并解密；缺失或错误 passphrase
-  会在写入任何数据之前报告 `wrong-passphrase`。
+  会在写入任何数据之前报告 `wrong-passphrase`。显式传入**空字符串**会被拒绝（`invalid-passphrase`），
+  绝不静默退化为明文导出；只有完全不传该参数才会写出未加密文档。
 - Vault secret 只通过既有的 `exportVault` 路径导出：新 salt 的 `scrypt(passphrase)` 派生的
-  AES-256-GCM blob，写入 `vault.secretsCipher`。导入需要相同 passphrase 与已解锁的保险库。
+  AES-256-GCM blob，写入 `vault.secretsCipher`。导入需要相同 passphrase 与已解锁的保险库。导入时先
+  写记忆并提交事务，再应用 vault blob；保险库锁定或 secrets passphrase 错误时返回带 `warnings` 的
+  部分结果，既不会丢弃已导入的记忆，也不会静默成功。
+- 导出与导入使用同一组上限（`l0` 4000 字符、`l1` 100k、`l2` 1M、最多 64 个 128 字符标签、
+  provenance JSON 有上限）。超长值在导出时被截断（超大 provenance 被丢弃）并计入 `warnings`，
+  因此本插件写出的文档一定能通过自己的导入校验。
 - 导入是严格的：未知属性忽略、已知属性做类型校验、长度有界、数值范围 clamp、重复 id 拒绝、文件大小
   上限 50 MiB。`replace` 在一个事务里清空记忆、链接与命中，但**永不**清空保险库。
+- 向量永不导出。新库导入后没有向量，关键词（FTS）检索立即可用；`memory_reindex` 会为缺少向量的
+  active 记忆重新生成 embedding（每次默认 100，上限 500），未配置 embedding provider 时返回
+  `degraded`。
 - 只有元数据的 Vault 区块仅供查看。它不会被写成 `vault_entries` 行，因为没有密文的条目将永久不可读，
   还会伪装成"丢失密钥文件"。
 

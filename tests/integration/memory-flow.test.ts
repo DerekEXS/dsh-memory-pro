@@ -130,6 +130,7 @@ test('save three memories, search one, record hits and report stats', async () =
       'memory_get',
       'memory_import',
       'memory_pin',
+      'memory_reindex',
       'memory_save',
       'memory_search',
       'memory_stats',

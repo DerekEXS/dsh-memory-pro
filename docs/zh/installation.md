@@ -7,7 +7,7 @@
 
 | 要求 | 说明 |
 | --- | --- |
-| Node.js >= 22.5 | 插件使用 `node:sqlite`（Node 内置，无需原生编译）。`node --version` 必须是 22.5 或更高。 |
+| Node.js >= 22.5 | 插件使用 `node:sqlite`（Node 内置，无需原生编译）。`node --version` 必须是 22.5 或更高。Node 22.5 的 `node:sqlite` 仍需 `--experimental-sqlite`，且该版本没有内置 TypeScript type stripping（本仓库测试为 `.ts`）；CI 把 22.5 作为非阻塞探针（`continue-on-error`），门禁是 Node 24。 |
 | 支持插件的 DSH | 宿主必须提供 `tools` 与 `systemPrompt` 服务；UI 部分需要 DSH Web client。 |
 | 每个模型 provider 的凭据 | 存在 DSH credential store；插件只保存**引用**（`apiKeyRef`）。 |
 | 可选：provider 端点 | 未配置 embedding/rerank/抽取时，插件仍可用关键词保存与检索记忆，自动抽取保持关闭。 |
@@ -91,8 +91,8 @@ Web client 提供。
 
 - 插件以**空配置**加载即可使用：手动保存与关键词检索立即可用。
 - 保险库初始为**锁定**。打开 **记忆 → Vault**，首次使用时输入 passphrase 创建，或使用已设置的
-  passphrase 解锁。Windows 上用 DPAPI 保护密钥；其他平台在可用时使用 Keychain/`secret-tool`，
-  否则使用 passphrase protector。
+  passphrase 解锁。Windows 上用 DPAPI 保护密钥；macOS/Linux 的 `keyProtector: "auto"` 使用纯 Node
+  的 passphrase protector，Windows 上 DPAPI 不可用时也会回退到它。
 - passphrase **无法找回**。若 Vault 已有条目而密钥文件丢失，UI 会拒绝创建新库（否则现有条目将永久
   无法解密），并要求恢复密钥文件。普通记忆不受影响。
 - 在另一台机器恢复保险库请用 `vault_export` → `vault_import`（或带 `includeVault` 的完整备份导出），
@@ -125,14 +125,18 @@ provider 示例见 [configuration.md](configuration.md)，完整威胁模型见 
 | 不会自动产生记忆 | 抽取被关闭（`extraction.enabled`）、模型路由未设置（`extraction.model: "session"` 但没有默认模型）、provider 调用失败，或文本未通过准入门槛。检查库与插件日志；手动 `memory_save` 仍可用。 |
 | vault 工具返回 `vault-locked` | 在 **记忆 → Vault** 解锁。自动锁定默认空闲 15 分钟后触发。 |
 | reveal/export/delete 返回 `approval-unavailable` | 宿主没有挂载审批服务，安全路径被拒绝。用户主动操作请用设置/记忆页面，或挂载审批服务。 |
-| 出现 `vault key protection degraded` 警告 | DPAPI/Keychain/`secret-tool` 不可用，已使用 passphrase protector。保险库可用，但安全等级降低为 passphrase。 |
+| 出现 `vault key protection degraded` 警告 | DPAPI 不可用，已使用 passphrase protector。保险库可用，但安全等级降低为 passphrase + 机器绑定。 |
 | 面板没有出现 | 客户端半未加载：刷新 DSH Web，确认包已安装进 profile，并检查浏览器控制台的 client contribution 错误。 |
 | 高并发下 `SQLITE_BUSY` | 数据库已启用 WAL 与 5 秒 busy timeout。重试；尽量避免两个 DSH 进程共用同一个 `dataDir`。 |
 
 ## 9. 备份
 
-- **记忆与链接**：带 passphrase 的 `memory_export`，或 UI 的 `exportBackup` 方法。
+- **记忆与链接**：带 passphrase 的 `memory_export`（文件留在 `<dataDir>/exports` 内，越界的 `path`
+  会以 `path-not-allowed` 拒绝），或 Vault 标签页的备份区块（`exportBackup`/`importBackup`）。
 - **保险库**：带 passphrase 的 `vault_export`（需审批），或在已解锁时用 `memory_export` +
   `includeVault` + passphrase。
+- **在另一台机器导入后**：备份不含向量。关键词（FTS）检索立即可用；运行 `memory_reindex` 为缺少
+  向量的 active 记忆重新生成 embedding（每次默认 100、上限 500；未配置 embedding provider 时返回
+  `degraded`）。
 - **整个数据库**：DSH 停止后一起复制 `memory.db`（含 WAL）与 `vault-key.json`。注意：直接复制文件不能
   跨机器使用 Vault（密钥文件与机器绑定），跨机器请用加密导出。

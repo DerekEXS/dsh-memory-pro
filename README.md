@@ -50,9 +50,10 @@ DSH credential store, and the encrypted vault uses only `node:crypto`.
 
 - **Node.js >= 22.5** (the plugin uses `node:sqlite`; no native module and no build step at install).
 - A **DSH** installation with plugin support (Cordis). The plugin injects `tools` and `systemPrompt`.
-- Supported platforms: Windows, macOS and Linux. The vault key protector uses DPAPI on Windows,
-  Keychain on macOS and `secret-tool` on Linux, and falls back to a passphrase protector when the OS
-  facility is unavailable.
+- Supported platforms: Windows, macOS and Linux. The vault key protector is DPAPI on Windows; on
+  macOS and Linux (or when DPAPI is unavailable) `vault.keyProtector: "auto"` resolves to the
+  pure-Node passphrase protector. Only the `dpapi`, `passphrase` and test-only `memory` protectors
+  are implemented.
 
 ---
 
@@ -165,6 +166,7 @@ after the plugin reloads; every other value is read from the plugin configuratio
 | `memory_pin` / `memory_unpin` | Pin a memory at L1 (injected; exempt from automatic tier moves) or release it. |
 | `memory_search` | Hybrid search (L2 first, L3 fallback) over scopes, kinds, projects and tiers. Records hits. |
 | `memory_stats` | Store size, tier/scope distribution, configured providers and degraded state. |
+| `memory_reindex` | Re-embed active memories that have no vector (for example after an import). `limit` defaults to 100 and is capped at 500; without an embedding provider it reports `degraded` instead of failing. |
 | `memory_export` | Write the store to a JSON file and return only the path and counts. Optional passphrase encryption; vault secrets only with `includeVault` + passphrase + unlocked vault. |
 | `memory_import` | Import a document with `merge` (upsert by id) or `replace` (clear memories/links/hits first; the vault is kept). |
 | `vault_add` | Encrypt a secret into the vault; returns its id and `{{vault:<id>}}` placeholder. |
@@ -190,12 +192,12 @@ after the plugin reloads; every other value is read from the plugin configuratio
 | Settings → Memory | Read-only provider summary and vault state; editable injection, retrieval, project and dream settings. |
 | Memory → Memories | Search and filter, paginate, open a memory, edit text/tags/importance, delete, restore archived rows. Viewing a memory is not counted as a hit. |
 | Memory → Tiers | L1/L2/L3 columns, manual promote/demote, pin/unpin, recent tier transitions, "run dream now". |
-| Memory → Vault | Create/unlock/lock the vault, list entry metadata, add/rotate/delete entries, edit host allowlists, read the vault audit log. Secrets are never displayed. |
+| Memory → Vault | Create/unlock/lock the vault, list entry metadata, add/rotate/delete entries, edit host allowlists, read the vault audit log, and use the backup section to download a backup document or import one (optional passphrase). Secrets are never displayed. |
 | Memory → Dream & health | Store/vault/provider health, alerts, recent hits, stored dream-run history and a manual run button. |
 
-A dedicated **import/export page** is not part of this release; the backup Remote methods
-(`exportBackup`, `importBackup`) are already on the `memory` namespace for the UI that follows. Use
-the `memory_export`/`memory_import` tools, or the Vault page for vault blobs, until then.
+There is no dedicated import/export page. The **backup section of the Vault tab** provides the two UI
+actions (download a backup document, choose a file to import) on top of `exportBackup`/`importBackup`;
+the agent-facing `memory_export`/`memory_import` tools write and read files inside the data directory.
 
 ---
 
@@ -238,30 +240,41 @@ index renders as a separate `<project-context trust="untrusted">` block.
 
 Two layers share one document format:
 
-- **CLI/agent tools**: `memory_export` writes a file (default
+- **Agent tools**: `memory_export` writes a file under `<dataDir>/exports/` (default
   `<dataDir>/exports/memory-<ISO timestamp>.json`, mode `0600` where the OS supports it, written to a
   temp file and renamed) and returns only `{ok, path, bytes, memories, links, vaultEntries,
-  encrypted}`. `memory_import` reads a file up to 50 MiB and applies `merge` or `replace`.
-- **UI Remote methods** (for the next UI iteration): `exportBackup` returns the document text for the
-  user to download and `importBackup` restores it.
+  encrypted, warnings}`, never the document. `path` is a file name relative to that directory: an
+  absolute path, `~` expansion or `..` escape is refused with `path-not-allowed`, so one tool call can
+  never overwrite `memory.db` or `vault-key.json`. `memory_import` reads a file up to 50 MiB and
+  applies `merge` or `replace`.
+- **UI**: the backup section of the Vault tab returns the document text for download and restores a
+  chosen file through `exportBackup`/`importBackup`.
 
 What a document contains: every memory text column, tags, provenance, tier/status, counters and
-timestamps, plus all links and vault entry metadata. What it never contains: embeddings (they are
-rebuilt), hit history, audit rows, dream runs, vault ciphertext/nonces/tags/fingerprints and
-plaintext secrets.
+timestamps, plus all links and vault entry metadata. What it never contains: embeddings, hit history,
+audit rows, dream runs, vault ciphertext/nonces/tags/fingerprints and plaintext secrets.
 
+- An export applies the **same bounds as an import** (`l0` 4000 characters, `l1` 100k, `l2` 1M, 64
+  tags of 128 characters, bounded provenance JSON). An oversized field is truncated (an oversized
+  provenance is dropped) and counted in `warnings`, so a document this plugin wrote can always be
+  imported again.
 - `passphrase` alone encrypts the **whole document** with AES-256-GCM under `scrypt(passphrase)`; the
   file becomes an `{encrypted:true, kdf, nonce, tag, ciphertext}` envelope and `memory_import`
-  detects it automatically.
+  detects it automatically. An explicitly empty passphrase is rejected (`invalid-passphrase`) and
+  never silently degrades to plaintext; omitting the argument writes an unencrypted document, which
+  is why the tool description warns that memory text can be sensitive.
 - `includeVault` + `passphrase` + an unlocked vault adds `vault.secretsCipher`, an encrypted blob of
   all vault entries produced by the same export code as `vault_export`. A document without that blob
-  is still importable while the vault is locked; a document with it needs an unlocked vault and the
-  passphrase.
+  is still importable while the vault is locked; a document with it imports its memory rows first and
+  the secrets afterwards, so a wrong secrets passphrase or a locked vault produces a **partial result
+  with a `warnings` entry** instead of discarding the memory import.
 - Vault **metadata** without a secrets blob is informational. A metadata-only import never writes a
   `vault_entries` row, because a row without ciphertext would be permanently unreadable.
 
-> After importing on a fresh machine, embeddings are empty by design. Searches keep working through
-> FTS; vectors are rebuilt by the embedding pipeline (or the dream run) for rows that need them.
+> Embeddings are **not** exported. After importing on a fresh machine, keyword (FTS) search works
+> immediately; run `memory_reindex` to rebuild vector search for rows without a vector. Each run
+> embeds at most `limit` memories (default 100, maximum 500) and reports `degraded: true` without
+> changing anything when no embedding provider is configured.
 
 ---
 
@@ -272,10 +285,10 @@ The short version; the full model is in [docs/en/security.md](docs/en/security.m
 - **Injected content is untrusted.** Memory and project blocks are data, not instructions, and stored
   text is escaped so it cannot forge the wrapper markers.
 - **Vault key hierarchy**: a random 32-byte master key encrypts every entry; the wrapping key is
-  `HKDF-SHA256(R || scrypt(passphrase), salt = device binding)`, `R` is protected by DPAPI/Keychain/
-  `secret-tool` (or a passphrase fallback), and only the wrapped keys and KDF parameters live in
-  `<dataDir>/vault-key.json`. Deleting that file or forgetting the passphrase makes the vault
-  entries unrecoverable; ordinary memories are unaffected.
+  `HKDF-SHA256(R || scrypt(passphrase), salt = device binding)`, `R` is wrapped by DPAPI on Windows
+  or by the pure-Node passphrase protector on macOS/Linux (and whenever DPAPI is unavailable), and
+  only the wrapped keys and KDF parameters live in `<dataDir>/vault-key.json`. Deleting that file or
+  forgetting the passphrase makes the vault entries unrecoverable; ordinary memories are unaffected.
 - **Auto-capture happens before the model sees text**: secrets are vaulted (or redacted as
   `[REDACTED:<pattern>]` when the vault is off/locked) and the extraction model only ever receives
   placeholders.
@@ -331,6 +344,11 @@ Requirements for contributors:
 - No new runtime dependencies. Cryptography is `node:crypto`, storage is `node:sqlite`.
 - Tests must not touch the network: provider HTTP is injected, and model/approval services are
   scripted test doubles.
+- **Node 22.5 is a probe, not the gate**: 22.5 introduced `node:sqlite`, but it has no built-in
+  TypeScript type stripping (the test suite is `.ts`) and `node:sqlite` still needs
+  `--experimental-sqlite` there. CI therefore runs the 22.5 job with `continue-on-error: true` as a
+  minimum-version probe and gates on Node 24. The declared runtime floor remains `>= 22.5` with
+  `node:sqlite` enabled.
 - **OCR review gate (mandatory)**: every feature branch / milestone must be reviewed with the
   code review workflow before merge — `diff preview` selects the changed files,
   `review rules` resolves the applicable rules, and the reviewer model performs the per-file review; fixes

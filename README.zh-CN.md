@@ -39,8 +39,9 @@
 
 - **Node.js >= 22.5**（使用 `node:sqlite`；安装时无需原生模块、无需编译）。
 - 支持插件（Cordis）的 **DSH** 安装；本插件注入 `tools` 与 `systemPrompt`。
-- 支持 Windows、macOS、Linux。保险库 KeyProtector 在 Windows 使用 DPAPI、macOS 使用 Keychain、
-  Linux 使用 `secret-tool`；系统设施不可用时降级为 passphrase protector。
+- 支持 Windows、macOS、Linux。保险库 KeyProtector 在 Windows 使用 DPAPI；macOS/Linux（或 DPAPI 不可用
+  时）`vault.keyProtector: "auto"` 解析为纯 Node 的 passphrase protector。实现中只有 `dpapi`、
+  `passphrase` 与仅测试使用的 `memory` 三种 protector。
 
 ---
 
@@ -148,6 +149,7 @@ key 引用与原始密钥不会出现在工具结果、UI 设置或日志中。�
 | `memory_pin` / `memory_unpin` | 将记忆 pin 在 L1（自动注入、豁免自动分级迁移）或解除。 |
 | `memory_search` | 按 scope/kind/project/tier 混合检索（先 L2，必要时回退 L3），并记录命中。 |
 | `memory_stats` | 库大小、分级/scope 分布、provider 配置状态与降级状态。 |
+| `memory_reindex` | 为缺少向量的 active 记忆重新生成 embedding（例如导入之后）。`limit` 默认 100、上限 500；没有可用 embedding provider 时返回 `degraded` 而不是报错。 |
 | `memory_export` | 把库写入 JSON 文件，只返回路径与计数。可加 passphrase 整体加密；Vault secrets 仅在 `includeVault` + passphrase + 已解锁时导出。 |
 | `memory_import` | 导入文档：`merge`（按 id upsert）或 `replace`（先清空记忆/链接/命中，Vault 保留）。 |
 | `vault_add` | 加密一个 secret 入保险库，返回 id 与 `{{vault:<id>}}` 占位符。 |
@@ -173,12 +175,12 @@ key 引用与原始密钥不会出现在工具结果、UI 设置或日志中。�
 | 设置 → 记忆 | 只读的 provider 摘要与保险库状态；可编辑注入、检索、项目与梦境设置。 |
 | 记忆 → Memories | 搜索过滤、分页、查看详情、编辑文本/tags/importance、删除、恢复归档。查看详情不计命中。 |
 | 记忆 → Tiers | L1/L2/L3 三列、手动升/降级、pin/unpin、最近迁移流水、"立即运行梦境"。 |
-| 记忆 → Vault | 创建/解锁/锁定保险库、查看条目元数据、添加/轮换/删除、编辑域名 allowlist、查看保险库审计日志。secret 永不显示。 |
+| 记忆 → Vault | 创建/解锁/锁定保险库、查看条目元数据、添加/轮换/删除、编辑域名 allowlist、查看保险库审计日志，以及用备份区块下载备份文档或导入备份（可填 passphrase）。secret 永不显示。 |
 | 记忆 → Dream & health | 库/保险库/provider 健康、告警、最近命中、梦境运行历史与手动运行按钮。 |
 
-本版本**不包含独立的导入导出页面**；备份 Remote 方法（`exportBackup`、`importBackup`）已经出现在
-`memory` 命名空间，留给后续 UI。在此之前请使用 `memory_export`/`memory_import` 工具，或在 Vault
-页面处理 vault blob。
+本版本**不包含独立的导入导出页面**。**Vault 标签页的备份区块**提供两个 UI 操作（下载备份文档、
+选择文件导入），底层是 `exportBackup`/`importBackup`；面向 agent 的 `memory_export`/`memory_import`
+工具则在数据目录内读写文件。
 
 ---
 
@@ -215,25 +217,36 @@ key 引用与原始密钥不会出现在工具结果、UI 设置或日志中。�
 
 两种入口共用同一文档格式：
 
-- **工具入口**：`memory_export` 写文件（默认 `<dataDir>/exports/memory-<ISO 时间戳>.json`；操作系统
-  支持时权限 `0600`，先写临时文件再 rename），只返回 `{ok, path, bytes, memories, links,
-  vaultEntries, encrypted}`。`memory_import` 读取不超过 50 MiB 的文件，按 `merge` 或 `replace` 应用。
-- **UI Remote 方法**（供后续 UI 使用）：`exportBackup` 返回文档文本供用户下载，`importBackup` 恢复。
+- **工具入口**：`memory_export` 在 `<dataDir>/exports/` 下写文件（默认
+  `<dataDir>/exports/memory-<ISO 时间戳>.json`；操作系统支持时权限 `0600`，先写临时文件再 rename），
+  只返回 `{ok, path, bytes, memories, links, vaultEntries, encrypted, warnings}`，永不返回文档内容。
+  `path` 只能是该目录内的相对文件名：绝对路径、`~` 展开或 `..` 逃逸一律以 `path-not-allowed`
+  拒绝，因此一次工具调用无法覆盖 `memory.db` 或 `vault-key.json`。`memory_import` 读取不超过
+  50 MiB 的文件，按 `merge` 或 `replace` 应用。
+- **UI 入口**：Vault 标签页的备份区块返回文档文本供下载，并可通过 `exportBackup`/`importBackup`
+  恢复所选文件。
 
 文档包含：全部记忆文本列、tags、provenance、分级/状态、计数与时间戳，全部链接，以及 Vault 条目
-元数据。文档永不包含：向量（会重建）、命中历史、审计行、梦境运行记录、Vault 密文/nonce/tag/
-fingerprint 与明文 secret。
+元数据。文档永不包含：向量、命中历史、审计行、梦境运行记录、Vault 密文/nonce/tag/fingerprint
+与明文 secret。
 
+- 导出与导入使用**同一组上限**（`l0` 4000 字符、`l1` 100k、`l2` 1M、最多 64 个标签且每个 128
+  字符、provenance JSON 有上限）。超长字段在导出时被截断（超大 provenance 被丢弃）并计入
+  `warnings`，因此本插件写出的文档一定可以被重新导入。
 - 只给 `passphrase` 时，整个文档用 AES-256-GCM（`scrypt(passphrase)` 派生密钥）封装为
-  `{encrypted:true, kdf, nonce, tag, ciphertext}`；`memory_import` 会自动识别并解密。
+  `{encrypted:true, kdf, nonce, tag, ciphertext}`；`memory_import` 会自动识别并解密。显式传入
+  **空字符串**会被拒绝（`invalid-passphrase`），绝不静默退化为明文；不传该参数才会写出未加密
+  文档，因此工具描述会警告记忆文本可能敏感。
 - `includeVault` + `passphrase` + 已解锁保险库时，额外写入 `vault.secretsCipher`：由与
   `vault_export` 相同的代码产生的全体条目加密 blob。没有该 blob 的文档在保险库锁定时也能导入；
-  有该 blob 的文档需要已解锁的保险库与正确 passphrase。
+  有该 blob 的文档先导入记忆行、再导入 secrets，因此错误的 secrets passphrase 或锁定保险库会得到
+  **带 `warnings` 的部分结果**，而不是丢弃整次记忆导入。
 - 只有元数据、没有 secrets blob 时，Vault **元数据仅供查看**。纯元数据导入不会写入
   `vault_entries` 行，因为没有密文的条目将永远无法解密，还会造成"丢失密钥文件"的错误信号。
 
-> 在新机器导入后，向量按设计为空。检索仍可依靠 FTS 工作；需要向量的行会由 embedding 管线（或梦境）
-> 重建。
+> 向量**不会导出**。在新机器导入后，关键词（FTS）检索立即可用；为缺少向量的记忆重建向量检索请
+> 运行 `memory_reindex`。每次最多处理 `limit` 条（默认 100，上限 500）；未配置 embedding provider
+> 时返回 `degraded: true` 且不修改任何行。
 
 ---
 
@@ -243,9 +256,9 @@ fingerprint 与明文 secret。
 
 - **注入内容不可信**：记忆与项目区块是数据不是指令；存储文本会被转义，无法伪造包装标记。
 - **保险库密钥层级**：随机 32 字节主密钥加密每个条目；包裹密钥为
-  `HKDF-SHA256(R || scrypt(passphrase), salt = 设备绑定)`，`R` 由 DPAPI/Keychain/`secret-tool`
-  （或 passphrase 兜底）保护，`<dataDir>/vault-key.json` 只保存被包裹的密钥与 KDF 参数。
-  删除该文件或忘记 passphrase 会使保险库条目无法恢复；普通记忆不受影响。
+  `HKDF-SHA256(R || scrypt(passphrase), salt = 设备绑定)`，`R` 在 Windows 上由 DPAPI、在
+  macOS/Linux（及 DPAPI 不可用时）由纯 Node 的 passphrase protector 保护，`<dataDir>/vault-key.json`
+  只保存被包裹的密钥与 KDF 参数。删除该文件或忘记 passphrase 会使保险库条目无法恢复；普通记忆不受影响。
 - **自动入库发生在模型看到文本之前**：密钥先进保险库（保险库关闭/锁定时打码为
   `[REDACTED:<pattern>]`），抽取模型只会看到占位符。
 - **`vault_use` 仅限 HTTP(S)**：必须命中条目 allowlist（空 allowlist 拒绝所有 host），不跟随
@@ -296,6 +309,10 @@ npm pack --dry-run              # 查看发布文件清单
 
 - 不新增运行时依赖：加密用 `node:crypto`，存储用 `node:sqlite`。
 - 测试不得联网：provider HTTP 由注入的 fake 提供，模型/审批服务使用脚本化测试替身。
+- **Node 22.5 只是探针，不是门禁**：22.5 引入了 `node:sqlite`，但没有内置 TypeScript type
+  stripping（测试套件是 `.ts`），且该版本的 `node:sqlite` 仍需 `--experimental-sqlite`。因此 CI
+  中 22.5 job 设为 `continue-on-error: true` 作为最低版本探针，门禁是 Node 24。声明的最低运行时
+  仍为 `>= 22.5` 且需启用 `node:sqlite`。
 - **OCR 审查门禁（强制）**：每个功能分支/里程碑合并前必须走 code review 流程：
   `diff preview` 选择改动文件，`review rules` 取出适用规则，由宿主模型逐文件审查，修复记录随分支保存；
   发版前对发布范围再完整审查一次。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。

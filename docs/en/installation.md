@@ -7,7 +7,7 @@ tools, the slash commands, the Remote namespace and the Web UI.
 
 | Requirement | Notes |
 | --- | --- |
-| Node.js >= 22.5 | The plugin uses `node:sqlite` (bundled with Node, no native build). `node --version` must report 22.5 or newer. |
+| Node.js >= 22.5 | The plugin uses `node:sqlite` (bundled with Node, no native build). `node --version` must report 22.5 or newer. On Node 22.5 `node:sqlite` is still behind `--experimental-sqlite`, and that release has no built-in TypeScript type stripping (this repository's tests are `.ts`); CI runs 22.5 as a non-blocking probe (`continue-on-error`) and gates on Node 24. |
 | DSH with plugin support | The host must provide the `tools` and `systemPrompt` services. The UI half needs the DSH Web client. |
 | A credential for each model provider | Stored in the DSH credential store; the plugin only holds the **reference** (`apiKeyRef`). |
 | Optional: a provider endpoint | Without embedding/rerank/extraction configuration the plugin still stores and searches memories by keyword; auto-extraction stays off. |
@@ -97,8 +97,9 @@ safe.
 - The plugin loads with an **empty configuration** and works immediately for manual saves and keyword
   search.
 - The vault starts **locked**. Open **Memory → Vault** and create it with a passphrase (first run), or
-  unlock it with the passphrase you chose. On Windows the key is protected with DPAPI; other platforms
-  use Keychain/`secret-tool` when available and otherwise the passphrase protector.
+  unlock it with the passphrase you chose. On Windows the key is protected with DPAPI; on macOS and
+  Linux `keyProtector: "auto"` uses the pure-Node passphrase protector, and Windows falls back to it
+  when DPAPI is unavailable.
 - The passphrase is **never recoverable**. If the key file is lost while vault entries exist, the UI
   refuses to create a new vault (which would make existing entries permanently undecryptable) and
   asks you to restore the key file. Ordinary memories are unaffected by this state.
@@ -135,15 +136,20 @@ Removing the plugin row stops the plugin but leaves data on disk. To remove ever
 | No memories appear automatically | Extraction is off (`extraction.enabled`), the model route is unset (`extraction.model: "session"` with no default model), the provider call failed, or the text did not pass admission thresholds. Check the store and the plugin log; manual `memory_save` still works. |
 | `vault-locked` from vault tools | Unlock the vault in **Memory → Vault**. Auto-lock defaults to 15 idle minutes. |
 | `approval-unavailable` from reveal/export/delete | The host has no approval service mounted, so the safe path is refused. Use the settings UI for user-driven export/delete, or mount the approval service. |
-| `VAULT key protection degraded` warning | DPAPI/Keychain/`secret-tool` is unavailable; the passphrase protector is used. The vault works but security is reduced to the passphrase. |
+| `VAULT key protection degraded` warning | DPAPI is unavailable, so the passphrase protector is used. The vault works but security is reduced to the passphrase plus the machine binding. |
 | The panel does not appear | The client half was not loaded: reload DSH Web, confirm the package is installed in the profile, and check the browser console for a failed client contribution. |
 | `SQLITE_BUSY` under heavy parallel use | The database enables WAL and a 5 s busy timeout. Retry; avoid running two DSH processes against the same `dataDir` if possible. |
 
 ## 9. Backups
 
-- **Memories and links**: `memory_export` with a passphrase, or the UI `exportBackup` method.
+- **Memories and links**: `memory_export` with a passphrase (the file stays under
+  `<dataDir>/exports`; a `path` that escapes it is refused with `path-not-allowed`), or the backup
+  section of the Vault tab (`exportBackup` / `importBackup`).
 - **Vault**: `vault_export` (approval-gated) with a passphrase, or `memory_export` with
   `includeVault` + passphrase while the vault is unlocked.
+- **After importing on another machine**: vectors are not part of a backup. Keyword (FTS) search works
+  immediately; run `memory_reindex` to recompute embeddings for active memories that have none
+  (default 100 per run, 500 maximum; `degraded` when no embedding provider is configured).
 - **Whole database**: copy `memory.db` (and WAL) and `vault-key.json` together while DSH is stopped.
   A file copy is not portable between machines for the vault: the key file is machine-bound. Use the
   encrypted export to move a vault.

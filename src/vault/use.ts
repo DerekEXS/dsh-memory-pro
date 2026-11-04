@@ -115,7 +115,7 @@ export interface VaultRuntime {
    */
   openRaw?(): Buffer | undefined
   /** Optional keyed fingerprint, matching `fingerprintOf` of the vault key. */
-  fingerprint?(secret: string): string
+  fingerprint?(secret: string): string | null
 }
 
 /** One approval ask, structurally equal to the DSH approval request subset used. */
@@ -343,12 +343,21 @@ export function newVaultId(): string {
   return randomBytes(16).toString('base64url')
 }
 
-/** Compute the vault fingerprint with whatever the runtime offers. */
+/**
+ * Compute the vault fingerprint with whatever the runtime offers.
+ *
+ * A runtime that cannot fingerprint returns `null`; an empty string is treated
+ * the same way, because an empty fingerprint would collide with every other
+ * entry that also carries one.
+ */
 export function fingerprintVaultSecret(
   runtime: VaultRuntime,
   secret: string,
 ): string | null {
-  if (typeof runtime.fingerprint === 'function') return runtime.fingerprint(secret)
+  if (typeof runtime.fingerprint === 'function') {
+    const value = runtime.fingerprint(secret)
+    return typeof value === 'string' && value !== '' ? value : null
+  }
   const raw = runtime.openRaw?.()
   return Buffer.isBuffer(raw) ? fingerprintOf(raw, secret) : null
 }

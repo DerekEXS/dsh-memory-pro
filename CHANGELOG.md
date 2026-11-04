@@ -53,8 +53,8 @@ import/export and release preparation).
 **Encrypted vault (M6)**
 
 - AES-256-GCM entry encryption under a random master key; key wrapping by
-  `HKDF-SHA256(R || scrypt(passphrase))` with machine binding, DPAPI/Keychain/`secret-tool` protectors
-  and a passphrase fallback.
+  `HKDF-SHA256(R || scrypt(passphrase))` with machine binding, a DPAPI protector on Windows and a
+  pure-Node passphrase protector on macOS/Linux (and whenever DPAPI is unavailable).
 - `vault_add`, `vault_list`, `vault_rotate`, `vault_use`, `vault_reveal`, `vault_delete`,
   `vault_export`, `vault_import`.
 - `{{vault:<id>}}` placeholders that never expand in prompts, HTTP(S)-only `vault_use` with a
@@ -72,17 +72,29 @@ import/export and release preparation).
 
 **Import/export (T18)**
 
-- `memory_export` writes the store to a JSON file (atomic temp+rename, `0600` where supported) and
-  returns only the path and counts; optional whole-document passphrase encryption using scrypt +
-  AES-256-GCM.
+- `memory_export` writes the store to a JSON file under `<dataDir>/exports` (atomic temp+rename,
+  `0600` where supported) and returns only the path, counts and truncation warnings. `path` is a file
+  name relative to that directory: absolute paths, `~` and `..` escapes are refused with
+  `path-not-allowed`, so a tool call can never overwrite `memory.db` or `vault-key.json`. Optional
+  whole-document passphrase encryption using scrypt + AES-256-GCM; an explicitly empty passphrase is
+  rejected (`invalid-passphrase`) instead of silently exporting plaintext.
+- `memory_reindex` recomputes embeddings for active memories that have none (after an import, where
+  vectors are deliberately absent): default 100 per run, maximum 500, and a `degraded` result when no
+  embedding provider is configured.
 - `memory_import` with `merge` (upsert by id, file wins, `updatedAt` keeps the newer value) and
   `replace` (clears memories, links and hits; the vault is preserved) strategies, strict document
   validation and a 50 MiB limit.
+- Export applies the same bounds as import (`l0` 4000, `l1` 100k, `l2` 1M, 64 tags, bounded
+  provenance); oversized values are truncated (an oversized provenance is dropped) and reported in
+  `warnings`, so an exported document always imports.
 - Optional passphrase-encrypted `vault.secretsCipher` blob (reusing `exportVault`) so vault entries can
-  follow a backup to another machine.
-- UI `exportBackup` / `importBackup` Remote methods for the backup page planned for a later release.
-- Embeddings, hit history, audit rows and dream runs are deliberately not exported; imported rows are
-  re-embedded and FTS is rebuilt after an import.
+  follow a backup to another machine. Memory rows commit first and the vault blob is applied after
+  them; a locked vault or wrong secrets passphrase yields a partial result with a `warnings` entry
+  instead of discarding the memory import.
+- The Vault tab has a minimal backup section (download a backup document, import a chosen file, with
+  an optional passphrase) backed by the `exportBackup` / `importBackup` Remote methods.
+- Embeddings, hit history, audit rows and dream runs are deliberately not exported; FTS is rebuilt
+  after an import, and `memory_reindex` restores vector search.
 
 **Documentation and release**
 
@@ -106,7 +118,10 @@ import/export and release preparation).
 ### Known limitations
 
 - No automated browser/E2E test: the Web UI must be verified in DSH Web after installation.
-- The Web UI ships without a dedicated import/export page and without a project-management page; the
-  backup Remote methods are available for a later UI iteration.
+- The Web UI ships without a dedicated import/export page (the Vault tab's backup section covers
+  export/import) and without a project-management page.
+- On Node 22.5 the `node:sqlite` module still needs `--experimental-sqlite`, and that release cannot
+  run the `.ts` test suite without an external type-stripping step; CI treats 22.5 as a
+  `continue-on-error` minimum-version probe and gates on Node 24.
 - Symbol-level code intelligence is out of scope; pair the plugin with a codebase-memory MCP server.
 - The optional LanceDB cold-pool vector index (M8) is not part of this release.
