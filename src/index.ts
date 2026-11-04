@@ -1137,6 +1137,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   const semanticConfig: SemanticConfig = {
     enabled: config.dream.semantic.enabled,
     batchSize: config.dream.semantic.batchSize,
+    maxRows: config.dream.semantic.maxRows,
     maxMerges: config.dream.semantic.maxMerges,
     mergeThreshold: config.dream.semantic.mergeThreshold,
     maxLlmCalls: config.dream.llmMaxCalls,
@@ -1156,7 +1157,6 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
               db,
               generate: semanticGenerator,
               embedder: similarity?.embedder ?? null,
-              vectorIndex: similarity?.vectorIndex ?? null,
               // T13 injects the project-index refresher here.
               now: nowMs,
               logger: dreamLogger,

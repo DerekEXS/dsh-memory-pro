@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -123,9 +123,24 @@ const V2_DDL = `
 ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
 `
 
+/**
+ * Schema v3: `memories.summarized_at`.
+ *
+ * The semantic dream phase rewrites an over-long overview or a memory with full
+ * text at most once per content version. The selection predicate compares this
+ * column with `updated_at`, so a memory is summarized again only after its
+ * content changed; the summary write itself does not touch `updated_at`, which
+ * keeps the tier idle clock stable. Existing rows start empty, so they are
+ * summarized on the first run of the new build.
+ */
+const V3_DDL = `
+ALTER TABLE memories ADD COLUMN summarized_at INTEGER;
+`
+
 const MIGRATIONS: Readonly<Record<number, string>> = {
   1: V1_DDL,
   2: V2_DDL,
+  3: V3_DDL,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {

@@ -181,6 +181,12 @@ export const Config = z.object({
           enabled: z.boolean().default(true),
           /** Active memories considered per merge batch. */
           batchSize: z.natural().default(10),
+          /**
+           * Hard cap on the active memories the dedupe job examines per run.
+           * Pairing happens in memory over their stored vectors, so this bounds
+           * both the read and the pairwise comparison of one dream run.
+           */
+          maxRows: z.natural().default(500),
           /** Consolidated pairs (merge + supersede) one run may apply. */
           maxMerges: z.natural().default(10),
           /** Cosine similarity at or above which a pair is offered to the model. */

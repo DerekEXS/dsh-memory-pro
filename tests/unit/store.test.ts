@@ -195,7 +195,7 @@ test('saveMemory maintains search_text and the FTS index', () => {
 test('migrate creates the full current schema and is idempotent on an empty database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 2)
+    assert.equal(SCHEMA_VERSION, 3)
     migrate(db)
     migrate(db)
     migrate(db)
@@ -231,6 +231,7 @@ test('migrate creates the full current schema and is idempotent on an empty data
       'embedding_signature',
       'vector',
       'pinned',
+      'summarized_at',
     ]) {
       assert.ok(columns.includes(column), `missing memories column ${column}`)
     }
@@ -239,7 +240,7 @@ test('migrate creates the full current schema and is idempotent on an empty data
   }
 })
 
-test('migrate upgrades a v1 database to v2 without losing memories', () => {
+test('migrate upgrades a v1 database to v3 without losing memories', () => {
   const db = new DatabaseSync(':memory:')
   try {
     migrate(db, 1)
@@ -249,28 +250,67 @@ test('migrate upgrades a v1 database to v2 without losing memories', () => {
       db.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>
     ).map((column) => column.name)
     assert.ok(!before.includes('pinned'), 'v1 has no pinned column yet')
+    assert.ok(!before.includes('summarized_at'), 'v1 has no summarized_at column yet')
 
     const id = saveMemory(db, {
       scope: 'user',
       kind: 'fact',
       l0: 'Survives the migration',
-      l1: 'Rows written before the v2 migration keep their content.',
+      l1: 'Rows written before the v3 migration keep their content.',
     })
 
     migrate(db)
-    assert.equal(schemaVersionOf(db), '2', 'the v1 to v2 migration bumps the version')
+    assert.equal(schemaVersionOf(db), '3', 'the v1 to v3 migration bumps the version')
 
-    const row = db.prepare('SELECT pinned, l0 FROM memories WHERE id = ?').get(id) as
-      | { pinned: number; l0: string }
+    const row = db.prepare('SELECT pinned, summarized_at, l0 FROM memories WHERE id = ?').get(id) as
+      | { pinned: number; summarized_at: number | null; l0: string }
       | undefined
     assert.ok(row, 'the v1 row survives the upgrade')
     assert.equal(row.pinned, 0, 'pinned defaults to 0 for existing rows')
+    assert.equal(row.summarized_at, null, 'summarized_at starts empty for existing rows')
     assert.equal(row.l0, 'Survives the migration')
-    assert.equal(getMemory(db, id)!.pinned, false, 'the decoded row reports the default')
+    const decoded = getMemory(db, id)!
+    assert.equal(decoded.pinned, false, 'the decoded row reports the default')
+    assert.equal(decoded.summarizedAt, null, 'the decoded row reports no summary yet')
 
     migrate(db)
+    migrate(db, 3)
+    assert.equal(schemaVersionOf(db), '3', 'repeating the migration is a no-op')
+  } finally {
+    db.close()
+  }
+})
+
+test('migrate upgrades a v2 database to v3 without losing memories or pins', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
     migrate(db, 2)
-    assert.equal(schemaVersionOf(db), '2', 'repeating the migration is a no-op')
+    assert.equal(schemaVersionOf(db), '2')
+    const before = (
+      db.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>
+    ).map((column) => column.name)
+    assert.ok(!before.includes('summarized_at'), 'v2 has no summarized_at column yet')
+
+    const id = saveMemory(db, {
+      scope: 'project',
+      kind: 'decision',
+      projectKey: 'repo',
+      l0: 'Pinned before the upgrade',
+      l1: 'The pin and the text survive the v3 migration.',
+    })
+    db.prepare('UPDATE memories SET pinned = 1, tier = 1 WHERE id = ?').run(id)
+
+    migrate(db)
+    assert.equal(schemaVersionOf(db), '3', 'the v2 to v3 migration bumps the version')
+
+    const decoded = getMemory(db, id)!
+    assert.equal(decoded.l0, 'Pinned before the upgrade', 'the text is preserved')
+    assert.equal(decoded.pinned, true, 'the pin is preserved')
+    assert.equal(decoded.tier, 1, 'the tier is preserved')
+    assert.equal(decoded.summarizedAt, null, 'the new column starts empty')
+
+    migrate(db)
+    assert.equal(schemaVersionOf(db), '3', 'repeating the migration is a no-op')
   } finally {
     db.close()
   }
@@ -299,7 +339,7 @@ test('migrate re-reads the version under the write lock and refuses to downgrade
   const newer = new DatabaseSync(file)
   const older = new DatabaseSync(file)
   try {
-    // Simulate a newer build committing schema v2 while the older build waits
+    // Simulate a newer build committing schema v3 while the older build waits
     // for its write lock, after the older build already existed.
     let newerCommitted = false
     const commitNewerSchema = () => {
@@ -309,7 +349,7 @@ test('migrate re-reads the version under the write lock and refuses to downgrade
       newer.exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
       newer
         .prepare(
-          `INSERT INTO meta (key, value) VALUES ('schema_version', '2')
+          `INSERT INTO meta (key, value) VALUES ('schema_version', '3')
            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
         )
         .run()
@@ -320,11 +360,11 @@ test('migrate re-reads the version under the write lock and refuses to downgrade
 
     assert.throws(
       () => migrate(racing, 1),
-      /schema version 2 is newer than supported version 1/,
+      /schema version 3 is newer than supported version 1/,
       'the stale-read race must not clobber a newer schema version',
     )
-    assert.equal(schemaVersionOf(newer), '2', 'the older build must not write its version')
-    assert.equal(schemaVersionOf(older), '2', 'the refused migration rolls back cleanly')
+    assert.equal(schemaVersionOf(newer), '3', 'the older build must not write its version')
+    assert.equal(schemaVersionOf(older), '3', 'the refused migration rolls back cleanly')
   } finally {
     newer.close()
     older.close()

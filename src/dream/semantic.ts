@@ -8,29 +8,39 @@
  *
  * The phase performs three bounded jobs:
  *
- * 1. **Dedupe merge.** Active memories are grouped by `scope` + `project_key` and
- *    read newest first. Each batch is embedded (one embedding call per batch),
- *    and a newer row is paired with up to {@link TOP_K} older rows whose cosine
- *    similarity clears `mergeThreshold`. Each pair is one dedupe model call
- *    (`decideDedup`); `MERGE` writes the merged text into the older row, archives
- *    the newer row and links it with `merged_into`; `SUPERSEDE` archives the
- *    older row and links it with `supersede`; `SKIP` and model failures are
- *    warnings. Without an embedder the whole job is skipped with a warning.
- * 2. **Summary rewrite.** Active rows with an overview longer than
- *    `summaryMaxChars` (or with stored full text) are sent to the model, which
- *    returns `{l0, l1, importance?}`. Invalid output is a warning; identical
- *    output writes nothing, which keeps repeat runs idempotent.
- * 3. **Project refresh (T13).** An injected refresher is called once and its
- *    indexed/error counts are recorded. Until T13 wires one, the absence is a
- *    warning.
+ * 1. **Dedupe merge.** Active, unpinned memories are read once (text plus the
+ *    vector already stored on the row) newest first per `scope`+`project_key`,
+ *    capped by `maxRows`. Pairs are found by computing cosine similarity in
+ *    memory, so a run never re-embeds a stored memory and never runs one vector
+ *    scan per row. Rows without a vector for the current embedding signature are
+ *    skipped with one counted warning; a capped read reports `truncated`. Each
+ *    pair is one dedupe model call (`decideDedup`); `MERGE` writes the merged
+ *    text into the older row, archives the newer one and links it with
+ *    `merged_into`; `SUPERSEDE` archives the older row and links it with
+ *    `supersede`; `SKIP` and model failures are warnings.
+ * 2. **Summary rewrite.** Active, unpinned rows above `summaryMaxChars` (or with
+ *    stored full text) that changed since `summarized_at` are sent to the model,
+ *    which returns `{l0, l1, importance?}`. Invalid output is a warning;
+ *    identical output writes no text but still marks the row summarized, so a
+ *    repeat run does not spend another call. The write does not touch
+ *    `updated_at`, which keeps the tier idle clock stable.
+ * 3. **Project refresh (T13).** An injected refresher is called once — it costs
+ *    no model call, so the model budget never gates it — and its indexed/error
+ *    counts are recorded. Until T13 wires one, the absence is a warning.
+ *
+ * A rewritten memory must never keep the vector of its obsolete text: the merge
+ * and summary batches re-embed the new `l0+"\n"+l1` before the transaction and
+ * replace both the bytes and the signature inside it. Without an embedder (or
+ * when the embedding call fails) the vector and signature are cleared and one
+ * warning says so.
  *
  * Every job is budgeted and cancellable: `maxLlmCalls` and the estimated
- * `maxTokens` stop the phase with the partial statistics it has accumulated, and
- * an aborted signal stops it before any further write. Writes are applied one
- * batch per `BEGIN IMMEDIATE` transaction, so a cancellation or a failed
- * statement never leaves half a batch on disk. A single failing pair or summary
- * is isolated into `warnings`/`errors`; only a failing database read or a broken
- * connection escapes, because the caller cannot continue without the database.
+ * `maxTokens` stop the model work with the partial statistics it has accumulated,
+ * and an aborted signal stops it before any further write. Writes are applied one
+ * batch per `BEGIN IMMEDIATE` transaction, so a cancellation or a failed statement
+ * never leaves half a batch on disk. A single failing pair or summary is isolated
+ * into `warnings`/`errors`; only a failing database read or a broken connection
+ * escapes, because the caller cannot continue without the database.
  */
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import {
@@ -42,12 +52,14 @@ import {
   type LlmJsonGenerator,
 } from '../model/extractor.ts'
 import { decideDedup, type DedupDecision } from '../model/dedupe.ts'
-import type { VectorFilter, VectorIndex } from '../retrieval/vectors.ts'
+import { decodeVector, encodeVector } from '../retrieval/vectors.ts'
 import {
   addMemoryLink,
   applyMerge,
   archiveMemory,
+  clearMemoryVector,
   getMemory,
+  setMemoryVector,
   type MemoryRow,
   type MergeProvenanceAppend,
 } from '../store/memories.ts'
@@ -58,8 +70,10 @@ import { nowMs } from '../util/time.ts'
 export interface SemanticConfig {
   /** `false` makes {@link runSemantic} a no-op. */
   enabled: boolean
-  /** Active memories offered to one merge batch. */
+  /** Consolidation actions applied per transaction batch. */
   batchSize: number
+  /** Hard cap on the active memories the dedupe job examines per run. */
+  maxRows: number
   /** Maximum number of merge/supersede actions one run applies. */
   maxMerges: number
   /** Cosine similarity at or above which a pair reaches the model. */
@@ -73,12 +87,16 @@ export interface SemanticConfig {
 }
 
 /**
- * Embedding client used by the merge job.
+ * Embedding client used by the semantic phase.
  *
- * Structural so the real `Embedder` (and a test fake) both fit; the merge job
- * only needs `embed`.
+ * Structural so the real `Embedder` (and a test fake) both fit. The optional
+ * signature is the model identity stored next to every vector: the merge job
+ * pairs only rows whose `embedding_signature` matches it, and every rewrite is
+ * stored back under it.
  */
 export interface SemanticEmbedder {
+  /** `protocol|model|dimensions` of the vectors this client produces. */
+  readonly signature?: string
   embed(
     texts: string[],
     opts?: { inputType?: 'query' | 'document'; signal?: AbortSignal },
@@ -92,15 +110,11 @@ export interface SemanticDeps {
   /** JSON producer shared with extraction (`ctx.llm` or a dedicated model). */
   generate: LlmJsonGenerator
   /**
-   * Embedder used to find similar pairs; `null`/omitted skips the merge job
-   * with one warning. Supplied lazily by the plugin's retrieval runtime.
+   * Embedder used to rewrite the surviving text of a merge or summary. The
+   * merge *scan* uses stored vectors and works without one; a rewrite without
+   * an embedder clears the row's vector instead of leaving a stale one.
    */
   embedder?: SemanticEmbedder | null
-  /**
-   * Stored-vector index used to find similar rows outside the current batch.
-   * Optional: without it the merge job still compares rows inside a batch.
-   */
-  vectorIndex?: Pick<VectorIndex, 'search'> | null
   /** Project-index refresher injected by T13. */
   projectRefresher?: (signal?: AbortSignal) => Promise<{ indexed: number; errors: string[] }>
   /** Clock override for tests; defaults to `Date.now`. */
@@ -121,28 +135,26 @@ export interface SemanticStats {
   llmCalls: number
   /** Non-fatal failures of a whole batch or of the project refresh. */
   errors: string[]
-  /** Per-item skips and degraded conditions. */
+  /** Per-item skips and degraded conditions, deduped and capped. */
   warnings: string[]
+  /** Warnings suppressed by the dedupe/cap rule. */
+  warningsTruncated: number
   /** Project-index entries refreshed, when a refresher ran. */
   projectIndexed: number
   /** Whether the caller's signal stopped the phase. */
   aborted: boolean
+  /** Whether `maxRows` hid active memories from the dedupe scan. */
+  truncated: boolean
 }
 
 /** Candidate rows one newer memory can be paired with. */
 const TOP_K = 3
 
-/**
- * Hits requested from the stored-vector index per candidate.
- *
- * The index ranks by score and the merge job then drops rows that are not
- * strictly older, so the raw hit list must be wider than {@link TOP_K}; 64 is a
- * cheap ceiling that still covers several batches of newer rows.
- */
-const VECTOR_SEARCH_LIMIT = 64
-
 /** Default batch size, matching the configuration default. */
 const DEFAULT_BATCH_SIZE = 10
+
+/** Default row cap of the merge scan, matching the configuration default. */
+const DEFAULT_MAX_ROWS = 500
 
 /** Default merge cap, matching the configuration default. */
 const DEFAULT_MAX_MERGES = 10
@@ -158,6 +170,18 @@ const DEFAULT_MAX_TOKENS = 60_000
 
 /** Default summary trigger, matching the configuration default. */
 const DEFAULT_SUMMARY_MAX_CHARS = 2_000
+
+/** Cap on the warnings one phase reports; the rest are counted, not listed. */
+const MAX_WARNINGS = 50
+
+/**
+ * Kinds the semantic jobs never touch.
+ *
+ * `project_index` rows are generated from the repository by T13: they are
+ * rewritten as a whole on every refresh, so merging or summarizing one would
+ * fight that writer and spend model calls on generated text.
+ */
+const RESERVED_KINDS: readonly string[] = ['project_index']
 
 /** System prompt of the summary rewrite call. */
 export const SUMMARY_SYSTEM_PROMPT = `You are the memory summarizer of a long-term memory system for a coding assistant.
@@ -177,12 +201,21 @@ Field rules:
 - importance: optional number in [0, 1]; raise it only when the memory is clearly more valuable than before.
 - Never include credentials, tokens or other secrets.`
 
+/** One decoded stored vector plus its precomputed cosine norm. */
+interface StoredVector {
+  values: Float32Array
+  /** Euclidean length, precomputed once so pairwise comparison is a dot product. */
+  norm: number
+}
+
 /** One active memory read at the start of the merge job. */
 interface ActiveMemory {
   id: string
   scope: string
   kind: string
   projectKey: string | null
+  /** Manually pinned rows are never merged, archived or summarized. */
+  pinned: boolean
   l0: string
   l1: string
   l2: string | null
@@ -199,6 +232,8 @@ interface IndexedMemory extends ActiveMemory {
   groupKey: string
   /** Index inside the group, newest first; lower means newer. */
   order: number
+  /** Decoded vector for the active signature, or `null` when it cannot be paired. */
+  vector: StoredVector | null
 }
 
 /** One older memory a newer memory is similar to. */
@@ -236,6 +271,10 @@ interface SummaryPlan {
   l1: string
   /** Model-proposed importance, or `undefined` to keep the stored one. */
   importance?: number
+  /** `false` when the model repeated the stored text; only `summarized_at` is written. */
+  changed: boolean
+  /** Whether the row had a vector that must be replaced or cleared. */
+  hadVector: boolean
 }
 
 /** Result of parsing one summary response. */
@@ -252,11 +291,23 @@ interface SemanticBudget {
 /** Fully normalized tuning; every field is usable regardless of the input. */
 interface ResolvedSemanticConfig {
   batchSize: number
+  maxRows: number
   maxMerges: number
   mergeThreshold: number
   maxLlmCalls: number
   maxTokens: number
   summaryMaxChars: number
+}
+
+/** One memory read for the merge scan, with the rows the scan had to skip. */
+interface LoadedActiveMemories {
+  memories: IndexedMemory[]
+  /** Active rows skipped because they are pinned. */
+  skippedPinned: number
+  /** Active rows skipped because they have no vector for the active signature. */
+  skippedVectors: number
+  /** Whether the `maxRows` cap hid further active memories. */
+  truncated: boolean
 }
 
 /** Clamp a configured integer, falling back when it is missing or invalid. */
@@ -275,6 +326,7 @@ function thresholdOf(value: unknown, fallback: number): number {
 function resolveConfig(cfg: SemanticConfig): ResolvedSemanticConfig {
   return {
     batchSize: intAtLeast(cfg.batchSize, DEFAULT_BATCH_SIZE, 1),
+    maxRows: intAtLeast(cfg.maxRows, DEFAULT_MAX_ROWS, 1),
     maxMerges: intAtLeast(cfg.maxMerges, DEFAULT_MAX_MERGES, 0),
     mergeThreshold: thresholdOf(cfg.mergeThreshold, DEFAULT_MERGE_THRESHOLD),
     maxLlmCalls: intAtLeast(cfg.maxLlmCalls, DEFAULT_MAX_LLM_CALLS, 0),
@@ -336,45 +388,108 @@ function groupKeyOf(scope: string, projectKey: string | null): string {
 }
 
 /** Text embedded for one memory; the summary and overview carry its meaning. */
-function embeddingTextOf(memory: ActiveMemory): string {
+function embeddingTextOf(memory: { l0: string; l1: string }): string {
   return `${memory.l0}\n${memory.l1}`
 }
 
+/** Signature the phase pairs and stores under, or `null` when the client has none. */
+function activeSignatureOf(embedder: SemanticEmbedder | null | undefined): string | null {
+  const signature = embedder?.signature
+  return typeof signature === 'string' && signature.trim() !== '' ? signature.trim() : null
+}
+
 /**
- * Read every active memory, newest first per scope+project group.
+ * Decode one stored vector, enforcing the signature the phase is pairing under.
  *
- * The full snapshot is read once so pair ordering and "newer targets older"
- * stay deterministic; the row count is bounded by the store, and only text
- * columns are selected (never the vector BLOB).
+ * @param bytes Raw `memories.vector` column.
+ * @param rowSignature Signature stored next to those bytes.
+ * @param signature Required signature; `null` accepts any row.
+ * @returns The decoded vector with its norm, or `undefined` when unusable.
+ */
+function storedVectorOf(
+  bytes: unknown,
+  rowSignature: string | null,
+  signature: string | null,
+): StoredVector | undefined {
+  if (!(bytes instanceof Uint8Array)) return undefined
+  if (signature !== null && rowSignature !== signature) return undefined
+  let values: Float32Array
+  try {
+    // `decodeVector` takes a Node Buffer; node:sqlite hands back a plain view.
+    values = decodeVector(Buffer.from(bytes))
+  } catch {
+    return undefined
+  }
+  let sum = 0
+  for (const value of values) {
+    if (!Number.isFinite(value)) return undefined
+    sum += value * value
+  }
+  return { values, norm: Math.sqrt(sum) }
+}
+
+/**
+ * Read the active memories of the merge scan, newest first per scope+project.
+ *
+ * One query reads the text columns and the stored vector of every row, so the
+ * scan never re-embeds a stored memory and never issues a per-row vector search.
+ * `maxRows` bounds both the read and the pairwise comparison; the extra row asks
+ * whether more rows exist, which is what makes `truncated` exact. Pinned rows
+ * and rows without a vector for the active signature are kept in group order
+ * (so "strictly older" stays true) but cannot be paired.
  *
  * @param db Open database.
- * @returns Active memories in group order, each with its position.
+ * @param maxRows Maximum active rows to read.
+ * @param signature Signature a stored vector must match to be usable.
+ * @returns The rows, the skipped-row counts and whether the cap trimmed.
  * @throws {Error} whatever SQLite reports; a database read failure is fatal.
  */
-function loadActiveMemories(db: DatabaseSync): IndexedMemory[] {
+function loadActiveMemories(
+  db: DatabaseSync,
+  maxRows: number,
+  signature: string | null,
+): LoadedActiveMemories {
+  const kindPlaceholders = RESERVED_KINDS.map(() => '?').join(', ')
   const rows = db
     .prepare(
-      `SELECT id, scope, kind, project_key, l0, l1, l2, tags, importance, provenance,
-              created_at, updated_at
+      `SELECT id, scope, kind, project_key, pinned, l0, l1, l2, tags, importance,
+              provenance, created_at, updated_at, vector, embedding_signature
          FROM memories
         WHERE status = 'active'
-        ORDER BY scope ASC, project_key ASC, updated_at DESC, id DESC`,
+          AND kind NOT IN (${kindPlaceholders})
+        ORDER BY scope ASC, project_key ASC, updated_at DESC, id DESC
+        LIMIT ?`,
     )
-    .all() as Record<string, SQLOutputValue>[]
+    .all(...RESERVED_KINDS, maxRows + 1) as Record<string, SQLOutputValue>[]
 
+  const truncated = rows.length > maxRows
+  const selected = truncated ? rows.slice(0, maxRows) : rows
   const orderByGroup = new Map<string, number>()
   const memories: IndexedMemory[] = []
-  for (const row of rows) {
+  let skippedPinned = 0
+  let skippedVectors = 0
+  for (const row of selected) {
     const scope = textOfColumn(row.scope)
     const projectKey = nullableTextOfColumn(row.project_key)
     const groupKey = groupKeyOf(scope, projectKey)
     const order = orderByGroup.get(groupKey) ?? 0
     orderByGroup.set(groupKey, order + 1)
+    const pinned = numberOfColumn(row.pinned, 0) === 1
+    const vector = pinned
+      ? null
+      : (storedVectorOf(
+          row.vector,
+          nullableTextOfColumn(row.embedding_signature),
+          signature,
+        ) ?? null)
+    if (pinned) skippedPinned += 1
+    else if (vector === null) skippedVectors += 1
     memories.push({
       id: textOfColumn(row.id),
       scope,
       kind: textOfColumn(row.kind),
       projectKey,
+      pinned,
       l0: textOfColumn(row.l0),
       l1: textOfColumn(row.l1),
       l2: nullableTextOfColumn(row.l2),
@@ -385,9 +500,10 @@ function loadActiveMemories(db: DatabaseSync): IndexedMemory[] {
       updatedAt: numberOfColumn(row.updated_at, 0),
       groupKey,
       order,
+      vector,
     })
   }
-  return memories
+  return { memories, skippedPinned, skippedVectors, truncated }
 }
 
 /** Partition memories into their scope+project groups, preserving order. */
@@ -401,13 +517,6 @@ function groupMemories(memories: readonly IndexedMemory[]): IndexedMemory[][] {
   return [...groups.values()]
 }
 
-/** Yield consecutive batches of one group's memories. */
-function* memoryBatches(group: readonly IndexedMemory[], size: number): Generator<IndexedMemory[]> {
-  for (let start = 0; start < group.length; start += size) {
-    yield group.slice(start, start + size)
-  }
-}
-
 /** Yield consecutive batches of a list. */
 function* batchesOf<T>(items: readonly T[], size: number): Generator<T[]> {
   for (let start = 0; start < items.length; start += size) {
@@ -415,22 +524,19 @@ function* batchesOf<T>(items: readonly T[], size: number): Generator<T[]> {
   }
 }
 
-/** Cosine similarity between two vectors; 0 for unusable or mismatched input. */
-function cosineSimilarity(left: readonly number[], right: readonly number[]): number {
-  if (left.length === 0 || left.length !== right.length) return 0
+/**
+ * Cosine similarity between two stored vectors; 0 for unusable or mismatched input.
+ *
+ * Norms are precomputed on load, so one comparison costs a single dot product.
+ */
+function cosineSimilarity(left: StoredVector, right: StoredVector): number {
+  if (left.values.length === 0 || left.values.length !== right.values.length) return 0
+  if (left.norm === 0 || right.norm === 0) return 0
   let dot = 0
-  let leftNorm = 0
-  let rightNorm = 0
-  for (let index = 0; index < left.length; index += 1) {
-    const a = left[index]
-    const b = right[index]
-    if (!Number.isFinite(a) || !Number.isFinite(b)) return 0
-    dot += a * b
-    leftNorm += a * a
-    rightNorm += b * b
+  for (let index = 0; index < left.values.length; index += 1) {
+    dot += left.values[index] * right.values[index]
   }
-  if (leftNorm === 0 || rightNorm === 0) return 0
-  const score = dot / (Math.sqrt(leftNorm) * Math.sqrt(rightNorm))
+  const score = dot / (left.norm * right.norm)
   if (!Number.isFinite(score)) return 0
   return Math.min(1, Math.max(-1, score))
 }
@@ -560,12 +666,18 @@ function maxImportance(left: number, right: number): number {
 
 /** Provenance evidence a merged candidate contributes to its target. */
 function provenanceAppendOf(memory: ActiveMemory): MergeProvenanceAppend | undefined {
+  const append: MergeProvenanceAppend = {}
   const ids = Array.isArray(memory.provenance.messageIds)
-    ? memory.provenance.messageIds.filter(
-        (id): id is string => typeof id === 'string' && id !== '',
-      )
+    ? memory.provenance.messageIds.filter((id): id is string => typeof id === 'string' && id !== '')
     : []
-  return ids.length === 0 ? undefined : { messageIds: ids }
+  if (ids.length > 0) append.messageIds = ids
+  const sessionId = memory.provenance.sessionId
+  if (typeof sessionId === 'string' && sessionId.trim() !== '') append.sessionId = sessionId.trim()
+  const grounding = memory.provenance.grounding
+  if (typeof grounding === 'string' && grounding.trim() !== '') append.grounding = grounding.trim()
+  return append.messageIds === undefined && append.sessionId === undefined && append.grounding === undefined
+    ? undefined
+    : append
 }
 
 /** Render the summary user text; the payload is JSON so text cannot fake a field. */
@@ -604,6 +716,11 @@ function budgetedGenerator(
   }
 }
 
+/** Whether a memory kind belongs to the reserved set both jobs skip. */
+function isReservedKind(kind: string): boolean {
+  return RESERVED_KINDS.includes(kind)
+}
+
 /**
  * Run the semantic maintenance phase once.
  *
@@ -611,7 +728,7 @@ function budgetedGenerator(
  * `dream_runs` row; this function only consolidates memories. Every model call
  * is budgeted and every write batch is transactional.
  *
- * @param deps Database, generator, embedding/index, refresher and clock.
+ * @param deps Database, generator, embedder, refresher and clock.
  * @param cfg Resolved semantic configuration.
  * @param signal Optional cancellation; an aborted run stops before writing more.
  * @returns The phase report, including partial statistics on a budget stop or abort.
@@ -629,8 +746,10 @@ export async function runSemantic(
     llmCalls: 0,
     errors: [],
     warnings: [],
+    warningsTruncated: 0,
     projectIndexed: 0,
     aborted: false,
+    truncated: false,
   }
   if (!cfg.enabled) return stats
   if (signal?.aborted === true) {
@@ -642,9 +761,22 @@ export async function runSemantic(
   const budget: SemanticBudget = { calls: 0, tokens: 0 }
   const clock = deps.now ?? nowMs
   const now = clock()
+  const signature = activeSignatureOf(deps.embedder)
+  const recordedWarnings = new Set<string>()
+  let warnedRewriteWithoutEmbedder = false
 
-  /** Record one warning and mirror it to the plugin log when one exists. */
+  /**
+   * Record one warning, deduped and capped, and mirror the first occurrence to
+   * the plugin log.
+   *
+   * @param message Credential-free description.
+   */
   const warn = (message: string): void => {
+    if (recordedWarnings.has(message) || stats.warnings.length >= MAX_WARNINGS) {
+      stats.warningsTruncated += 1
+      return
+    }
+    recordedWarnings.add(message)
     stats.warnings.push(message)
     try {
       deps.logger?.warn?.(message)
@@ -680,90 +812,95 @@ export async function runSemantic(
   const generate = budgetedGenerator(deps.generate, budget, signal)
 
   /**
-   * Embed one batch of memories, degrading a provider failure to a warning.
+   * Embed the new text of a batch of rewrites, before its transaction opens.
    *
-   * @returns One vector per memory in batch order, or `undefined` when the
-   *   batch cannot be embedded.
+   * @param entries One `id` + new text per rewritten memory.
+   * @returns A vector per id, or `null` when the rewrites must lose their vectors.
    */
-  async function embedBatch(
-    embedder: SemanticEmbedder,
-    batch: readonly IndexedMemory[],
-  ): Promise<number[][] | undefined> {
+  async function prepareRewriteVectors(
+    entries: readonly { id: string; text: string }[],
+  ): Promise<Map<string, Float32Array> | null> {
+    if (entries.length === 0) return new Map()
+    const embedder = deps.embedder
+    if (embedder === null || embedder === undefined) {
+      if (!warnedRewriteWithoutEmbedder) {
+        warnedRewriteWithoutEmbedder = true
+        warn(
+          'semantic: rewrites cannot be re-embedded without an embedder; the rewritten memories lose their vectors',
+        )
+      }
+      return null
+    }
     try {
-      const result = await embedder.embed(batch.map(embeddingTextOf), {
-        inputType: 'document',
-        ...(signal === undefined ? {} : { signal }),
-      })
-      if (!isVectorList(result?.vectors, batch.length)) {
+      const result = await embedder.embed(
+        entries.map((entry) => entry.text),
+        { inputType: 'document', ...(signal === undefined ? {} : { signal }) },
+      )
+      if (!isVectorList(result?.vectors, entries.length)) {
         throw new Error('the embedder returned a mismatched vector list')
       }
-      return result.vectors
+      const vectors = new Map<string, Float32Array>()
+      entries.forEach((entry, index) => {
+        vectors.set(entry.id, Float32Array.from(result.vectors[index]))
+      })
+      if (stopAborted()) return null
+      return vectors
     } catch (error) {
-      warn(`semantic merge batch skipped: embedding failed: ${messageOf(error)}`)
-      return undefined
+      if (stopAborted()) return null
+      warn(
+        `semantic rewrite embedding failed: ${messageOf(error)}; the rewritten memories lose their vectors`,
+      )
+      return null
     }
   }
 
   /**
-   * Find the older, similar memories of one candidate.
+   * Replace or clear one rewritten memory's vector inside the open transaction.
    *
-   * Rows inside the batch are compared with the vectors just computed; rows
-   * outside it come from the stored-vector index, so a pair is found even when
-   * it spans two batches. Only strictly older rows (by the group order taken at
-   * the start of the job) qualify, at most {@link TOP_K}, best score first.
+   * @param id Rewritten memory id.
+   * @param vectors Prepared vectors, or `null` to clear.
    */
-  function similarPairsOf(
-    candidate: IndexedMemory,
-    batch: readonly IndexedMemory[],
-    index: number,
-    vectors: readonly number[][],
-    byId: ReadonlyMap<string, IndexedMemory>,
-  ): SimilarPair[] {
-    const candidateVector = vectors[index]
-    if (candidateVector === undefined) return []
-    const scores = new Map<string, number>()
-
-    const consider = (id: string, score: number): void => {
-      if (id === candidate.id || !(score >= resolved.mergeThreshold)) return
-      const previous = scores.get(id)
-      if (previous === undefined || score > previous) scores.set(id, score)
+  function storeRewrittenVector(
+    id: string,
+    vectors: ReadonlyMap<string, Float32Array> | null,
+  ): void {
+    const vector = vectors === null ? undefined : vectors.get(id)
+    if (vector === undefined) {
+      clearMemoryVector(deps.db, id)
+      return
     }
-
-    for (let other = index + 1; other < batch.length; other += 1) {
-      const otherVector = vectors[other]
-      if (otherVector === undefined) continue
-      consider(batch[other].id, cosineSimilarity(candidateVector, otherVector))
+    try {
+      setMemoryVector(deps.db, id, encodeVector(vector), signature)
+    } catch (error) {
+      warn(`semantic: could not store the new vector of ${id}: ${messageOf(error)}`)
+      clearMemoryVector(deps.db, id)
     }
+  }
 
-    const vectorIndex = deps.vectorIndex
-    if (vectorIndex !== null && vectorIndex !== undefined) {
-      try {
-        const filter: VectorFilter = {
-          scopes: [candidate.scope],
-          status: 'active',
-          ...(candidate.projectKey === null ? {} : { projectKey: candidate.projectKey }),
-        }
-        const result = vectorIndex.search(
-          deps.db,
-          Float32Array.from(candidateVector),
-          filter,
-          VECTOR_SEARCH_LIMIT,
-        )
-        for (const hit of result.hits) {
-          const target = byId.get(hit.id)
-          if (target === undefined || target.groupKey !== candidate.groupKey) continue
-          if (target.order <= candidate.order) continue
-          consider(hit.id, hit.score)
-        }
-      } catch (error) {
-        warn(`semantic vector search failed for ${candidate.id}: ${messageOf(error)}`)
-      }
-    }
-
+  /**
+   * Find the older, similar memories of one candidate from its stored vector.
+   *
+   * Every row of the group is already loaded with its decoded vector, so the
+   * comparison costs one dot product per older row and never touches the
+   * database or the embedding provider. Only strictly older rows (by the group
+   * order taken at the start of the job) qualify, at most {@link TOP_K}.
+   *
+   * @param group One scope+project group, newest first.
+   * @param index Position of the candidate in the group.
+   * @returns At most {@link TOP_K} pairs above the threshold, best score first.
+   */
+  function similarPairsOf(group: readonly IndexedMemory[], index: number): SimilarPair[] {
+    const candidate = group[index]
+    const candidateVector = candidate.vector
+    if (candidateVector === null) return []
     const pairs: SimilarPair[] = []
-    for (const [id, score] of scores) {
-      const target = byId.get(id)
-      if (target !== undefined) pairs.push({ target, score })
+    for (let other = index + 1; other < group.length; other += 1) {
+      const target = group[other]
+      const targetVector = target.vector
+      if (targetVector === null) continue
+      const score = cosineSimilarity(candidateVector, targetVector)
+      if (!(score >= resolved.mergeThreshold)) continue
+      pairs.push({ target, score })
     }
     pairs.sort(
       (left, right) =>
@@ -835,16 +972,22 @@ export async function runSemantic(
   /**
    * Apply one batch of consolidation actions in a single transaction.
    *
-   * A statement failure rolls the whole batch back and becomes an `errors`
-   * entry; a rollback failure is the one case that escapes, because the
-   * connection is no longer usable.
+   * Both rows of a pair are re-read inside the transaction and a pinned or
+   * vanished row is skipped with a warning, so a manual pin that lands between
+   * the scan and the write is respected. The candidate is archived before the
+   * target is rewritten: a failed archive therefore skips the pair instead of
+   * leaving the merged text on a still-active duplicate. A statement failure
+   * rolls the whole batch back and becomes an `errors` entry; a rollback failure
+   * is the one case that escapes, because the connection is no longer usable.
    *
+   * @param plans Actions of the batch.
+   * @param vectors Vectors of the rewritten targets, or `null` to clear them.
    * @returns How many actions of each kind were committed.
    */
-  function applyConsolidations(plans: readonly ConsolidationPlan[]): {
-    merges: number
-    superseded: number
-  } {
+  function applyConsolidations(
+    plans: readonly ConsolidationPlan[],
+    vectors: ReadonlyMap<string, Float32Array> | null,
+  ): { merges: number; superseded: number } {
     const committed = { merges: 0, superseded: 0 }
     if (plans.length === 0) return committed
     try {
@@ -855,31 +998,59 @@ export async function runSemantic(
     }
     try {
       for (const plan of plans) {
+        const candidateRow = getMemory(deps.db, plan.candidate.id)
+        if (candidateRow === undefined || candidateRow.status !== 'active') {
+          warn(`semantic merge ${plan.candidate.id} skipped: the memory is no longer active`)
+          continue
+        }
+        if (candidateRow.pinned) {
+          warn(`semantic merge ${plan.candidate.id} skipped: the memory is pinned`)
+          continue
+        }
+        const targetRow = getMemory(deps.db, plan.target.id)
+        if (targetRow === undefined || targetRow.status !== 'active') {
+          warn(`semantic merge target ${plan.target.id} skipped: the memory is no longer active`)
+          continue
+        }
+        if (targetRow.pinned) {
+          warn(`semantic merge target ${plan.target.id} skipped: the memory is pinned`)
+          continue
+        }
         if (plan.type === 'merge') {
+          if (!archiveMemory(deps.db, plan.candidate.id, now)) {
+            warn(`semantic merge ${plan.candidate.id} skipped: the memory could not be archived`)
+            continue
+          }
           const append = provenanceAppendOf(plan.candidate)
+          // A target without full text inherits the candidate's; a target that
+          // already has one keeps it (the merge must not trade detail for less).
+          const carryFullText =
+            plan.candidate.l2 !== null &&
+            plan.candidate.l2.trim() !== '' &&
+            (targetRow.l2 === null || targetRow.l2.trim() === '')
           const applied = applyMerge(deps.db, plan.target.id, {
             l0: plan.mergedL0,
             l1: plan.mergedL1,
+            ...(carryFullText && plan.candidate.l2 !== null ? { l2: plan.candidate.l2 } : {}),
             tags: unionTags(plan.target.tags, plan.tags, plan.candidate.tags),
             importance: maxImportance(plan.target.importance, plan.candidate.importance),
             ...(append === undefined ? {} : { provenanceAppend: append }),
             updatedAt: now,
           })
           if (!applied) {
-            warn(`semantic merge target ${plan.target.id} disappeared; skipped`)
-            continue
+            throw new Error(`semantic merge target ${plan.target.id} disappeared`)
           }
-          archiveMemory(deps.db, plan.candidate.id, now)
           addMemoryLink(deps.db, plan.candidate.id, plan.target.id, 'merged_into', now)
+          storeRewrittenVector(plan.target.id, vectors)
           committed.merges += 1
-        } else {
-          if (!archiveMemory(deps.db, plan.target.id, now)) {
-            warn(`semantic supersede target ${plan.target.id} was already archived; skipped`)
-            continue
-          }
-          addMemoryLink(deps.db, plan.candidate.id, plan.target.id, 'supersede', now)
-          committed.superseded += 1
+          continue
         }
+        if (!archiveMemory(deps.db, plan.target.id, now)) {
+          warn(`semantic supersede target ${plan.target.id} was already archived; skipped`)
+          continue
+        }
+        addMemoryLink(deps.db, plan.candidate.id, plan.target.id, 'supersede', now)
+        committed.superseded += 1
       }
       deps.db.exec('COMMIT')
       return committed
@@ -896,50 +1067,78 @@ export async function runSemantic(
 
   /** Consolidate high-similarity pairs (job 1). */
   async function consolidateDuplicates(): Promise<void> {
-    const embedder = deps.embedder
-    if (embedder === null || embedder === undefined) {
-      warn('semantic merge skipped: no embedder is configured')
+    const loaded = loadActiveMemories(deps.db, resolved.maxRows, signature)
+    stats.truncated = loaded.truncated
+    if (loaded.truncated) {
+      warn(`semantic merge examined only the first ${resolved.maxRows} active memories this run`)
+    }
+    if (loaded.skippedPinned > 0) {
+      warn(
+        `semantic merge: ${loaded.skippedPinned} pinned memor${
+          loaded.skippedPinned === 1 ? 'y was' : 'ies were'
+        } skipped`,
+      )
+    }
+    if (loaded.skippedVectors > 0) {
+      warn(
+        `semantic merge: ${loaded.skippedVectors} active memor${
+          loaded.skippedVectors === 1 ? 'y has' : 'ies have'
+        } no current embedding and ${loaded.skippedVectors === 1 ? 'was' : 'were'} skipped`,
+      )
+    }
+    const memories = loaded.memories
+    if (memories.length === 0) return
+    if (!memories.some((memory) => memory.vector !== null)) {
+      warn('semantic merge skipped: no active memory has a usable embedding')
       return
     }
-    const memories = loadActiveMemories(deps.db)
-    if (memories.length === 0) return
-    const byId = new Map(memories.map((memory) => [memory.id, memory]))
+
     const consumed = new Set<string>()
+    const plans: ConsolidationPlan[] = []
     let applied = 0
 
-    for (const group of groupMemories(memories)) {
-      for (const batch of memoryBatches(group, resolved.batchSize)) {
-        if (shouldStop() || applied >= resolved.maxMerges) return
-        const vectors = await embedBatch(embedder, batch)
-        if (vectors === undefined) continue
-        if (stopAborted()) return
+    /** Write the pending plans as one batch; aborting or budget-stopping drops them. */
+    const flush = async (): Promise<void> => {
+      if (plans.length === 0) return
+      if (stopAborted()) {
+        plans.length = 0
+        return
+      }
+      const batch = plans.splice(0)
+      const vectors = await prepareRewriteVectors(
+        batch
+          .filter((plan): plan is MergePlan => plan.type === 'merge')
+          .map((plan) => ({ id: plan.target.id, text: `${plan.mergedL0}\n${plan.mergedL1}` })),
+      )
+      if (stopAborted()) return
+      const committed = applyConsolidations(batch, vectors)
+      stats.merges += committed.merges
+      stats.superseded += committed.superseded
+      applied += committed.merges + committed.superseded
+    }
 
-        const plans: ConsolidationPlan[] = []
-        for (let index = 0; index < batch.length; index += 1) {
+    groupLoop: for (const group of groupMemories(memories)) {
+      for (let index = 0; index < group.length; index += 1) {
+        if (stopAborted()) return
+        if (stopBudget() || applied + plans.length >= resolved.maxMerges) break groupLoop
+        const candidate = group[index]
+        if (candidate.vector === null || consumed.has(candidate.id)) continue
+        for (const pair of similarPairsOf(group, index)) {
           if (stopAborted()) return
           if (stopBudget() || applied + plans.length >= resolved.maxMerges) break
-          const candidate = batch[index]
-          if (consumed.has(candidate.id)) continue
-          const pairs = similarPairsOf(candidate, batch, index, vectors, byId)
-          for (const pair of pairs) {
-            if (stopAborted()) return
-            if (stopBudget() || applied + plans.length >= resolved.maxMerges) break
-            if (consumed.has(pair.target.id)) continue
-            const plan = await decideConsolidation(candidate, pair)
-            if (plan === undefined) continue
-            plans.push(plan)
-            consumed.add(candidate.id)
-            consumed.add(pair.target.id)
-            break
-          }
+          if (consumed.has(pair.target.id)) continue
+          const plan = await decideConsolidation(candidate, pair)
+          if (plan === undefined) continue
+          plans.push(plan)
+          consumed.add(candidate.id)
+          consumed.add(pair.target.id)
+          if (plans.length >= resolved.batchSize) await flush()
+          break
         }
-        if (stopAborted()) return
-        const committed = applyConsolidations(plans)
-        stats.merges += committed.merges
-        stats.superseded += committed.superseded
-        applied += committed.merges + committed.superseded
       }
+      await flush()
     }
+    await flush()
   }
 
   /**
@@ -971,10 +1170,18 @@ export async function runSemantic(
   /**
    * Apply one batch of summary rewrites in a single transaction.
    *
-   * A rewrite whose fields are already stored is not counted and not written;
-   * the caller filters those before reaching this point.
+   * Every plan marks the row summarized, even when the model repeated the stored
+   * text, so an unchanged memory is never offered to the model twice. Only a
+   * changed row is written, and its `updated_at` is kept: the summary is not new
+   * content, and bumping the timestamp would reset the tier idle clock.
+   *
+   * @param plans Rewrites of the batch.
+   * @param vectors New vectors of the rewritten rows, or `null` to clear them.
    */
-  function applySummaries(plans: readonly SummaryPlan[]): void {
+  function applySummaries(
+    plans: readonly SummaryPlan[],
+    vectors: ReadonlyMap<string, Float32Array> | null,
+  ): void {
     if (plans.length === 0) return
     try {
       deps.db.exec('BEGIN IMMEDIATE')
@@ -990,14 +1197,26 @@ export async function runSemantic(
           warn(`semantic summary for ${plan.id} skipped: the memory is no longer active`)
           continue
         }
-        const applied = applyMerge(deps.db, plan.id, {
-          l0: plan.l0,
-          l1: plan.l1,
-          tags: current.tags,
-          importance: plan.importance ?? current.importance,
-          updatedAt: now,
-        })
-        if (applied) committed += 1
+        if (current.pinned) {
+          warn(`semantic summary for ${plan.id} skipped: the memory is pinned`)
+          continue
+        }
+        if (plan.changed) {
+          const applied = applyMerge(deps.db, plan.id, {
+            l0: plan.l0,
+            l1: plan.l1,
+            tags: current.tags,
+            importance: plan.importance ?? current.importance,
+            updatedAt: current.updatedAt,
+          })
+          if (!applied) {
+            warn(`semantic summary for ${plan.id} skipped: the memory disappeared`)
+            continue
+          }
+          if (plan.hadVector) storeRewrittenVector(plan.id, vectors)
+          committed += 1
+        }
+        deps.db.prepare('UPDATE memories SET summarized_at = ? WHERE id = ?').run(now, plan.id)
       }
       deps.db.exec('COMMIT')
       stats.summarized += committed
@@ -1011,17 +1230,35 @@ export async function runSemantic(
     }
   }
 
-  /** Rewrite over-long or full-text memories (job 2). */
+  /** Rewrite over-long or changed full-text memories (job 2). */
   async function rewriteSummaries(): Promise<void> {
+    const kindPlaceholders = RESERVED_KINDS.map(() => '?').join(', ')
     const rows = deps.db
       .prepare(
-        `SELECT id FROM memories
+        `SELECT id, pinned FROM memories
           WHERE status = 'active'
+            AND kind NOT IN (${kindPlaceholders})
             AND (length(l1) > ? OR (l2 IS NOT NULL AND trim(l2) <> ''))
+            AND (summarized_at IS NULL OR updated_at > summarized_at)
           ORDER BY updated_at DESC, id DESC`,
       )
-      .all(resolved.summaryMaxChars) as Record<string, SQLOutputValue>[]
-    const ids = rows.map((row) => textOfColumn(row.id)).filter((id) => id !== '')
+      .all(...RESERVED_KINDS, resolved.summaryMaxChars) as Record<string, SQLOutputValue>[]
+    const ids: string[] = []
+    let skippedPinned = 0
+    for (const row of rows) {
+      const id = textOfColumn(row.id)
+      if (id === '') continue
+      if (numberOfColumn(row.pinned, 0) === 1) {
+        skippedPinned += 1
+        continue
+      }
+      ids.push(id)
+    }
+    if (skippedPinned > 0) {
+      warn(
+        `semantic summary: ${skippedPinned} pinned memor${skippedPinned === 1 ? 'y was' : 'ies were'} skipped`,
+      )
+    }
 
     for (const chunk of batchesOf(ids, resolved.batchSize)) {
       if (shouldStop()) return
@@ -1030,27 +1267,45 @@ export async function runSemantic(
         if (shouldStop()) break
         const row = getMemory(deps.db, id)
         if (row === undefined || row.status !== 'active') continue
+        if (row.pinned) {
+          skippedPinned += 1
+          continue
+        }
+        if (isReservedKind(row.kind)) continue
         const summary = await requestSummary(row)
         if (summary === undefined) continue
         if (stopAborted()) return
         const importance = summary.importance ?? row.importance
-        if (summary.l0 === row.l0 && summary.l1 === row.l1 && importance === row.importance) {
-          // Identical output: the rewrite is idempotent, so do not touch the row.
-          continue
-        }
+        const changed =
+          summary.l0 !== row.l0 || summary.l1 !== row.l1 || importance !== row.importance
         plans.push({
           id,
           l0: summary.l0,
           l1: summary.l1,
           ...(summary.importance === undefined ? {} : { importance: summary.importance }),
+          changed,
+          hadVector: row.vector !== null,
         })
       }
       if (stopAborted()) return
-      applySummaries(plans)
+      if (plans.length === 0) continue
+      const vectors = await prepareRewriteVectors(
+        plans
+          .filter((plan) => plan.changed && plan.hadVector)
+          .map((plan) => ({ id: plan.id, text: `${plan.l0}\n${plan.l1}` })),
+      )
+      if (stopAborted()) return
+      applySummaries(plans, vectors)
     }
   }
 
-  /** Refresh the project index through the injected refresher (job 3). */
+  /**
+   * Refresh the project index through the injected refresher (job 3).
+   *
+   * The job spends no model call, so the model budget never skips it; only an
+   * aborted run does. A signal that fires while the refresher works marks the
+   * run aborted afterwards.
+   */
   async function refreshProjectIndex(): Promise<void> {
     const refresher = deps.projectRefresher
     if (refresher === undefined) {
@@ -1067,8 +1322,13 @@ export async function runSemantic(
         }
       }
     } catch (error) {
+      if (signal?.aborted === true) {
+        stats.aborted = true
+        return
+      }
       fail(`project refresh failed: ${messageOf(error)}`)
     }
+    if (signal?.aborted === true) stats.aborted = true
   }
 
   try {
@@ -1078,6 +1338,6 @@ export async function runSemantic(
     stats.llmCalls = budget.calls
   }
   if (stopAborted()) return stats
-  if (!stopBudget()) await refreshProjectIndex()
+  await refreshProjectIndex()
   return stats
 }

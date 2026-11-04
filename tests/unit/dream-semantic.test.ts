@@ -1,10 +1,16 @@
 /**
- * Dream semantic phase (T12) and its runner composition.
+ * Dream semantic (T12, fix round 1) and its runner composition.
  *
  * Every test runs against a real SQLite database and fake model/embedding
  * clients, so the suite never opens a socket. The fake generator records each
  * request, which lets the budget, abort and idempotency tests assert how many
- * model calls really happened.
+ * model calls really happened; the fake embedder does the same so a test can
+ * prove the merge scan never re-embeds stored rows.
+ *
+ * Pairing now reads the vectors already stored on each memory (one query, then
+ * cosine similarity in memory), so the merge tests seed vectors instead of
+ * relying on an embedder call. Only a rewrite (merge/summary) embeds again, and
+ * the tests assert that too.
  */
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -22,9 +28,13 @@ import {
 import { type DreamMechConfig, type DreamStats } from '../../src/dream/mechanical.ts'
 import { createDreamRunner, type DreamTimer } from '../../src/dream/scheduler.ts'
 import type { LlmJsonGenerator } from '../../src/model/extractor.ts'
-import { createBruteForceIndex } from '../../src/retrieval/vectors.ts'
+import { decodeVector, encodeVector } from '../../src/retrieval/vectors.ts'
 import { openDb } from '../../src/store/db.ts'
-import { saveMemory, type SaveMemoryInput } from '../../src/store/memories.ts'
+import {
+  saveMemory,
+  setMemoryVector,
+  type SaveMemoryInput,
+} from '../../src/store/memories.ts'
 import type { TierConfig } from '../../src/tiers.ts'
 import { acquireFileLock, LockBusyError } from '../../src/util/lock.ts'
 import type { FakeGenerateRequest } from '../fixtures/fake-llm.ts'
@@ -44,6 +54,12 @@ after(() => {
 const NOW = 1_800_000_000_000
 const HOUR = 3_600_000
 
+/** Signature of the fake embedder, used for every seeded vector by default. */
+const SIGNATURE = 'fake|embed|2'
+
+/** A different model's signature: its vectors must not be paired. */
+const FOREIGN_SIGNATURE = 'other|model|2'
+
 const TIERS: TierConfig = {
   l1IdleDays: 7,
   l2IdleDays: 30,
@@ -58,6 +74,7 @@ const DREAM: DreamMechConfig = { hitRetentionDays: 180, vacuumEveryDays: 7 }
 const SEMANTIC: SemanticConfig = {
   enabled: true,
   batchSize: 10,
+  maxRows: 500,
   maxMerges: 10,
   mergeThreshold: 0.9,
   maxLlmCalls: 20,
@@ -81,19 +98,28 @@ function seed(
   fields: {
     l0: string
     l1: string
+    l2?: string
     tags?: string[]
     importance?: number
     provenance?: unknown
     scope?: SaveMemoryInput['scope']
     projectKey?: string
+    kind?: SaveMemoryInput['kind']
+    /** Stored vector; absence means the row has no embedding. */
+    vector?: number[]
+    /** Signature stored with {@link fields.vector}; defaults to {@link SIGNATURE}. */
+    signature?: string
+    pinned?: boolean
+    tier?: number
   },
   updatedAt: number,
 ): string {
   const id = saveMemory(db, {
     scope: fields.scope ?? 'global',
-    kind: 'fact',
+    kind: fields.kind ?? 'fact',
     l0: fields.l0,
     l1: fields.l1,
+    ...(fields.l2 === undefined ? {} : { l2: fields.l2 }),
     ...(fields.tags === undefined ? {} : { tags: fields.tags }),
     ...(fields.importance === undefined ? {} : { importance: fields.importance }),
     ...(fields.provenance === undefined ? {} : { provenance: fields.provenance }),
@@ -104,6 +130,15 @@ function seed(
     updatedAt,
     id,
   )
+  if (fields.tier !== undefined) {
+    db.prepare('UPDATE memories SET tier = ? WHERE id = ?').run(fields.tier, id)
+  }
+  if (fields.pinned === true) {
+    db.prepare('UPDATE memories SET pinned = 1 WHERE id = ?').run(id)
+  }
+  if (fields.vector !== undefined) {
+    setMemoryVector(db, id, encodeVector(fields.vector), fields.signature ?? SIGNATURE)
+  }
   return id
 }
 
@@ -111,9 +146,24 @@ function seed(
 function memoryOf(db: DatabaseSync, id: string): Record<string, unknown> | undefined {
   return db
     .prepare(
-      'SELECT id, status, tier, l0, l1, importance, tags, provenance FROM memories WHERE id = ?',
+      `SELECT id, status, tier, pinned, l0, l1, l2, importance, tags, provenance,
+              updated_at, summarized_at
+         FROM memories WHERE id = ?`,
     )
     .get(id) as Record<string, unknown> | undefined
+}
+
+/** Decode the stored vector and signature of one memory. */
+function storedVectorOf(
+  db: DatabaseSync,
+  id: string,
+): { values: number[]; signature: string | null } | null {
+  const row = db.prepare('SELECT vector, embedding_signature FROM memories WHERE id = ?').get(id)
+  if (row === undefined || !(row.vector instanceof Uint8Array)) return null
+  return {
+    values: [...decodeVector(Buffer.from(row.vector))],
+    signature: typeof row.embedding_signature === 'string' ? row.embedding_signature : null,
+  }
 }
 
 /** Sorted string list of a JSON array column, for order-insensitive assertions. */
@@ -140,12 +190,22 @@ function createGenerator(
   }
 }
 
+/** One recording fake embedder; its `calls` are the texts of every batch. */
+interface CountingEmbedder extends NonNullable<SemanticDeps['embedder']> {
+  readonly calls: string[][]
+}
+
 /** Deterministic fake embedder: every text maps through `vectorOf`. */
 function createEmbedder(
   vectorOf: (text: string) => number[],
-): NonNullable<SemanticDeps['embedder']> {
+  signature: string = SIGNATURE,
+): CountingEmbedder {
+  const calls: string[][] = []
   return {
+    calls,
+    signature,
     async embed(texts: string[]): Promise<{ vectors: number[][]; model: string; dim: number }> {
+      calls.push([...texts])
       return { vectors: texts.map((text) => vectorOf(text)), model: 'fake-embed', dim: 2 }
     },
   }
@@ -181,6 +241,22 @@ function supersedeReply(request: FakeGenerateRequest): string {
   return JSON.stringify({ action: 'SUPERSEDE', targetId: payload.similar[0].id })
 }
 
+/** Skip decision naming the only similar memory the phase offered. */
+function skipReply(request: FakeGenerateRequest): string {
+  const payload = JSON.parse(request.user) as { similar: Array<{ id: string }> }
+  return JSON.stringify({ action: 'SKIP', targetId: payload.similar[0].id, reason: 'already covered' })
+}
+
+/** Summary response derived from the stored memory in the prompt. */
+function summarizedReply(request: FakeGenerateRequest): string {
+  const payload = JSON.parse(request.user) as { l0: string }
+  return JSON.stringify({
+    l0: `Short: ${payload.l0}`,
+    l1: 'Compressed overview',
+    importance: 0.7,
+  })
+}
+
 /** Semantic report for runner assertions. */
 function makeSemanticStats(overrides: Partial<SemanticStats> = {}): SemanticStats {
   return {
@@ -190,8 +266,10 @@ function makeSemanticStats(overrides: Partial<SemanticStats> = {}): SemanticStat
     llmCalls: 0,
     errors: [],
     warnings: [],
+    warningsTruncated: 0,
     projectIndexed: 0,
     aborted: false,
+    truncated: false,
     ...overrides,
   }
 }
@@ -284,6 +362,8 @@ test('runSemantic merges a high-similarity pair into the older memory and links 
         tags: ['pnpm'],
         importance: 0.4,
         provenance: { sessionId: 's-old', messageIds: ['old-1'] },
+        vector: [1, 0],
+        tier: 3,
       },
       NOW - HOUR,
     )
@@ -292,40 +372,45 @@ test('runSemantic merges a high-similarity pair into the older memory and links 
       {
         l0: 'Installs use pnpm (restated)',
         l1: 'The project installs dependencies with pnpm.',
+        l2: 'Full text from the newer memory.',
         tags: ['tooling'],
         importance: 0.8,
-        provenance: { sessionId: 's-new', messageIds: ['new-1', 'new-2'] },
+        provenance: { sessionId: 's-new', grounding: 'the newer quote', messageIds: ['new-1', 'new-2'] },
+        vector: [1, 0],
       },
       NOW,
     )
     const generate = createGenerator(mergeReply)
-
-    const stats = await runSemantic(
-      makeDeps(db, {
-        generate,
-        embedder: createEmbedder(() => [1, 0]),
-        vectorIndex: createBruteForceIndex(),
-      }),
-      SEMANTIC,
+    const embedder = createEmbedder((text) =>
+      text.includes('Merged install command') ? [0.25, 0.75] : [1, 0],
     )
+
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), {
+      ...SEMANTIC,
+      // The merge decision is the one call this test locks; the summary job is
+      // out of scope here and would otherwise pick up the carried full text.
+      maxLlmCalls: 1,
+    })
 
     assert.equal(stats.merges, 1)
     assert.equal(stats.superseded, 0)
     assert.equal(stats.llmCalls, 1)
     assert.deepEqual(stats.errors, [])
+    assert.equal(stats.truncated, false)
 
     const merged = memoryOf(db, older)
     assert.equal(merged?.status, 'active')
     assert.equal(merged?.l0, 'Merged install command')
     assert.equal(merged?.l1, 'The project installs dependencies with pnpm.')
     assert.equal(merged?.importance, 0.8, 'the higher importance wins')
-    assert.equal(merged?.tier, 2, 'the semantic phase never changes a tier (R12/R13)')
+    assert.equal(merged?.l2, 'Full text from the newer memory.', 'the candidate l2 fills the gap')
+    assert.equal(merged?.tier, 3, 'the semantic phase never changes a tier (R12/R13)')
+    assert.equal(merged?.pinned, 0)
     assert.deepEqual(sortedJsonList(merged?.tags), ['merged', 'pnpm', 'tooling'])
-    assert.deepEqual(JSON.parse(String(merged?.provenance)).messageIds, [
-      'old-1',
-      'new-1',
-      'new-2',
-    ])
+    const provenance = JSON.parse(String(merged?.provenance)) as Record<string, unknown>
+    assert.deepEqual(provenance.messageIds, ['old-1', 'new-1', 'new-2'])
+    assert.equal(provenance.sessionId, 's-old', 'a stored session id is not replaced')
+    assert.equal(provenance.grounding, 'the newer quote', 'missing grounding is filled from the candidate')
 
     assert.equal(memoryOf(db, newer)?.status, 'archived')
     const links = db.prepare('SELECT from_id, to_id, rel FROM memory_links').all()
@@ -333,6 +418,11 @@ test('runSemantic merges a high-similarity pair into the older memory and links 
       links.map((row) => ({ from: row.from_id, to: row.to_id, rel: row.rel })),
       [{ from: newer, to: older, rel: 'merged_into' }],
     )
+
+    assert.equal(embedder.calls.length, 1, 'only the rewritten memory is embedded again')
+    const stored = storedVectorOf(db, older)
+    assert.deepEqual(stored?.values, [0.25, 0.75], 'the surviving row carries its new vector')
+    assert.equal(stored?.signature, SIGNATURE)
   })
 })
 
@@ -340,20 +430,17 @@ test('runSemantic archives the old memory and links the replacement on SUPERSEDE
   await withDb(async (db) => {
     const older = seed(
       db,
-      { l0: 'Uses npm for package management', l1: 'The project uses npm.' },
+      { l0: 'Uses npm for package management', l1: 'The project uses npm.', vector: [1, 0] },
       NOW - HOUR,
     )
     const newer = seed(
       db,
-      { l0: 'Uses pnpm for package management', l1: 'The project now uses pnpm.' },
+      { l0: 'Uses pnpm for package management', l1: 'The project now uses pnpm.', vector: [1, 0] },
       NOW,
     )
     const generate = createGenerator(supersedeReply)
 
-    const stats = await runSemantic(
-      makeDeps(db, { generate, embedder: createEmbedder(() => [1, 0]) }),
-      SEMANTIC,
-    )
+    const stats = await runSemantic(makeDeps(db, { generate }), SEMANTIC)
 
     assert.equal(stats.superseded, 1)
     assert.equal(stats.merges, 0)
@@ -369,9 +456,13 @@ test('runSemantic archives the old memory and links the replacement on SUPERSEDE
   })
 })
 
-test('runSemantic rewrites an over-long overview from the model summary', async () => {
+test('runSemantic rewrites an over-long overview, re-embeds it and keeps its tier', async () => {
   await withDb(async (db) => {
-    const long = seed(db, { l0: 'Long preference', l1: 'A'.repeat(300) }, NOW)
+    const long = seed(
+      db,
+      { l0: 'Long preference', l1: 'A'.repeat(300), vector: [1, 0], tier: 3 },
+      NOW - HOUR,
+    )
     const generate = createGenerator(() =>
       JSON.stringify({
         l0: 'Short preference',
@@ -379,8 +470,11 @@ test('runSemantic rewrites an over-long overview from the model summary', async 
         importance: 0.9,
       }),
     )
+    const embedder = createEmbedder((text) =>
+      text.includes('Compressed overview') ? [0.5, 0.5] : [1, 0],
+    )
 
-    const stats = await runSemantic(makeDeps(db, { generate }), {
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), {
       ...SEMANTIC,
       summaryMaxChars: 100,
     })
@@ -391,6 +485,12 @@ test('runSemantic rewrites an over-long overview from the model summary', async 
     assert.equal(rewritten?.l0, 'Short preference')
     assert.equal(rewritten?.l1, 'Compressed overview')
     assert.equal(rewritten?.importance, 0.9)
+    assert.equal(rewritten?.tier, 3, 'a summary rewrite never changes the tier')
+    assert.equal(rewritten?.updated_at, NOW - HOUR, 'a summary rewrite leaves the idle clock alone')
+    assert.equal(rewritten?.summarized_at, NOW, 'the rewrite is marked as summarized')
+    const stored = storedVectorOf(db, long)
+    assert.deepEqual(stored?.values, [0.5, 0.5], 'the vector matches the new text')
+    assert.equal(stored?.signature, SIGNATURE)
   })
 })
 
@@ -413,21 +513,35 @@ test('runSemantic warns and writes nothing when the summary response is invalid'
     const unchanged = memoryOf(db, long)
     assert.equal(unchanged?.l0, 'Unchanged summary')
     assert.equal(unchanged?.l1, 'B'.repeat(300))
+    assert.equal(unchanged?.summarized_at, null)
   })
 })
 
 test('runSemantic stops after one LLM call when maxLlmCalls is one', async () => {
   await withDb(async (db) => {
-    const first = seed(db, { l0: 'First pnpm install', l1: 'First install note.' }, NOW)
-    const second = seed(db, { l0: 'Second pnpm install', l1: 'Second install note.' }, NOW - HOUR)
-    const third = seed(db, { l0: 'Third pnpm install', l1: 'Third install note.' }, NOW - 2 * HOUR)
-    const fourth = seed(db, { l0: 'Fourth pnpm install', l1: 'Fourth install note.' }, NOW - 3 * HOUR)
-    const generate = createGenerator(mergeReply)
-
-    const stats = await runSemantic(
-      makeDeps(db, { generate, embedder: createEmbedder(() => [1, 0]) }),
-      { ...SEMANTIC, maxLlmCalls: 1 },
+    const first = seed(db, { l0: 'First pnpm install', l1: 'First install note.', vector: [1, 0] }, NOW)
+    const second = seed(
+      db,
+      { l0: 'Second pnpm install', l1: 'Second install note.', vector: [1, 0] },
+      NOW - HOUR,
     )
+    const third = seed(
+      db,
+      { l0: 'Third pnpm install', l1: 'Third install note.', vector: [1, 0] },
+      NOW - 2 * HOUR,
+    )
+    const fourth = seed(
+      db,
+      { l0: 'Fourth pnpm install', l1: 'Fourth install note.', vector: [1, 0] },
+      NOW - 3 * HOUR,
+    )
+    const generate = createGenerator(mergeReply)
+    const embedder = createEmbedder(() => [1, 0])
+
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), {
+      ...SEMANTIC,
+      maxLlmCalls: 1,
+    })
 
     assert.equal(stats.llmCalls, 1, 'the budget stops the run after the first call')
     assert.equal(generate.requests.length, 1)
@@ -443,26 +557,47 @@ test('runSemantic stops after one LLM call when maxLlmCalls is one', async () =>
   })
 })
 
+test('runSemantic stops after one LLM call when the token budget is tiny', async () => {
+  await withDb(async (db) => {
+    seed(db, { l0: 'First pnpm install', l1: 'First install note.', vector: [1, 0] }, NOW)
+    seed(db, { l0: 'Second pnpm install', l1: 'Second install note.', vector: [1, 0] }, NOW - HOUR)
+    seed(db, { l0: 'Third pnpm install', l1: 'Third install note.', vector: [1, 0] }, NOW - 2 * HOUR)
+    seed(db, { l0: 'Fourth pnpm install', l1: 'Fourth install note.', vector: [1, 0] }, NOW - 3 * HOUR)
+    const generate = createGenerator(mergeReply)
+    const embedder = createEmbedder(() => [1, 0])
+
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), {
+      ...SEMANTIC,
+      maxLlmCalls: 20,
+      maxTokens: 1,
+    })
+
+    assert.equal(stats.llmCalls, 1, 'the token budget stops further model calls')
+    assert.equal(generate.requests.length, 1)
+    assert.equal(stats.merges, 1, 'the pair already decided before the stop is still written')
+  })
+})
+
 test('runSemantic returns partial stats and writes nothing when the signal aborts mid-run', async () => {
   await withDb(async (db) => {
-    const older = seed(db, { l0: 'Installs use pnpm', l1: 'Dependencies use pnpm.' }, NOW - HOUR)
-    const newer = seed(db, { l0: 'Installs use pnpm again', l1: 'Again: pnpm.' }, NOW)
+    const older = seed(
+      db,
+      { l0: 'Installs use pnpm', l1: 'Dependencies use pnpm.', vector: [1, 0] },
+      NOW - HOUR,
+    )
+    const newer = seed(db, { l0: 'Installs use pnpm again', l1: 'Again: pnpm.', vector: [1, 0] }, NOW)
     const controller = new AbortController()
-    const abortingEmbedder: NonNullable<SemanticDeps['embedder']> = {
-      async embed(texts: string[]): Promise<{ vectors: number[][]; model: string; dim: number }> {
-        controller.abort()
-        return { vectors: texts.map(() => [1, 0]), model: 'fake-embed', dim: 2 }
-      },
-    }
-    const generate = createGenerator(() => {
-      throw new Error('the model must not be reached after the abort')
+    const generate = createGenerator((request) => {
+      controller.abort()
+      return mergeReply(request)
     })
+    const embedder = createEmbedder(() => [1, 0])
     let refreshes = 0
 
     const stats = await runSemantic(
       makeDeps(db, {
         generate,
-        embedder: abortingEmbedder,
+        embedder,
         projectRefresher: async () => {
           refreshes += 1
           return { indexed: 0, errors: [] }
@@ -474,8 +609,8 @@ test('runSemantic returns partial stats and writes nothing when the signal abort
 
     assert.equal(stats.aborted, true)
     assert.equal(stats.merges, 0)
-    assert.equal(stats.llmCalls, 0)
-    assert.equal(generate.requests.length, 0)
+    assert.equal(stats.llmCalls, 1)
+    assert.equal(embedder.calls.length, 0, 'the aborted batch is never re-embedded')
     assert.equal(refreshes, 0, 'an aborted run performs no project refresh')
     assert.equal(memoryOf(db, older)?.status, 'active')
     assert.equal(memoryOf(db, newer)?.status, 'active')
@@ -488,13 +623,17 @@ test('runSemantic returns partial stats and writes nothing when the signal abort
 
 test('an abort between batches keeps the committed batch and stops the rest', async () => {
   await withDb(async (db) => {
-    const first = seed(db, { l0: 'First pnpm install', l1: 'First install note.' }, NOW)
-    const second = seed(db, { l0: 'Second pnpm install', l1: 'Second install note.' }, NOW - HOUR)
-    const third = seed(db, { l0: 'Third pnpm install', l1: 'Third install note.' }, NOW - 2 * HOUR)
-    const fourth = seed(db, { l0: 'Fourth pnpm install', l1: 'Fourth install note.' }, NOW - 3 * HOUR)
+    const ids = [0, 1, 2, 3, 4, 5].map((index) =>
+      seed(
+        db,
+        { l0: `Install note ${index}`, l1: `Install detail ${index}.`, vector: [1, 0] },
+        NOW - index * HOUR,
+      ),
+    )
     const controller = new AbortController()
     let embeds = 0
     const abortingEmbedder: NonNullable<SemanticDeps['embedder']> = {
+      signature: SIGNATURE,
       async embed(texts: string[]): Promise<{ vectors: number[][]; model: string; dim: number }> {
         embeds += 1
         if (embeds === 2) controller.abort()
@@ -510,15 +649,18 @@ test('an abort between batches keeps the committed batch and stops the rest', as
     )
 
     assert.equal(stats.aborted, true)
-    assert.equal(stats.merges, 1, 'the first batch committed before the abort')
-    assert.equal(stats.llmCalls, 1)
-    assert.equal(memoryOf(db, first)?.status, 'archived')
-    assert.equal(memoryOf(db, second)?.l0, 'Merged install command')
-    assert.equal(memoryOf(db, third)?.status, 'active')
-    assert.equal(memoryOf(db, fourth)?.status, 'active')
+    assert.equal(stats.merges, 2, 'the first batch committed before the abort')
+    assert.equal(stats.llmCalls, 3)
+    assert.equal(embeds, 2, 'the aborted batch is never written')
+    assert.equal(memoryOf(db, ids[0])?.status, 'archived')
+    assert.equal(memoryOf(db, ids[1])?.l0, 'Merged install command')
+    assert.equal(memoryOf(db, ids[2])?.status, 'archived')
+    assert.equal(memoryOf(db, ids[3])?.l0, 'Merged install command')
+    assert.equal(memoryOf(db, ids[4])?.status, 'active', 'the aborted batch is discarded')
+    assert.equal(memoryOf(db, ids[5])?.status, 'active')
     assert.equal(
       Number(db.prepare('SELECT COUNT(*) AS total FROM memory_links').get()?.total ?? 0),
-      1,
+      2,
     )
   })
 })
@@ -532,12 +674,14 @@ test('a second semantic run neither merges nor rewrites again', async () => {
         l1: 'Dependencies are installed with pnpm.',
         tags: ['pnpm'],
         provenance: { messageIds: ['old-1'] },
+        vector: [1, 0],
       },
       NOW - HOUR,
     )
-    seed(db, { l0: 'Installs use pnpm v2', l1: 'The project installs with pnpm.' }, NOW)
+    seed(db, { l0: 'Installs use pnpm v2', l1: 'The project installs with pnpm.', vector: [1, 0] }, NOW)
     const generate = createGenerator(mergeReply)
-    const deps = makeDeps(db, { generate, embedder: createEmbedder(() => [1, 0]) })
+    const embedder = createEmbedder(() => [1, 0])
+    const deps = makeDeps(db, { generate, embedder })
 
     const first = await runSemantic(deps, SEMANTIC)
     assert.equal(first.merges, 1)
@@ -560,12 +704,129 @@ test('a second semantic run neither merges nor rewrites again', async () => {
   })
 })
 
-test('runSemantic skips merging with a warning when no embedder is configured', async () => {
+test('runSemantic pairs memories from their stored vectors without re-embedding them', async () => {
+  await withDb(async (db) => {
+    const ids = [0, 1, 2, 3].map((index) =>
+      seed(
+        db,
+        {
+          l0: `Stored vector note ${index}`,
+          l1: `Stored detail ${index}.`,
+          vector: index < 2 ? [1, 0] : [0, 1],
+        },
+        NOW - index * HOUR,
+      ),
+    )
+    const generate = createGenerator(skipReply)
+    const embedder = createEmbedder(() => {
+      throw new Error('stored vectors must be used instead of embedding again')
+    })
+
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), SEMANTIC)
+
+    assert.equal(stats.merges, 0)
+    assert.equal(stats.llmCalls, 2, 'the two similar pairs reached the model')
+    assert.equal(embedder.calls.length, 0, 'the scan never re-embeds a stored memory')
+    assert.equal(generate.requests.length, 2)
+    for (const id of ids) assert.equal(memoryOf(db, id)?.status, 'active')
+  })
+})
+
+test('runSemantic skips memories whose stored vector belongs to another model', async () => {
+  await withDb(async (db) => {
+    const current = seed(db, { l0: 'Current vector', l1: 'A current embedding.', vector: [1, 0] }, NOW)
+    const foreign = seed(
+      db,
+      {
+        l0: 'Foreign vector',
+        l1: 'An embedding from another model.',
+        vector: [1, 0],
+        signature: FOREIGN_SIGNATURE,
+      },
+      NOW - HOUR,
+    )
+    const older = seed(
+      db,
+      { l0: 'Older current vector', l1: 'Another current embedding.', vector: [1, 0] },
+      NOW - 2 * HOUR,
+    )
+    const generate = createGenerator(mergeReply)
+    const embedder = createEmbedder(() => [1, 0])
+
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), SEMANTIC)
+
+    assert.equal(stats.merges, 1, 'the foreign-signature row is not a pairing candidate')
+    assert.ok(
+      stats.warnings.some((warning) => /1 active memor/i.test(warning)),
+      `expected a skipped-row count warning, got ${JSON.stringify(stats.warnings)}`,
+    )
+    assert.equal(memoryOf(db, current)?.status, 'archived')
+    assert.equal(memoryOf(db, older)?.l0, 'Merged install command')
+    assert.equal(memoryOf(db, foreign)?.status, 'active', 'a foreign vector is never paired')
+    assert.deepEqual(storedVectorOf(db, older)?.values, [1, 0], 'the rewrite re-embeds its new text')
+  })
+})
+
+test('runSemantic merges from stored vectors and clears a stale one without an embedder', async () => {
+  await withDb(async (db) => {
+    const current = seed(db, { l0: 'Current note', l1: 'A current note.', vector: [1, 0] }, NOW)
+    const older = seed(db, { l0: 'Older note', l1: 'An older note.', vector: [1, 0] }, NOW - HOUR)
+    const generate = createGenerator(mergeReply)
+
+    const stats = await runSemantic(makeDeps(db, { generate }), SEMANTIC)
+
+    assert.equal(stats.merges, 1)
+    assert.equal(memoryOf(db, current)?.status, 'archived')
+    assert.equal(memoryOf(db, older)?.l0, 'Merged install command')
+    assert.equal(
+      storedVectorOf(db, older),
+      null,
+      'without an embedder the obsolete vector is cleared instead of kept',
+    )
+    assert.ok(
+      stats.warnings.some((warning) => /vector|embedder/i.test(warning)),
+      `expected a vector warning, got ${JSON.stringify(stats.warnings)}`,
+    )
+  })
+})
+
+test('runSemantic bounds the merge scan with maxRows and reports truncation', async () => {
+  await withDb(async (db) => {
+    const newest = seed(db, { l0: 'Newest note', l1: 'Newest detail.', vector: [1, 0] }, NOW)
+    const middle = seed(db, { l0: 'Middle note', l1: 'Middle detail.', vector: [0, 1] }, NOW - HOUR)
+    const oldest = seed(db, { l0: 'Oldest note', l1: 'Oldest detail.', vector: [1, 0] }, NOW - 2 * HOUR)
+    const generate = createGenerator(mergeReply)
+
+    const bounded = await runSemantic(makeDeps(db, { generate }), {
+      ...SEMANTIC,
+      maxRows: 2,
+    })
+
+    assert.equal(bounded.merges, 0, 'the similar row falls outside the cap')
+    assert.equal(bounded.llmCalls, 0)
+    assert.equal(bounded.truncated, true)
+    assert.ok(
+      bounded.warnings.some((warning) => /examined only the first 2/i.test(warning)),
+      `expected a truncation warning, got ${JSON.stringify(bounded.warnings)}`,
+    )
+
+    const embedder = createEmbedder(() => [1, 0])
+    const complete = await runSemantic(makeDeps(db, { generate, embedder }), SEMANTIC)
+
+    assert.equal(complete.truncated, false)
+    assert.equal(complete.merges, 1, 'the whole store is scanned once the cap allows it')
+    assert.equal(memoryOf(db, newest)?.status, 'archived')
+    assert.equal(memoryOf(db, oldest)?.l0, 'Merged install command')
+    assert.equal(memoryOf(db, middle)?.status, 'active')
+  })
+})
+
+test('runSemantic warns and skips a whole scan when no usable vector exists', async () => {
   await withDb(async (db) => {
     const older = seed(db, { l0: 'Installs use pnpm', l1: 'Dependencies use pnpm.' }, NOW - HOUR)
     const newer = seed(db, { l0: 'Installs use pnpm v2', l1: 'The project uses pnpm.' }, NOW)
     const generate = createGenerator(() => {
-      throw new Error('the model must not be called without an embedder')
+      throw new Error('the model must not be called without vectors')
     })
 
     const stats = await runSemantic(makeDeps(db, { generate }), SEMANTIC)
@@ -574,11 +835,335 @@ test('runSemantic skips merging with a warning when no embedder is configured', 
     assert.equal(stats.llmCalls, 0)
     assert.equal(generate.requests.length, 0)
     assert.ok(
-      stats.warnings.some((warning) => /embedder|merge/i.test(warning)),
+      stats.warnings.some((warning) => /embedding|merge/i.test(warning)),
       `expected a merge-skip warning, got ${JSON.stringify(stats.warnings)}`,
     )
     assert.equal(memoryOf(db, older)?.status, 'active')
     assert.equal(memoryOf(db, newer)?.status, 'active')
+  })
+})
+
+test('runSemantic clears a rewritten memory vector when no embedder is available', async () => {
+  await withDb(async (db) => {
+    const long = seed(db, { l0: 'Long note', l1: 'C'.repeat(300), vector: [1, 0] }, NOW - HOUR)
+    const generate = createGenerator(() =>
+      JSON.stringify({ l0: 'Short note', l1: 'Compressed overview', importance: 0.6 }),
+    )
+
+    const stats = await runSemantic(makeDeps(db, { generate }), {
+      ...SEMANTIC,
+      summaryMaxChars: 100,
+    })
+
+    assert.equal(stats.summarized, 1)
+    assert.equal(storedVectorOf(db, long), null, 'obsolete text must not keep a vector')
+    assert.ok(
+      stats.warnings.some((warning) => /vector|embedder/i.test(warning)),
+      `expected a vector warning, got ${JSON.stringify(stats.warnings)}`,
+    )
+  })
+})
+
+test('runSemantic ignores the merge threshold when vectors are not similar enough', async () => {
+  await withDb(async (db) => {
+    seed(db, { l0: 'First install note', l1: 'First detail.', vector: [1, 0] }, NOW)
+    seed(db, { l0: 'Second install note', l1: 'Second detail.', vector: [0, 1] }, NOW - HOUR)
+    seed(db, { l0: 'Third install note', l1: 'Third detail.', vector: [-1, 0] }, NOW - 2 * HOUR)
+    const generate = createGenerator(() => {
+      throw new Error('no pair clears the threshold, so the model must not be called')
+    })
+    const embedder = createEmbedder(() => {
+      throw new Error('the scan must not embed')
+    })
+
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), SEMANTIC)
+
+    assert.equal(stats.llmCalls, 0)
+    assert.equal(stats.merges, 0)
+    assert.equal(embedder.calls.length, 0)
+    assert.equal(
+      Number(
+        db
+          .prepare("SELECT COUNT(*) AS total FROM memories WHERE status = 'active'")
+          .get()?.total ?? 0,
+      ),
+      3,
+    )
+  })
+})
+
+test('runSemantic caps consolidations at maxMerges', async () => {
+  await withDb(async (db) => {
+    for (let index = 0; index < 6; index += 1) {
+      seed(
+        db,
+        { l0: `Install note ${index}`, l1: `Install detail ${index}.`, vector: [1, 0] },
+        NOW - index * HOUR,
+      )
+    }
+    const generate = createGenerator(mergeReply)
+    const embedder = createEmbedder(() => [1, 0])
+
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), {
+      ...SEMANTIC,
+      maxMerges: 2,
+    })
+
+    assert.equal(stats.merges, 2)
+    assert.equal(stats.llmCalls, 2)
+    assert.equal(
+      Number(
+        db
+          .prepare("SELECT COUNT(*) AS total FROM memories WHERE status = 'active'")
+          .get()?.total ?? 0,
+      ),
+      4,
+    )
+  })
+})
+
+test('runSemantic rolls back one failing batch and keeps the next one', async () => {
+  await withDb(async (db) => {
+    const ids = [0, 1, 2, 3, 4, 5].map((index) =>
+      seed(
+        db,
+        { l0: `Install note ${index}`, l1: `Install detail ${index}.`, vector: [1, 0] },
+        NOW - index * HOUR,
+      ),
+    )
+    // The first batch's link insert fails, which must roll the whole batch back.
+    db.exec(
+      `CREATE TRIGGER fail_link BEFORE INSERT ON memory_links
+       WHEN NEW.from_id = '${ids[0]}' BEGIN SELECT RAISE(ABORT, 'link boom'); END`,
+    )
+    const generate = createGenerator(mergeReply)
+    const embedder = createEmbedder(() => [1, 0])
+
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), {
+      ...SEMANTIC,
+      batchSize: 2,
+    })
+
+    assert.equal(stats.merges, 1, 'only the second batch committed')
+    assert.equal(stats.errors.length, 1)
+    assert.match(stats.errors[0], /rolled back/)
+    assert.equal(memoryOf(db, ids[0])?.status, 'active', 'the failed batch wrote nothing')
+    assert.equal(memoryOf(db, ids[1])?.l0, 'Install note 1')
+    assert.equal(memoryOf(db, ids[2])?.status, 'active')
+    assert.equal(memoryOf(db, ids[3])?.l0, 'Install note 3')
+    assert.equal(memoryOf(db, ids[4])?.status, 'archived')
+    assert.equal(memoryOf(db, ids[5])?.l0, 'Merged install command')
+    assert.equal(
+      Number(db.prepare('SELECT COUNT(*) AS total FROM memory_links').get()?.total ?? 0),
+      1,
+    )
+  })
+})
+
+test('runSemantic detects a pair whose rows would land in different transaction batches', async () => {
+  await withDb(async (db) => {
+    const newest = seed(db, { l0: 'Backup note', l1: 'Backup detail.', vector: [1, 0] }, NOW)
+    const middle = seed(
+      db,
+      { l0: 'Restored note', l1: 'Restore detail.', vector: [0, 1] },
+      NOW - HOUR,
+    )
+    const oldest = seed(
+      db,
+      { l0: 'Restored note again', l1: 'Restore detail again.', vector: [0, 1] },
+      NOW - 2 * HOUR,
+    )
+    const generate = createGenerator(mergeReply)
+    const embedder = createEmbedder(() => [0, 1])
+
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), {
+      ...SEMANTIC,
+      batchSize: 2,
+    })
+
+    assert.equal(stats.merges, 1, 'the pair is found across the batch boundary')
+    assert.equal(memoryOf(db, newest)?.status, 'active', 'the orthogonal row is left alone')
+    assert.equal(memoryOf(db, middle)?.status, 'archived')
+    assert.equal(memoryOf(db, oldest)?.l0, 'Merged install command')
+  })
+})
+
+test('runSemantic never merges or summarizes a pinned memory', async () => {
+  await withDb(async (db) => {
+    const newest = seed(
+      db,
+      { l0: 'Pinned context restated', l1: 'Fresh restatement.', vector: [1, 0] },
+      NOW,
+    )
+    const pinned = seed(
+      db,
+      {
+        l0: 'Pinned install rule',
+        l1: 'D'.repeat(300),
+        vector: [1, 0],
+        pinned: true,
+        tier: 1,
+      },
+      NOW - HOUR,
+    )
+    const oldest = seed(
+      db,
+      { l0: 'Pinned install rule older copy', l1: 'Old copy.', vector: [1, 0] },
+      NOW - 2 * HOUR,
+    )
+    const generate = createGenerator(mergeReply)
+    const embedder = createEmbedder(() => [1, 0])
+
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), {
+      ...SEMANTIC,
+      summaryMaxChars: 100,
+    })
+
+    assert.equal(stats.merges, 1, 'the unpinned pair still consolidates')
+    assert.equal(memoryOf(db, newest)?.status, 'archived')
+    assert.equal(memoryOf(db, oldest)?.l0, 'Merged install command')
+
+    const untouched = memoryOf(db, pinned)
+    assert.equal(untouched?.status, 'active')
+    assert.equal(untouched?.tier, 1, 'the semantic phase never changes a pinned tier')
+    assert.equal(untouched?.pinned, 1)
+    assert.equal(untouched?.l0, 'Pinned install rule')
+    assert.equal(untouched?.l1, 'D'.repeat(300), 'a pinned memory is never summarized')
+    assert.ok(
+      stats.warnings.some((warning) => /pinned/i.test(warning)),
+      `expected a pinned-skip warning, got ${JSON.stringify(stats.warnings)}`,
+    )
+  })
+})
+
+test('runSemantic leaves project-index rows (reserved kind) untouched', async () => {
+  await withDb(async (db) => {
+    const first = seed(
+      db,
+      {
+        l0: 'Project index: src',
+        l1: 'E'.repeat(300),
+        kind: 'project_index',
+        scope: 'project',
+        projectKey: 'repo',
+        vector: [1, 0],
+      },
+      NOW,
+    )
+    const second = seed(
+      db,
+      {
+        l0: 'Project index: tests',
+        l1: 'F'.repeat(300),
+        kind: 'project_index',
+        scope: 'project',
+        projectKey: 'repo',
+        vector: [1, 0],
+      },
+      NOW - HOUR,
+    )
+    const generate = createGenerator(() => {
+      throw new Error('reserved kinds never reach the model')
+    })
+    const embedder = createEmbedder(() => {
+      throw new Error('reserved kinds are never re-embedded')
+    })
+
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), {
+      ...SEMANTIC,
+      summaryMaxChars: 100,
+    })
+
+    assert.equal(stats.merges, 0)
+    assert.equal(stats.summarized, 0)
+    assert.equal(stats.llmCalls, 0)
+    assert.equal(embedder.calls.length, 0)
+    assert.equal(memoryOf(db, first)?.status, 'active')
+    assert.equal(memoryOf(db, second)?.status, 'active')
+    assert.equal(memoryOf(db, first)?.l1, 'E'.repeat(300))
+    assert.equal(memoryOf(db, second)?.l1, 'F'.repeat(300))
+  })
+})
+
+test('runSemantic rewrites each memory once per content version', async () => {
+  await withDb(async (db) => {
+    const first = seed(db, { l0: 'Full text note one', l1: 'Short one.', l2: 'The complete first note.' }, NOW)
+    const second = seed(
+      db,
+      { l0: 'Full text note two', l1: 'Short two.', l2: 'The complete second note.' },
+      NOW - HOUR,
+    )
+    const generate = createGenerator(summarizedReply)
+
+    const firstRun = await runSemantic(makeDeps(db, { generate }), {
+      ...SEMANTIC,
+      maxLlmCalls: 2,
+    })
+
+    assert.equal(firstRun.summarized, 2)
+    assert.equal(firstRun.llmCalls, 2)
+    assert.equal(memoryOf(db, first)?.summarized_at, NOW)
+    assert.equal(memoryOf(db, second)?.summarized_at, NOW)
+    assert.equal(memoryOf(db, first)?.updated_at, NOW, 'the summary leaves updated_at alone')
+    assert.equal(memoryOf(db, second)?.updated_at, NOW - HOUR, 'the summary leaves updated_at alone')
+
+    const secondRun = await runSemantic(makeDeps(db, { generate }), {
+      ...SEMANTIC,
+      maxLlmCalls: 2,
+    })
+
+    assert.equal(secondRun.summarized, 0)
+    assert.equal(secondRun.llmCalls, 0, 'an unchanged memory is not summarized again')
+    assert.equal(generate.requests.length, 2)
+  })
+})
+
+test('runSemantic marks identical summary output without spending another call', async () => {
+  await withDb(async (db) => {
+    const long = seed(db, { l0: 'Stable preference', l1: 'G'.repeat(300) }, NOW - HOUR)
+    const generate = createGenerator(() =>
+      JSON.stringify({ l0: 'Stable preference', l1: 'G'.repeat(300) }),
+    )
+
+    const firstRun = await runSemantic(makeDeps(db, { generate }), {
+      ...SEMANTIC,
+      summaryMaxChars: 100,
+    })
+
+    assert.equal(firstRun.summarized, 0, 'identical output is not counted as a rewrite')
+    assert.equal(firstRun.llmCalls, 1)
+    assert.equal(memoryOf(db, long)?.summarized_at, NOW, 'the row is still marked as summarized')
+    assert.equal(memoryOf(db, long)?.updated_at, NOW - HOUR)
+
+    const secondRun = await runSemantic(makeDeps(db, { generate }), {
+      ...SEMANTIC,
+      summaryMaxChars: 100,
+    })
+
+    assert.equal(secondRun.llmCalls, 0, 'the unchanged row is not offered to the model again')
+    assert.equal(generate.requests.length, 1)
+  })
+})
+
+test('runSemantic caps its warnings at fifty and counts the suppressed ones', async () => {
+  await withDb(async (db) => {
+    for (let index = 0; index < 52; index += 1) {
+      seed(
+        db,
+        { l0: `Install note ${index}`, l1: `Install detail ${index}.`, vector: [1, 0] },
+        NOW - index * HOUR,
+      )
+    }
+    const generate = createGenerator(skipReply)
+
+    const stats = await runSemantic(makeDeps(db, { generate }), {
+      ...SEMANTIC,
+      maxLlmCalls: 100,
+    })
+
+    assert.equal(stats.warnings.length, 50, 'the warning list is capped')
+    assert.ok(stats.warningsTruncated > 0, 'suppressed warnings are counted')
+    assert.equal(stats.merges, 0)
   })
 })
 
@@ -601,6 +1186,44 @@ test('runSemantic calls the project refresher once and records its result', asyn
   })
 })
 
+test('runSemantic refreshes the project index even when the LLM budget is zero', async () => {
+  await withDb(async (db) => {
+    let calls = 0
+    const stats = await runSemantic(
+      makeDeps(db, {
+        projectRefresher: async () => {
+          calls += 1
+          return { indexed: 7, errors: [] }
+        },
+      }),
+      { ...SEMANTIC, maxLlmCalls: 0 },
+    )
+
+    assert.equal(calls, 1, 'a free job is not gated by the model budget')
+    assert.equal(stats.projectIndexed, 7)
+    assert.equal(stats.llmCalls, 0)
+  })
+})
+
+test('runSemantic sets aborted when the signal fires during the project refresh', async () => {
+  await withDb(async (db) => {
+    const controller = new AbortController()
+    const stats = await runSemantic(
+      makeDeps(db, {
+        projectRefresher: async () => {
+          controller.abort()
+          return { indexed: 2, errors: [] }
+        },
+      }),
+      SEMANTIC,
+      controller.signal,
+    )
+
+    assert.equal(stats.aborted, true)
+    assert.equal(stats.projectIndexed, 2)
+  })
+})
+
 test('runSemantic warns when no project refresher is configured yet', async () => {
   await withDb(async (db) => {
     const stats = await runSemantic(makeDeps(db), SEMANTIC)
@@ -609,6 +1232,40 @@ test('runSemantic warns when no project refresher is configured yet', async () =
       stats.warnings.some((warning) => /project|refresher/i.test(warning)),
       `expected a project-refresh warning, got ${JSON.stringify(stats.warnings)}`,
     )
+  })
+})
+
+test('runSemantic is inert when it is disabled', async () => {
+  await withDb(async (db) => {
+    seed(db, { l0: 'Installs use pnpm', l1: 'Dependencies use pnpm.', vector: [1, 0] }, NOW - HOUR)
+    seed(db, { l0: 'Installs use pnpm v2', l1: 'The project uses pnpm.', vector: [1, 0] }, NOW)
+    const generate = createGenerator(() => {
+      throw new Error('a disabled phase calls no model')
+    })
+    const embedder = createEmbedder(() => {
+      throw new Error('a disabled phase embeds nothing')
+    })
+    let refreshes = 0
+
+    const stats = await runSemantic(
+      makeDeps(db, {
+        generate,
+        embedder,
+        projectRefresher: async () => {
+          refreshes += 1
+          return { indexed: 1, errors: [] }
+        },
+      }),
+      { ...SEMANTIC, enabled: false },
+    )
+
+    assert.equal(stats.merges, 0)
+    assert.equal(stats.llmCalls, 0)
+    assert.equal(stats.summarized, 0)
+    assert.equal(refreshes, 0)
+    assert.deepEqual(stats.warnings, [])
+    assert.equal(stats.aborted, false)
+    assert.equal(stats.truncated, false)
   })
 })
 

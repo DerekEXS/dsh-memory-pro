@@ -101,6 +101,8 @@ export interface MemoryRow {
   promoteScore: number
   embeddingSignature: string | null
   vector: Uint8Array | null
+  /** Last time the semantic phase rewrote this row; `null` when never (schema v3). */
+  summarizedAt: number | null
 }
 
 /**
@@ -288,6 +290,7 @@ export function toMemoryRow(row: Record<string, SQLOutputValue>): MemoryRow {
     promoteScore: asNumber(row.promote_score, 0),
     embeddingSignature: asNullableText(row.embedding_signature),
     vector: row.vector instanceof Uint8Array ? row.vector : null,
+    summarizedAt: asNullableNumber(row.summarized_at),
   }
 }
 

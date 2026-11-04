@@ -50,6 +50,7 @@ test('Config resolves the design defaults for every group', () => {
   assert.equal(config.dream.llmMaxTokens, 60000)
   assert.equal(config.dream.semantic.enabled, true)
   assert.equal(config.dream.semantic.batchSize, 10)
+  assert.equal(config.dream.semantic.maxRows, 500)
   assert.equal(config.dream.semantic.maxMerges, 10)
   assert.equal(config.dream.semantic.mergeThreshold, 0.9)
   assert.equal(config.dream.semantic.summaryMaxChars, 2000)
