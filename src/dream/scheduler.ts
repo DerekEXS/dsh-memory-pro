@@ -20,19 +20,47 @@
  * keeps its future timers.
  *
  * {@link createDreamRunner} is the production `run` implementation. It takes the
- * cross-process file lock, writes a `dream_runs` row *before* touching the
- * database (trigger, start time), runs the mechanical phase, then records the
- * report or the error and releases the lock. A busy lock throws
- * {@link LockBusyError} without writing a row: skipping is not a run.
+ * cross-process file lock, refreshes its mtime on a heartbeat while it works (so
+ * a run that lasts longer than the staleness window is never mistaken for a
+ * dead one), writes a `dream_runs` row *before* touching the database (trigger,
+ * start time), runs the mechanical phase, then records the report or the error
+ * and releases the lock. Two independent guards keep two processes from
+ * dreaming at once: a busy lock reports {@link LockBusyError}, and a fresh
+ * unfinished `dream_runs` row — the case where the lock was wrongly reclaimed
+ * from a live run — reports {@link DreamBusyError}. An unfinished row older than
+ * the staleness window is a crashed run and is ignored. Neither refusal writes
+ * a row: skipping is not a run.
  */
 import type { DatabaseSync } from 'node:sqlite'
 import type { TierConfig } from '../tiers.ts'
-import { LockBusyError, acquireFileLock, type AcquireFileLockOptions } from '../util/lock.ts'
+import {
+  DEFAULT_LOCK_STALE_MS,
+  LockBusyError,
+  acquireFileLock,
+  type AcquireFileLockOptions,
+} from '../util/lock.ts'
 import { nowMs } from '../util/time.ts'
 import { runMechanical, type DreamMechConfig, type DreamStats } from './mechanical.ts'
 
 /** Why a dream run was started. */
 export type DreamTrigger = 'manual' | 'daily' | 'idle'
+
+/**
+ * Thrown when an unfinished `dream_runs` row says another run is still working.
+ *
+ * The file lock is the first guard; this row is the second. It only matters when
+ * the lock was reclaimed from a live owner (a long run whose heartbeat failed,
+ * or a copy of the database whose lock file was deleted): the run itself is
+ * already recorded, so starting another would double the maintenance work.
+ */
+export class DreamBusyError extends Error {
+  constructor(runId: number, startedAt: number) {
+    super(
+      `another dream run is still in progress (dream_runs.id=${runId}, started_at=${startedAt})`,
+    )
+    this.name = 'DreamBusyError'
+  }
+}
 
 /** Largest delay Node schedules without overflowing its timer arithmetic. */
 const MAX_TIMER_DELAY_MS = 2_147_483_647
@@ -50,8 +78,6 @@ export interface DreamTimer {
 export interface DreamSchedulerDeps {
   /** Runs one dream and returns its report. */
   run(trigger: DreamTrigger): Promise<DreamStats>
-  /** Cross-process lock path; the production runner uses it. */
-  lockPath: string
   /** Local `HH:MM` of the daily run. */
   dailyAt: string
   /** Minutes of inactivity that trigger an idle run. */
@@ -64,7 +90,10 @@ export interface DreamSchedulerDeps {
   now?: () => number
   /** Warning sink; defaults to silence. */
   logger?: { warn(msg: string): void }
-  /** Observer called after every completed run. */
+  /**
+   * Observer called after every completed run. Test-only: the plugin wires no
+   * observer and reads the persisted `dream_runs` row instead.
+   */
   onRun?: (stats: DreamStats, trigger: string) => void
 }
 
@@ -182,6 +211,8 @@ export function createDreamScheduler(deps: DreamSchedulerDeps): DreamScheduler {
     } catch (error) {
       if (error instanceof LockBusyError) {
         warn(`dream (${trigger}) skipped: another process holds the lock`, error)
+      } else if (error instanceof DreamBusyError) {
+        warn(`dream (${trigger}) skipped: another run is still in progress`, error)
       } else {
         warn(`dream (${trigger}) failed`, error)
       }
@@ -192,12 +223,44 @@ export function createDreamScheduler(deps: DreamSchedulerDeps): DreamScheduler {
   }
 
   /**
+   * Arm one timer without letting a broken host timer escape into the caller.
+   *
+   * The scheduler runs inside `agent/pre-step`, so a throwing timer service must
+   * cost one warning and nothing else: a failed pre-step would fail a user turn.
+   *
+   * @param callback Timer callback.
+   * @param delay Delay in milliseconds.
+   * @returns The handle, or `null` when the timer service threw.
+   */
+  function armTimer(callback: () => void, delay: number): ReturnType<typeof setTimeout> | null {
+    try {
+      return timer.setTimeout(callback, delay)
+    } catch (error) {
+      warn('dream schedule could not arm a timer', error)
+      return null
+    }
+  }
+
+  /**
+   * Clear one timer without letting a broken host timer escape.
+   *
+   * @param handle Handle returned by {@link armTimer}.
+   */
+  function clearTimer(handle: ReturnType<typeof setTimeout>): void {
+    try {
+      timer.clearTimeout(handle)
+    } catch (error) {
+      warn('dream schedule could not clear a timer', error)
+    }
+  }
+
+  /**
    * Arm the next daily run, replacing any pending one.
    */
   function scheduleDaily(): void {
     if (!started || !deps.enabled) return
     if (dailyTimer !== null) {
-      timer.clearTimeout(dailyTimer)
+      clearTimer(dailyTimer)
       dailyTimer = null
     }
     const now = clock()
@@ -208,7 +271,7 @@ export function createDreamScheduler(deps: DreamSchedulerDeps): DreamScheduler {
     }
     const delay = Math.max(0, target - now)
     const wait = Math.min(delay, MAX_TIMER_DELAY_MS)
-    dailyTimer = timer.setTimeout(() => {
+    dailyTimer = armTimer(() => {
       dailyTimer = null
       if (wait < delay) {
         // The target was beyond the maximum timer delay; re-arm instead of
@@ -228,11 +291,11 @@ export function createDreamScheduler(deps: DreamSchedulerDeps): DreamScheduler {
   function scheduleIdle(): void {
     if (!started || !deps.enabled || idleDone) return
     if (idleTimer !== null) {
-      timer.clearTimeout(idleTimer)
+      clearTimer(idleTimer)
       idleTimer = null
     }
     const delay = Math.max(0, lastActivity + idleMs - clock())
-    idleTimer = timer.setTimeout(() => {
+    idleTimer = armTimer(() => {
       idleTimer = null
       if (!started || !deps.enabled) return
       if (clock() - lastActivity < idleMs) {
@@ -267,19 +330,25 @@ export function createDreamScheduler(deps: DreamSchedulerDeps): DreamScheduler {
     stop(): void {
       started = false
       if (dailyTimer !== null) {
-        timer.clearTimeout(dailyTimer)
+        clearTimer(dailyTimer)
         dailyTimer = null
       }
       if (idleTimer !== null) {
-        timer.clearTimeout(idleTimer)
+        clearTimer(idleTimer)
         idleTimer = null
       }
     },
 
     notifyActivity(at?: number): void {
-      lastActivity = typeof at === 'number' && Number.isFinite(at) ? at : clock()
-      idleDone = false
-      scheduleIdle()
+      // Called from the `agent/pre-step` waterfall: never throw, whatever the
+      // host timer (or an injected clock) does.
+      try {
+        lastActivity = typeof at === 'number' && Number.isFinite(at) ? at : clock()
+        idleDone = false
+        scheduleIdle()
+      } catch (error) {
+        warn('dream activity tracking failed', error)
+      }
     },
 
     checkIdle,
@@ -308,15 +377,27 @@ export interface DreamRunnerDeps {
   mechanical?: typeof runMechanical
   /** Lock staleness override, mainly for tests. */
   lock?: Pick<AcquireFileLockOptions, 'staleMs'>
+  /** Timer primitives for the lock heartbeat; defaults to the global timers. */
+  timer?: DreamTimer
+  /**
+   * Lock heartbeat interval; defaults to a third of the lock staleness (about
+   * 200 s for the ten-minute default), comfortably inside the window a
+   * competing acquirer measures.
+   */
+  heartbeatMs?: number
 }
 
 /**
  * Build the `run` function a scheduler calls.
  *
- * The returned function acquires the lock first, so a busy lock throws
- * {@link LockBusyError} and writes no `dream_runs` row. On success it records
- * `finished_at` and the serialized report; on failure it records `finished_at`
- * and the error message, then rethrows. The lock is released in every path.
+ * The returned function acquires the lock and starts a heartbeat that keeps the
+ * lock's mtime fresh while the mechanical phase works, so a run longer than the
+ * staleness window is not mistaken for a crashed one. It then re-checks the
+ * second guard: a fresh unfinished `dream_runs` row means another run is still
+ * working, and {@link DreamBusyError} is thrown without writing a row. On
+ * success it records `finished_at` and the serialized report; on failure it
+ * records `finished_at` and the error message, then rethrows. The heartbeat is
+ * stopped and the lock released in every path.
  *
  * @param deps Database, lock path, configuration and optional overrides.
  * @returns A function that runs one dream for a trigger.
@@ -325,15 +406,139 @@ export function createDreamRunner(
   deps: DreamRunnerDeps,
 ): (trigger: DreamTrigger) => Promise<DreamStats> {
   const clock = deps.now ?? nowMs
+  const timer: DreamTimer = deps.timer ?? { setTimeout, clearTimeout }
+  const staleMs =
+    typeof deps.lock?.staleMs === 'number' &&
+    Number.isFinite(deps.lock.staleMs) &&
+    deps.lock.staleMs >= 0
+      ? deps.lock.staleMs
+      : DEFAULT_LOCK_STALE_MS
+  const requestedHeartbeat =
+    typeof deps.heartbeatMs === 'number' &&
+    Number.isFinite(deps.heartbeatMs) &&
+    deps.heartbeatMs > 0
+      ? deps.heartbeatMs
+      : staleMs / 3
+  const heartbeatMs = Math.max(1, Math.floor(requestedHeartbeat))
+
+  /**
+   * Log one warning without ever throwing.
+   *
+   * @param message Credential-free description.
+   * @param error Underlying failure, when there is one.
+   */
+  function warn(message: string, error?: unknown): void {
+    const detail =
+      error === undefined ? '' : `: ${error instanceof Error ? error.message : String(error)}`
+    try {
+      deps.logger?.warn?.(`${message}${detail}`)
+    } catch {
+      // Logging is best-effort.
+    }
+  }
+
+  /**
+   * Read the newest unfinished `dream_runs` row.
+   *
+   * @returns The row's id and start time, or `undefined` when every run finished.
+   */
+  function unfinishedRun(): { id: number; startedAt: number } | undefined {
+    const row = deps.db
+      .prepare(
+        'SELECT id, started_at FROM dream_runs WHERE finished_at IS NULL ORDER BY id DESC LIMIT 1',
+      )
+      .get()
+    if (row === undefined) return undefined
+    return { id: Number(row.id), startedAt: Number(row.started_at) }
+  }
 
   return async (trigger: DreamTrigger): Promise<DreamStats> => {
     const lock = await acquireFileLock(deps.lockPath, {
       now: clock,
       ...(deps.lock?.staleMs === undefined ? {} : { staleMs: deps.lock.staleMs }),
     })
+
+    let heartbeat: ReturnType<typeof setTimeout> | null = null
+    let beating: Promise<void> | null = null
+    let stopped = false
+    let warnedLost = false
+
+    /**
+     * Stop the heartbeat and wait for an in-flight refresh.
+     *
+     * Waiting matters: a refresh that lands after the release would recreate
+     * the lock file we just removed.
+     */
+    async function stopHeartbeat(): Promise<void> {
+      stopped = true
+      if (heartbeat !== null) {
+        try {
+          timer.clearTimeout(heartbeat)
+        } catch (error) {
+          warn('dream lock heartbeat could not be cleared', error)
+        }
+        heartbeat = null
+      }
+      if (beating !== null) await beating.catch(() => undefined)
+    }
+
+    /** Arm the next heartbeat, tolerating a throwing host timer. */
+    function armHeartbeat(): void {
+      if (stopped) return
+      try {
+        heartbeat = timer.setTimeout(() => {
+          void beat()
+        }, heartbeatMs)
+      } catch (error) {
+        warn('dream lock heartbeat could not be scheduled', error)
+      }
+    }
+
+    /**
+     * Refresh the lock record once and re-arm.
+     *
+     * A lost lock is reported once: the run may still finish, but its result
+     * will be recorded by whichever process now owns the lock, so the log is the
+     * only trace of the collision.
+     */
+    async function beat(): Promise<void> {
+      if (stopped) return
+      const current = (async () => {
+        try {
+          const owned = await lock.refresh()
+          if (!owned && !warnedLost) {
+            warnedLost = true
+            warn('dream lock was reclaimed while the run was in progress')
+          }
+        } catch (error) {
+          warn('dream lock heartbeat failed', error)
+        }
+      })()
+      beating = current
+      void current.finally(() => {
+        if (beating === current) beating = null
+        armHeartbeat()
+      })
+    }
+
+    armHeartbeat()
     const startedAt = clock()
     let runId: number | undefined
     try {
+      const running = unfinishedRun()
+      if (running !== undefined) {
+        // A row inside the staleness window is the lock's second guard: the run
+        // it records may still be working even though we got the lock.
+        if (running.startedAt > clock() - staleMs) {
+          throw new DreamBusyError(running.id, running.startedAt)
+        }
+        // Older: the owner crashed or its heartbeat died. Leave the row for
+        // observability instead of rewriting a run that may yet report itself.
+        warn(
+          `dream run ${running.id} started at ${running.startedAt} never finished; ignoring the stale row`,
+        )
+      }
+
       const inserted = deps.db
         .prepare('INSERT INTO dream_runs (started_at, trigger) VALUES (?, ?)')
         .run(startedAt, trigger)
@@ -362,6 +567,7 @@ export function createDreamRunner(
       }
       throw error
     } finally {
+      await stopHeartbeat()
       await lock.release().catch((error: unknown) => {
         deps.logger?.warn?.(
           `dream lock release failed: ${error instanceof Error ? error.message : String(error)}`,

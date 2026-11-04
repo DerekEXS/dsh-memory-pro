@@ -1,8 +1,18 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { acquireFileLock, LockBusyError } from '../../src/util/lock.ts'
 
 const createdDirs: string[] = []
@@ -156,5 +166,131 @@ test('LockBusyError is a distinct error type', async () => {
     assert.ok(error instanceof LockBusyError)
     assert.equal(error.name, 'LockBusyError')
     assert.match(error.message, /lock/i)
+  }
+})
+
+test('refresh rewrites the record and mtime so a long run is not reclaimed', async () => {
+  const lockPath = makeLockPath()
+  let now = NOW
+  const lock = await acquireFileLock(lockPath, { now: () => now, staleMs: 200 })
+  // Simulate a run that has already outlived the staleness window: the file's
+  // mtime is old and no heartbeat has fired yet.
+  ageLock(lockPath, 5)
+  now += 60_000
+
+  assert.equal(await lock.refresh(), true)
+  assert.equal(readLock(lockPath).at, now, 'refresh records the new event time')
+  assert.ok(
+    Date.now() - statSync(lockPath).mtimeMs < 2_000,
+    'refresh restamps the mtime with the wall clock',
+  )
+
+  await assert.rejects(
+    acquireFileLock(lockPath, { now: () => now, staleMs: 200 }),
+    LockBusyError,
+    'a refreshed live lock must not be reclaimed',
+  )
+  await lock.release()
+})
+
+test('refresh reports false and does not clobber a lock owned by someone else', async () => {
+  const lockPath = makeLockPath()
+  const lock = await acquireFileLock(lockPath, { now: () => NOW })
+  writeLock(lockPath, { pid: process.pid, at: NOW + 1, token: 'another-owner' })
+
+  assert.equal(await lock.refresh(), false)
+  assert.equal(readLock(lockPath).token, 'another-owner')
+})
+
+test('release does not delete a lock another owner claimed in the race window', async () => {
+  const lockPath = makeLockPath()
+  const lock = await acquireFileLock(lockPath, {
+    now: () => NOW,
+    testHooks: {
+      beforeReleaseClaim: () => {
+        // Another process reclaims the lock between our ownership read and the
+        // delete: this is exactly the TOCTOU window release must survive.
+        writeLock(lockPath, { pid: process.pid, at: NOW + 1, token: 'new-owner' })
+      },
+    },
+  })
+
+  await lock.release()
+
+  assert.equal(readLock(lockPath).token, 'new-owner', 'the new owner lock must survive')
+  assert.deepEqual(
+    readdirSync(dirname(lockPath)),
+    ['memory.lock'],
+    'release leaves no claim/temporary file behind',
+  )
+})
+
+/**
+ * Spawn a Node child that writes the lock file as its own pid and then idles,
+ * so the parent can talk to a genuinely separate process.
+ *
+ * @param lockPath Lock file the child owns.
+ * @returns The running child.
+ */
+function startLockHolder(lockPath: string) {
+  const script = `
+    const { writeFileSync } = require('node:fs')
+    writeFileSync(${JSON.stringify(lockPath)}, JSON.stringify({ pid: process.pid, at: Date.now(), token: 'child-holder' }))
+    process.stdout.write('locked\\n')
+    setInterval(() => {}, 1000)
+  `
+  return spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] })
+}
+
+/**
+ * Wait until the child announces that it wrote the lock file.
+ *
+ * @param child Child started by {@link startLockHolder}.
+ */
+async function waitForLockHolder(child: ReturnType<typeof startLockHolder>): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error('the lock-holder child did not start in time')),
+      10_000,
+    )
+    let output = ''
+    child.stdout.on('data', (chunk: Buffer) => {
+      output += chunk.toString()
+      if (!output.includes('locked')) return
+      clearTimeout(timer)
+      resolve()
+    })
+    child.once('error', (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.once('exit', (code) => {
+      clearTimeout(timer)
+      reject(new Error(`the lock-holder child exited early (code ${String(code)})`))
+    })
+  })
+}
+
+test('a lock held by a live child process blocks this process until the child exits', async () => {
+  const lockPath = makeLockPath()
+  const child = startLockHolder(lockPath)
+  try {
+    await waitForLockHolder(child)
+    assert.equal(readLock(lockPath).token, 'child-holder')
+
+    await assert.rejects(
+      acquireFileLock(lockPath),
+      LockBusyError,
+      'a live foreign pid must keep the lock busy',
+    )
+
+    child.kill()
+    await once(child, 'exit')
+
+    const lock = await acquireFileLock(lockPath)
+    assert.equal(readLock(lockPath).pid, process.pid, 'a dead owner is reclaimed')
+    await lock.release()
+  } finally {
+    if (child.exitCode === null) child.kill()
   }
 })

@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { apply, inject, name } from '../../src/index.ts'
 import { Config } from '../../src/config.ts'
+import type { DreamTimer } from '../../src/dream/scheduler.ts'
 import { openDb } from '../../src/store/db.ts'
 
 interface RegisteredTool {
@@ -33,10 +34,26 @@ interface RegisteredCommand {
   handler(invocation: CommandInvocation): CommandResult | Promise<CommandResult>
 }
 
+/** A `ctx.timer` host service: `setTimeout` returns a disposer, as the host does. */
+interface FakeHostTimer {
+  setTimeout(callback: () => void, delay: number): () => void
+  readonly pending: number
+  readonly armed: number
+}
+
+/** Deterministic stand-in for the `DreamTimer` pair the scheduler expects. */
+interface FakeSchedulerTimer {
+  readonly timer: DreamTimer
+  readonly pending: number
+  readonly armed: number[]
+  readonly cleared: number
+}
+
 interface Harness {
   ctx: Context
   registered: Map<string, RegisteredTool>
   commands: Map<string, RegisteredCommand>
+  emitPreStep(payload?: unknown): Promise<unknown[]>
   dispose(): void
 }
 
@@ -52,9 +69,10 @@ after(() => {
   for (const dir of createdDirs) rmSync(dir, { recursive: true, force: true })
 })
 
-function makeHarness(options: { commands?: boolean } = {}): Harness {
+function makeHarness(options: { commands?: boolean; hostTimer?: FakeHostTimer } = {}): Harness {
   const registered = new Map<string, RegisteredTool>()
   const commands = new Map<string, RegisteredCommand>()
+  const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
   const disposers: Array<() => void> = []
   const commandService = {
     register(command: RegisteredCommand) {
@@ -68,10 +86,19 @@ function makeHarness(options: { commands?: boolean } = {}): Harness {
       return () => {}
     },
     get(name: string) {
-      return name === 'commands' && options.commands === true ? commandService : undefined
+      if (name === 'commands' && options.commands === true) return commandService
+      if (name === 'timer') return options.hostTimer
+      return undefined
     },
-    on() {
-      return () => {}
+    on(event: string, listener: (...args: unknown[]) => unknown) {
+      const list = listeners.get(event) ?? []
+      list.push(listener)
+      listeners.set(event, list)
+      return () => {
+        const current = listeners.get(event) ?? []
+        const index = current.indexOf(listener)
+        if (index >= 0) current.splice(index, 1)
+      }
     },
     systemPrompt: {
       section() {
@@ -89,8 +116,68 @@ function makeHarness(options: { commands?: boolean } = {}): Harness {
     ctx: ctx as unknown as Context,
     registered,
     commands,
+    async emitPreStep(payload: unknown = {}): Promise<unknown[]> {
+      const results: unknown[] = []
+      for (const listener of listeners.get('agent/pre-step') ?? []) {
+        results.push(await listener(payload, async () => ({ kind: 'reject' })))
+      }
+      return results
+    },
     dispose() {
       while (disposers.length > 0) disposers.pop()!()
+    },
+  }
+}
+
+/** Host timer service double with observable pending timers. */
+function makeFakeHostTimer(): FakeHostTimer {
+  const pending = new Set<() => void>()
+  let armed = 0
+  return {
+    setTimeout(_callback: () => void, _delay: number) {
+      armed += 1
+      const dispose = (): void => {
+        pending.delete(dispose)
+      }
+      pending.add(dispose)
+      return dispose
+    },
+    get pending(): number {
+      return pending.size
+    },
+    get armed(): number {
+      return armed
+    },
+  }
+}
+
+/** Scheduler timer double: records armed delays and pending handles. */
+function makeFakeSchedulerTimer(): FakeSchedulerTimer {
+  const timers = new Map<number, () => void>()
+  const armed: number[] = []
+  let nextId = 1
+  let cleared = 0
+  return {
+    timer: {
+      setTimeout: ((callback: () => void, delay: number): unknown => {
+        const id = nextId
+        nextId += 1
+        timers.set(id, callback)
+        armed.push(delay)
+        return id
+      }) as unknown as typeof setTimeout,
+      clearTimeout: ((handle: unknown): void => {
+        if (timers.delete(Number(handle))) cleared += 1
+      }) as unknown as typeof clearTimeout,
+    },
+    get pending(): number {
+      return timers.size
+    },
+    get armed(): number[] {
+      return armed
+    },
+    get cleared(): number {
+      return cleared
     },
   }
 }
@@ -299,6 +386,74 @@ test('/memory dream reports a disabled dream task', async () => {
   }
 })
 
+test('apply arms the dream scheduler through an injected timer and the pre-step re-arms it', async () => {
+  const fake = makeFakeSchedulerTimer()
+  const harness = makeHarness()
+  apply(harness.ctx, Config({ dataDir: makeDataDir() }), { schedulerTimer: fake.timer })
+  try {
+    assert.equal(fake.pending, 2, 'one daily and one idle timer are armed on apply')
+    assert.equal(fake.armed.length, 2)
+
+    const results = await harness.emitPreStep()
+
+    assert.deepEqual(results, [{ kind: 'reject' }, { kind: 'reject' }])
+    assert.equal(fake.pending, 2, 'the idle timer was replaced, not duplicated')
+    assert.ok(fake.armed.length >= 3, 'the pre-step re-armed the idle timer')
+    assert.ok(fake.cleared >= 1, 'the previous idle timer was cleared')
+  } finally {
+    harness.dispose()
+  }
+  assert.equal(fake.pending, 0, 'the effect disposer stops every timer')
+})
+
+test('apply adapts the host timer service and stops it on dispose', () => {
+  const host = makeFakeHostTimer()
+  const harness = makeHarness({ hostTimer: host })
+  apply(harness.ctx, Config({ dataDir: makeDataDir() }))
+  try {
+    assert.equal(host.pending, 2, 'ctx.timer is used when no timer is injected')
+    assert.equal(host.armed, 2)
+  } finally {
+    harness.dispose()
+  }
+  assert.equal(host.pending, 0, 'the disposers clear the host timers')
+})
+
+test('a disabled dream task arms no timer even when a timer is available', () => {
+  const fake = makeFakeSchedulerTimer()
+  const harness = makeHarness()
+  apply(harness.ctx, Config({ dataDir: makeDataDir(), dream: { enabled: false } }), {
+    schedulerTimer: fake.timer,
+  })
+  try {
+    assert.equal(fake.pending, 0)
+    assert.equal(fake.armed.length, 0)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('a throwing host timer cannot break plugin load or a pre-step', async () => {
+  const throwingTimer: DreamTimer = {
+    setTimeout: ((): never => {
+      throw new Error('timer boom')
+    }) as unknown as typeof setTimeout,
+    clearTimeout: ((): never => {
+      throw new Error('timer boom')
+    }) as unknown as typeof clearTimeout,
+  }
+  const harness = makeHarness()
+
+  assert.doesNotThrow(() => {
+    apply(harness.ctx, Config({ dataDir: makeDataDir() }), { schedulerTimer: throwingTimer })
+  })
+  try {
+    assert.deepEqual(await harness.emitPreStep(), [{ kind: 'reject' }, { kind: 'reject' }])
+  } finally {
+    harness.dispose()
+  }
+})
+
 test('a search that revives an L3 memory promotes it back to L2', async () => {
   const dataDir = makeDataDir()
   const harness = makeHarness()
@@ -328,12 +483,17 @@ test('a search that revives an L3 memory promotes it back to L2', async () => {
     }
 
     const result = (await search.execute({ query: 'Cold storage protocol' }, {})) as {
-      items: { id: string }[]
+      items: { id: string; tier: number }[]
       diagnostics: { revivedFromL3: string[] }
     }
     assert.deepEqual(
       result.items.map((item) => item.id),
       [saved.id],
+    )
+    assert.equal(
+      result.items[0].tier,
+      2,
+      'the returned item reports the revived tier, not the cold pool it was read from',
     )
     assert.deepEqual(result.diagnostics.revivedFromL3, [saved.id])
 

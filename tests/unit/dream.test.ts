@@ -1,6 +1,6 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -8,6 +8,7 @@ import { runMechanical, type DreamStats } from '../../src/dream/mechanical.ts'
 import {
   createDreamRunner,
   createDreamScheduler,
+  DreamBusyError,
   type DreamTimer,
 } from '../../src/dream/scheduler.ts'
 import { openDb } from '../../src/store/db.ts'
@@ -139,6 +140,22 @@ class FakeClock {
     this.now = target
     await settle()
   }
+}
+
+/** Read and parse a lock file written by `acquireFileLock`. */
+function readLockFile(lockPath: string): { pid: number; at: number; token?: string } {
+  return JSON.parse(readFileSync(lockPath, 'utf8')) as { pid: number; at: number; token?: string }
+}
+
+/** Age a lock file's mtime by `seconds` relative to the real clock. */
+function ageLock(lockPath: string, seconds: number): void {
+  const mtime = statSync(lockPath).mtimeMs / 1000 - seconds
+  utimesSync(lockPath, mtime, mtime)
+}
+
+/** Wait for real time to pass, used to let filesystem I/O finish. */
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 test('runMechanical prunes hits, moves tiers, archives the forgotten and reports stats', async () => {
@@ -354,9 +371,201 @@ test('a failing run records its error, releases the lock and can run again', asy
   })
 })
 
+test('a long dream run heartbeats its lock so a competing process stays out', async () => {
+  await withDreamDb(async (db, lockPath) => {
+    const clock = new FakeClock(NOW)
+    let entered!: () => void
+    const started = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    let finish!: () => void
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const runner = createDreamRunner({
+      db,
+      lockPath,
+      tiers: TIERS,
+      dream: DREAM,
+      now: () => clock.now,
+      timer: clock.timer,
+      heartbeatMs: 200,
+      lock: { staleMs: 600 },
+      mechanical: async () => {
+        entered()
+        await gate
+        return makeStats()
+      },
+    })
+
+    const run = runner('manual')
+    await started
+
+    // Simulate a run that outlived the lock's staleness window: without the
+    // heartbeat the next acquire would treat the live lock as abandoned.
+    ageLock(lockPath, 5)
+    await clock.advance(200)
+    await delay(50)
+
+    assert.equal(readLockFile(lockPath).at, clock.now, 'the heartbeat refreshed the record')
+    await assert.rejects(
+      acquireFileLock(lockPath, { staleMs: 600 }),
+      LockBusyError,
+      'a heartbeating live run keeps its lock',
+    )
+
+    finish()
+    await run
+    assert.equal(existsSync(lockPath), false, 'release still removes the lock')
+    assert.equal(clock.pending, 0, 'the heartbeat timer is stopped when the run ends')
+  })
+})
+
+test('the heartbeat interval defaults to a third of the lock staleness', async () => {
+  await withDreamDb(async (db, lockPath) => {
+    const delays: number[] = []
+    const timer: DreamTimer = {
+      setTimeout: ((_callback: () => void, delay: number): unknown => {
+        delays.push(delay)
+        return 1
+      }) as unknown as typeof setTimeout,
+      clearTimeout: (() => undefined) as unknown as typeof clearTimeout,
+    }
+    const runner = createDreamRunner({
+      db,
+      lockPath,
+      tiers: TIERS,
+      dream: DREAM,
+      now: () => NOW,
+      timer,
+      lock: { staleMs: 9_000 },
+      mechanical: async () => makeStats(),
+    })
+
+    await runner('manual')
+
+    assert.deepEqual(delays, [3_000], 'the heartbeat runs three times per staleness window')
+  })
+})
+
+test('the dream runner refuses to start over a fresh unfinished dream_runs row', async () => {
+  await withDreamDb(async (db, lockPath) => {
+    db.prepare('INSERT INTO dream_runs (started_at, trigger) VALUES (?, ?)').run(
+      NOW - MINUTE,
+      'daily',
+    )
+    const runner = createDreamRunner({ db, lockPath, tiers: TIERS, dream: DREAM, now: () => NOW })
+
+    await assert.rejects(runner('manual'), DreamBusyError)
+    assert.equal(
+      Number(db.prepare('SELECT COUNT(*) AS total FROM dream_runs').get()?.total),
+      1,
+      'a refused start writes no row',
+    )
+    assert.equal(existsSync(lockPath), false, 'the lock is released when the guard refuses')
+  })
+})
+
+test('the dream runner ignores an unfinished row older than the lock staleness', async () => {
+  await withDreamDb(async (db, lockPath) => {
+    db.prepare('INSERT INTO dream_runs (started_at, trigger) VALUES (?, ?)').run(
+      NOW - 11 * MINUTE,
+      'daily',
+    )
+    const runner = createDreamRunner({ db, lockPath, tiers: TIERS, dream: DREAM, now: () => NOW })
+
+    const stats = await runner('manual')
+
+    assert.equal(stats.ranAt, NOW)
+    const rows = db.prepare('SELECT started_at, finished_at FROM dream_runs ORDER BY id').all()
+    assert.equal(rows.length, 2)
+    assert.equal(rows[0].finished_at, null, 'the stale row is left untouched for observability')
+    assert.equal(Number(rows[1].finished_at), NOW)
+  })
+})
+
+test('runMechanical turns a failed VACUUM into a warning and keeps the run stats', async () => {
+  await withDreamDb(async (db) => {
+    const idle = makeMemory(db, 'vacuum failure l1')
+    place(db, idle, { tier: 1, updatedAt: NOW - 8 * DAY })
+
+    const exec = db.exec.bind(db)
+    db.exec = (sql: string): void => {
+      if (sql === 'VACUUM') throw new Error('vacuum is not available here')
+      exec(sql)
+    }
+
+    const stats = await runMechanical(db, { tiers: TIERS, dream: DREAM, now: NOW })
+
+    assert.equal(stats.tierChanges, 1, 'the tier batch still committed')
+    assert.equal(stats.vacuumed, false)
+    assert.ok(
+      stats.warnings.some((warning) => /vacuum/i.test(warning)),
+      `expected a vacuum warning, got ${JSON.stringify(stats.warnings)}`,
+    )
+    assert.equal(
+      db.prepare('SELECT tier FROM memories WHERE id = ?').get(idle)?.tier,
+      2,
+      'the run keeps its applied changes',
+    )
+    assert.equal(
+      db.prepare("SELECT value FROM meta WHERE key = 'last_vacuum_at'").get(),
+      undefined,
+      'a failed vacuum does not advance the schedule',
+    )
+  })
+})
+
+test('a second database connection can write across a dream cycle without losing rows', async () => {
+  const dir = makeTempDir()
+  const db = openDb(dir)
+  const writer = openDb(dir)
+  try {
+    const idle = makeMemory(db, 'second connection idle l1')
+    place(db, idle, { tier: 1, updatedAt: NOW - 8 * DAY })
+    const before = saveMemory(writer, {
+      scope: 'global',
+      kind: 'fact',
+      l0: 'written before the dream',
+      l1: 'the writer connection stays open during maintenance',
+    })
+    // Keep VACUUM out of this run: it writes through the WAL again.
+    db.prepare("INSERT INTO meta (key, value) VALUES ('last_vacuum_at', ?)").run(String(NOW))
+
+    const stats = await runMechanical(db, { tiers: TIERS, dream: DREAM, now: NOW })
+    assert.equal(stats.vacuumed, false)
+
+    const after = saveMemory(writer, {
+      scope: 'global',
+      kind: 'fact',
+      l0: 'written after the dream',
+      l1: 'the writer is still usable after maintenance',
+    })
+
+    const ids = (connection: DatabaseSync): string[] =>
+      connection
+        .prepare('SELECT id FROM memories ORDER BY id')
+        .all()
+        .map((row) => String(row.id))
+    assert.deepEqual(ids(db).sort(), [before, after, idle].sort(), 'no row was lost')
+    assert.deepEqual(
+      ids(writer).sort(),
+      [before, after, idle].sort(),
+      'the writer sees every row',
+    )
+    assert.equal(
+      writer.prepare('SELECT tier FROM memories WHERE id = ?').get(idle)?.tier,
+      2,
+      'the writer connection observes the maintenance tier change',
+    )
+  } finally {
+    writer.close()
+    db.close()
+  }
+})
+
 test('the scheduler runs daily at dailyAt and reschedules the next day', async () => {
   const clock = new FakeClock(new Date(2026, 0, 2, 3, 0, 0, 0).getTime())
-  const dir = makeTempDir()
   const triggers: string[] = []
   const reports: string[] = []
   const scheduler = createDreamScheduler({
@@ -364,7 +573,6 @@ test('the scheduler runs daily at dailyAt and reschedules the next day', async (
       triggers.push(trigger)
       return makeStats({ ranAt: clock.now })
     },
-    lockPath: join(dir, 'memory.lock'),
     dailyAt: '04:00',
     idleMinutes: 100_000,
     enabled: true,
@@ -391,14 +599,12 @@ test('the scheduler runs daily at dailyAt and reschedules the next day', async (
 
 test('the scheduler runs an idle dream once per activity period', async () => {
   const clock = new FakeClock(new Date(2026, 0, 2, 3, 0, 0, 0).getTime())
-  const dir = makeTempDir()
   const triggers: string[] = []
   const scheduler = createDreamScheduler({
     run: async (trigger) => {
       triggers.push(trigger)
       return makeStats()
     },
-    lockPath: join(dir, 'memory.lock'),
     dailyAt: '23:00',
     idleMinutes: 15,
     enabled: true,
@@ -422,14 +628,12 @@ test('the scheduler runs an idle dream once per activity period', async () => {
 
 test('checkIdle reports whether the idle window elapsed', async () => {
   const clock = new FakeClock(NOW)
-  const dir = makeTempDir()
   const triggers: string[] = []
   const scheduler = createDreamScheduler({
     run: async (trigger) => {
       triggers.push(trigger)
       return makeStats()
     },
-    lockPath: join(dir, 'memory.lock'),
     dailyAt: '04:00',
     idleMinutes: 15,
     enabled: true,
@@ -448,14 +652,12 @@ test('checkIdle reports whether the idle window elapsed', async () => {
 
 test('runNow runs a manual dream and returns its stats', async () => {
   const clock = new FakeClock(NOW)
-  const dir = makeTempDir()
   const triggers: string[] = []
   const scheduler = createDreamScheduler({
     run: async (trigger) => {
       triggers.push(trigger)
       return makeStats({ tierChanges: 2 })
     },
-    lockPath: join(dir, 'memory.lock'),
     dailyAt: '04:00',
     idleMinutes: 15,
     enabled: true,
@@ -471,14 +673,12 @@ test('runNow runs a manual dream and returns its stats', async () => {
 
 test('a disabled scheduler schedules nothing and runs nothing', async () => {
   const clock = new FakeClock(NOW)
-  const dir = makeTempDir()
   const triggers: string[] = []
   const scheduler = createDreamScheduler({
     run: async (trigger) => {
       triggers.push(trigger)
       return makeStats()
     },
-    lockPath: join(dir, 'memory.lock'),
     dailyAt: '04:00',
     idleMinutes: 15,
     enabled: false,
@@ -496,7 +696,6 @@ test('a disabled scheduler schedules nothing and runs nothing', async () => {
 
 test('a concurrent scheduler run is skipped', async () => {
   const clock = new FakeClock(NOW)
-  const dir = makeTempDir()
   const triggers: string[] = []
   let release: (() => void) | undefined
   const gate = new Promise<void>((resolve) => {
@@ -508,7 +707,6 @@ test('a concurrent scheduler run is skipped', async () => {
       await gate
       return makeStats()
     },
-    lockPath: join(dir, 'memory.lock'),
     dailyAt: '04:00',
     idleMinutes: 15,
     enabled: true,
@@ -524,6 +722,25 @@ test('a concurrent scheduler run is skipped', async () => {
   assert.deepEqual(triggers, ['manual'])
 })
 
+test('a run refused by the dream_runs guard is skipped with a warning', async () => {
+  const clock = new FakeClock(NOW)
+  const warnings: string[] = []
+  const scheduler = createDreamScheduler({
+    run: async () => {
+      throw new DreamBusyError(1, NOW)
+    },
+    dailyAt: '04:00',
+    idleMinutes: 15,
+    enabled: true,
+    timer: clock.timer,
+    now: () => clock.now,
+    logger: { warn: (message) => warnings.push(message) },
+  })
+
+  assert.equal(await scheduler.runNow(), null)
+  assert.match(warnings.join('\n'), /still in progress/i)
+})
+
 test('a lock-busy scheduler run is skipped with a warning', async () => {
   const clock = new FakeClock(NOW)
   const dir = makeTempDir()
@@ -532,7 +749,6 @@ test('a lock-busy scheduler run is skipped with a warning', async () => {
     run: async () => {
       throw new LockBusyError(join(dir, 'memory.lock'))
     },
-    lockPath: join(dir, 'memory.lock'),
     dailyAt: '04:00',
     idleMinutes: 15,
     enabled: true,
@@ -547,7 +763,6 @@ test('a lock-busy scheduler run is skipped with a warning', async () => {
 
 test('a failing scheduler run is reported but does not poison later runs', async () => {
   const clock = new FakeClock(NOW)
-  const dir = makeTempDir()
   const warnings: string[] = []
   let failing = true
   const scheduler = createDreamScheduler({
@@ -555,7 +770,6 @@ test('a failing scheduler run is reported but does not poison later runs', async
       if (failing) throw new Error('dream exploded')
       return makeStats()
     },
-    lockPath: join(dir, 'memory.lock'),
     dailyAt: '04:00',
     idleMinutes: 15,
     enabled: true,

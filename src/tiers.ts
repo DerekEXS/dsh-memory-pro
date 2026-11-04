@@ -21,9 +21,20 @@
  * hit, so a tier change deliberately does not touch `updated_at`; only
  * forgetting (archiving) records its timestamp.
  *
+ * **Boundary convention.** Every day window is closed at its lower edge: a hit
+ * exactly `promoteWindowDays`/`l3ReviveWindowDays` old still counts, and a
+ * memory whose last activity is exactly `l1IdleDays`/`l2IdleDays`/
+ * `forgetAfterDays` old is still inside its window. In one sentence: the window
+ * `[now - days * DAY_MS, now]` includes its start, so the same timestamp means
+ * "inside" for hit counting and "not yet idle" for demotion. An event one
+ * millisecond older is outside. Both rules are covered by exact-boundary tests
+ * so the two halves of the state machine can never drift apart.
+ *
  * Pinned memories (`memories.pinned = 1`) are exempt from every automatic
  * transition: the pin is an explicit user decision and only
- * {@link unpinMemory} releases it.
+ * {@link unpinMemory} releases it. Pinning also restores an archived memory to
+ * `active`: it is the only manual way back from forgetting, and a pin that left
+ * the row archived would be a pin that never injects.
  */
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { recordAudit } from './store/audit.ts'
@@ -263,8 +274,13 @@ export function applyTierChanges(db: DatabaseSync, changes: readonly TierChange[
  * The retrieval pipeline records the hit and reports the cold-pool ids it
  * answered with (design §7.1/R10); revival is immediate rather than waiting for
  * the next dream run. `tier = 2` is written only for an active, unpinned L3 row,
- * which makes the call idempotent and safe when a row moved meanwhile. The
- * caller owns any transaction.
+ * which makes the call idempotent and safe when a row moved meanwhile.
+ *
+ * The whole batch opens its own `BEGIN IMMEDIATE` transaction: a revival is a
+ * user-visible answer and either every revived id commits or none does, even
+ * when the search sits between two dream runs. The caller must therefore not
+ * already be inside a transaction (the plugin calls this from `memory_search`,
+ * outside every write transaction).
  *
  * @param db Open database.
  * @param ids Memory ids from `diagnostics.revivedFromL3`.
@@ -276,25 +292,36 @@ export function applyRevivals(db: DatabaseSync, ids: readonly string[], now: num
   const changes: TierChange[] = []
   const seen = new Set<string>()
 
-  for (const id of ids) {
-    if (typeof id !== 'string' || id === '' || seen.has(id)) continue
-    seen.add(id)
-    const result = db
-      .prepare(
-        `UPDATE memories
-            SET tier = 2
-          WHERE id = ? AND tier = 3 AND status = 'active' AND pinned = 0`,
-      )
-      .run(id)
-    if (Number(result.changes) === 0) continue
-    recordAudit(db, {
-      actor: AUDIT_ACTOR_TIERS,
-      action: 'revive',
-      memoryId: id,
-      detail: { from: 3, to: 2 },
-      at,
-    })
-    changes.push({ id, from: 3, to: 2, reason: 'revive' })
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    for (const id of ids) {
+      if (typeof id !== 'string' || id === '' || seen.has(id)) continue
+      seen.add(id)
+      const result = db
+        .prepare(
+          `UPDATE memories
+              SET tier = 2
+            WHERE id = ? AND tier = 3 AND status = 'active' AND pinned = 0`,
+        )
+        .run(id)
+      if (Number(result.changes) === 0) continue
+      recordAudit(db, {
+        actor: AUDIT_ACTOR_TIERS,
+        action: 'revive',
+        memoryId: id,
+        detail: { from: 3, to: 2 },
+        at,
+      })
+      changes.push({ id, from: 3, to: 2, reason: 'revive' })
+    }
+    db.exec('COMMIT')
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // The original failure is the one to report.
+    }
+    throw error
   }
 
   return changes
@@ -303,9 +330,11 @@ export function applyRevivals(db: DatabaseSync, ids: readonly string[], now: num
 /**
  * Pin one memory: force it to L1 and exempt it from automatic transitions.
  *
- * Pinning an already pinned memory is a no-op transition but still reports
- * `true`; audit rows are append-only, so the manual decision is recorded either
- * way. An unknown id reports `false` and writes nothing.
+ * An archived memory is restored to `active` as part of the pin, so the manual
+ * decision really makes it injectable again; the audit record notes the
+ * unarchive. Pinning an already pinned memory is a no-op transition but still
+ * reports `true`; audit rows are append-only, so the manual decision is recorded
+ * either way. An unknown id reports `false` and writes nothing.
  *
  * @param db Open database.
  * @param id Memory id.
@@ -314,13 +343,18 @@ export function applyRevivals(db: DatabaseSync, ids: readonly string[], now: num
  */
 export function pinMemory(db: DatabaseSync, id: string, now: number): boolean {
   const at = timeOf(now)
-  const result = db.prepare('UPDATE memories SET pinned = 1, tier = 1 WHERE id = ?').run(id)
+  const existing = db.prepare('SELECT status FROM memories WHERE id = ?').get(id)
+  if (existing === undefined) return false
+  const unarchived = String(existing.status ?? '') !== 'active'
+  const result = db
+    .prepare("UPDATE memories SET pinned = 1, tier = 1, status = 'active' WHERE id = ?")
+    .run(id)
   if (Number(result.changes) === 0) return false
   recordAudit(db, {
     actor: AUDIT_ACTOR_MANUAL,
     action: 'pin',
     memoryId: id,
-    detail: { tier: 1 },
+    detail: unarchived ? { tier: 1, unarchived: true } : { tier: 1 },
     at,
   })
   return true

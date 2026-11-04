@@ -16,7 +16,9 @@
  *    and record a warning when one degrades to a full table scan — warnings are
  *    observability, not failures;
  * 6. `VACUUM` at most once per `dream.vacuumEveryDays`, tracked in the `meta`
- *    table so the schedule survives restarts.
+ *    table so the schedule survives restarts. A failed vacuum (another writer
+ *    holds the file) is a warning, not a failure: the rest of the run has
+ *    already committed and the vacuum is retried next time.
  *
  * The semantic phase (dedupe, supersede, rewriting — T12) is layered on top of
  * this by the caller; this module never calls a model and never needs a network.
@@ -202,7 +204,16 @@ export async function runMechanical(db: DatabaseSync, cfg: MechanicalConfig): Pr
 
   checkQueryPlans(db, warnings)
 
-  const vacuumed = maybeVacuum(db, now, vacuumEveryDays)
+  // VACUUM is the one maintenance step that needs exclusive access to the file;
+  // when another process is writing, the tier batch and the pruning have already
+  // succeeded and must not be lost. A failed vacuum becomes a warning and is
+  // retried on the next run (the meta timestamp is only written on success).
+  let vacuumed = false
+  try {
+    vacuumed = maybeVacuum(db, now, vacuumEveryDays)
+  } catch (error) {
+    warnings.push(`vacuum skipped: ${error instanceof Error ? error.message : String(error)}`)
+  }
   // The run's own prune/tier/VACUUM writes went through the WAL after the
   // opening checkpoint; truncate once more so the file left on disk is compact.
   db.exec('PRAGMA wal_checkpoint(TRUNCATE)')

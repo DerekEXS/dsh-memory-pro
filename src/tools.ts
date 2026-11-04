@@ -595,7 +595,7 @@ export function createMemoryTools(
     {
       name: 'memory_pin',
       description:
-        'Pin one long-term memory at L1: it is injected automatically and exempt from every automatic tier change (demotion and forgetting). Use memory_unpin to release it.',
+        'Pin one long-term memory at L1: it is injected automatically and exempt from every automatic tier change (demotion and forgetting). An archived memory is restored to active. Use memory_unpin to release it.',
       parameters: PIN_PARAMETERS,
       output: {
         schema: PIN_OUTPUT,

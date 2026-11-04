@@ -1088,7 +1088,13 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     // answer exists by now, so a failed revival is a warning, never a failure.
     if (output.diagnostics.revivedFromL3.length > 0) {
       try {
-        applyRevivals(db, output.diagnostics.revivedFromL3, nowMs())
+        const revived = applyRevivals(db, output.diagnostics.revivedFromL3, nowMs())
+        // The caller is told the memory is usable again: report the tier the
+        // row now has, not the L3 pool it was read from.
+        const revivedIds = new Set(revived.map((change) => change.id))
+        for (const item of output.items) {
+          if (revivedIds.has(item.id)) item.tier = 2
+        }
       } catch (error) {
         warnExtraction(ctx, 'memory revival after an L3 search failed', error)
       }
@@ -1137,7 +1143,6 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   const dreamTimer = deps.schedulerTimer ?? hostTimerOf(ctx)
   const dreamScheduler = createDreamScheduler({
     run: runDream,
-    lockPath,
     dailyAt: config.dream.dailyAt,
     idleMinutes: config.dream.idleMinutes,
     enabled: config.dream.enabled,

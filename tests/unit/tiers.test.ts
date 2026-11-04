@@ -207,6 +207,71 @@ test('evaluateTiers forgets an L3 memory idle past forgetAfterDays', () => {
   })
 })
 
+// Boundary convention (documented in tiers.ts): every day window includes its
+// lower edge, so a memory whose last activity is exactly `N` days old is still
+// inside the window, exactly like a hit exactly `N` days old still counts.
+test('the L1 idle window includes its lower edge', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'boundary l1')
+    place(db, id, { tier: 1, updatedAt: NOW - 7 * DAY })
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [], 'exactly l1IdleDays old is still inside')
+
+    place(db, id, { tier: 1, updatedAt: NOW - 7 * DAY - 1 })
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [
+      { id, from: 1, to: 2, reason: 'l1-idle' },
+    ])
+  })
+})
+
+test('the L2 idle window includes its lower edge', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'boundary l2')
+    place(db, id, { tier: 2, updatedAt: NOW - 30 * DAY })
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [], 'exactly l2IdleDays old is still inside')
+
+    place(db, id, { tier: 2, updatedAt: NOW - 30 * DAY - 1 })
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [
+      { id, from: 2, to: 3, reason: 'l2-idle' },
+    ])
+  })
+})
+
+test('the forget window includes its lower edge', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'boundary l3')
+    place(db, id, { tier: 3, updatedAt: NOW - 90 * DAY })
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [], 'exactly forgetAfterDays old is still inside')
+
+    place(db, id, { tier: 3, updatedAt: NOW - 90 * DAY - 1 })
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [
+      { id, from: 3, to: 3, reason: 'forget' },
+    ])
+  })
+})
+
+test('hit windows include hits exactly at their lower edge', () => {
+  withDb((db) => {
+    const promoted = makeMemory(db, 'boundary promote')
+    place(db, promoted, { tier: 2, updatedAt: NOW })
+    rawHit(db, promoted, NOW - 30 * DAY)
+    rawHit(db, promoted, NOW - 30 * DAY)
+    rawHit(db, promoted, NOW - 30 * DAY)
+
+    const revived = makeMemory(db, 'boundary revive')
+    place(db, revived, { tier: 3, updatedAt: NOW - 60 * DAY })
+    rawHit(db, revived, NOW - 30 * DAY)
+
+    const changes = evaluateTiers(db, NOW, CFG)
+    const byId = new Map(changes.map((change) => [change.id, change]))
+    assert.deepEqual(byId.get(promoted), { id: promoted, from: 2, to: 1, reason: 'promote' })
+    assert.deepEqual(byId.get(revived), { id: revived, from: 3, to: 2, reason: 'revive' })
+    assert.equal(changes.length, 2)
+  })
+})
+
 test('evaluateTiers skips pinned memories entirely', () => {
   withDb((db) => {
     const pinnedL1 = makeMemory(db, 'pinned l1')
@@ -317,6 +382,52 @@ test('applyRevivals promotes L3 memories and is idempotent', () => {
       [['tiers', 'revive']],
     )
     assert.deepEqual(applyRevivals(db, [first, second], NOW), [], 'a second revival is a no-op')
+  })
+})
+
+test('pinMemory restores an archived memory to active', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'archived pin')
+    place(db, id, { tier: 3, updatedAt: NOW - 100 * DAY })
+    db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(id)
+
+    assert.equal(pinMemory(db, id, NOW), true)
+
+    const pinned = getMemory(db, id)!
+    assert.equal(pinned.status, 'active', 'pinning an archived memory unarchives it')
+    assert.equal(pinned.pinned, true)
+    assert.equal(pinned.tier, 1)
+    const audit = auditRows(db, id)
+    assert.deepEqual(
+      audit.map((row) => [row.actor, row.action]),
+      [['manual', 'pin']],
+    )
+    assert.deepEqual(JSON.parse(audit[0].detail!), { tier: 1, unarchived: true })
+  })
+})
+
+test('applyRevivals runs its batch in one transaction and rolls the whole batch back', () => {
+  withDb((db) => {
+    const first = makeMemory(db, 'atomic revive first')
+    place(db, first, { tier: 3, updatedAt: NOW - 40 * DAY })
+    const second = makeMemory(db, 'atomic revive second')
+    place(db, second, { tier: 3, updatedAt: NOW - 40 * DAY })
+
+    // Force the audit insert of the second memory to fail so the batch must
+    // roll back; without its own transaction the first update would persist.
+    db.exec(
+      `CREATE TRIGGER fail_revive_audit BEFORE INSERT ON audit_log
+         WHEN NEW.memory_id = '${second}'
+       BEGIN SELECT RAISE(ABORT, 'audit boom'); END`,
+    )
+
+    assert.throws(() => applyRevivals(db, [first, second], NOW), /audit boom/)
+    assert.equal(getMemory(db, first)!.tier, 3, 'the first update rolled back with the batch')
+    assert.equal(getMemory(db, second)!.tier, 3)
+    assert.deepEqual(auditRows(db, first), [])
+
+    db.exec('DROP TRIGGER fail_revive_audit')
+    assert.equal(applyRevivals(db, [first, second], NOW).length, 2, 'the connection stays usable')
   })
 })
 

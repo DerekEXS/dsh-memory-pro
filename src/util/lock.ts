@@ -10,9 +10,10 @@
  * A crashed owner must not block maintenance forever, so an existing lock is
  * reclaimed when either:
  *
- * - its file mtime is older than `staleMs` (default ten minutes) — a dream run
- *   updates nothing while it runs, so a very long run is indistinguishable from
- *   a dead one and is intentionally reclaimable; or
+ * - its file mtime is older than `staleMs` (default ten minutes); a live holder
+ *   refreshes that mtime through {@link FileLock.refresh} while it works (the
+ *   dream runner's heartbeat), so mtime age means the owner stopped answering,
+ *   not merely that the run is slow; or
  * - the `pid` recorded in the file no longer exists.
  *
  * Reclamation is a best-effort delete followed by one retry: two processes may
@@ -20,12 +21,20 @@
  * one actually acquires it. Every other case reports {@link LockBusyError};
  * callers treat that as "another dream run is in progress" and skip.
  *
- * Release is idempotent and owner-checked: only the holder of the token written
- * at acquisition removes the file, so a lock reclaimed by another process is
- * never deleted by its previous owner.
+ * Release is idempotent and owner-atomic. After reading and matching the token,
+ * the holder renames the lock file to a unique claim name: renaming a path is
+ * atomic, so a lock that another process reclaimed in the meantime is moved to
+ * the claim and then put back (via a hard link) instead of being deleted. Only a
+ * claim whose content still carries the holder's token is removed, so a previous
+ * owner can never delete a newer owner's lock. Refresh is owner-token checked
+ * too, but is not claim-based: the heartbeat interval is a third of `staleMs`,
+ * so a reclaimer should never be racing a healthy holder's refresh.
+ *
+ * {@link LockTestHooks} is the test-only seam that makes the tiny read/claim
+ * window of release deterministic to exercise.
  */
 import { randomUUID } from 'node:crypto'
-import { readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { link, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { nowMs } from './time.ts'
 
 /** The default age after which an existing lock file is considered abandoned. */
@@ -39,9 +48,33 @@ export class LockBusyError extends Error {
   }
 }
 
-/** One acquired lock; call {@link FileLock.release} when the work is done. */
+/** One acquired lock; refresh it while working and release it when done. */
 export interface FileLock {
+  /**
+   * Rewrite the lock record with a new `at` and mtime, keeping the token.
+   *
+   * A long-running holder calls this on a heartbeat shorter than `staleMs` so no
+   * other process treats a live owner as a crashed one.
+   *
+   * @returns `true` when the lock is still ours; `false` when it was released or
+   *   reclaimed by another owner (this holder must consider itself unlocked).
+   */
+  refresh(): Promise<boolean>
+  /** Remove the lock if (and only if) this holder still owns it; idempotent. */
   release(): Promise<void>
+}
+
+/**
+ * Test-only seam of {@link acquireFileLock}.
+ *
+ * The lock write and the claimed release are separated by an ownership read that
+ * a test cannot pause deterministically without a hook. A test uses this to let
+ * a competing owner reclaim the lock exactly inside that window. Production code
+ * never sets it.
+ */
+export interface LockTestHooks {
+  /** Awaited between the ownership read of `release` and its claim rename. */
+  beforeReleaseClaim?(): void | Promise<void>
 }
 
 /** Options for {@link acquireFileLock}. */
@@ -54,6 +87,8 @@ export interface AcquireFileLockOptions {
    * the filesystem stamped the file with.
    */
   now?: () => number
+  /** Test-only hook; production code must not set it. */
+  testHooks?: LockTestHooks
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -116,33 +151,116 @@ async function isStale(lockPath: string, staleMs: number): Promise<boolean> {
 }
 
 /**
- * Delete the lock only when this holder still owns it.
+ * Rewrite the lock record if it still carries this holder's token.
  *
  * @param lockPath Lock file path.
+ * @param pid Process id to keep in the record.
  * @param token Token written at acquisition.
+ * @param now Clock used for the `at` field.
+ * @returns `true` when the record was refreshed.
+ * @throws {Error} when a write fails for a reason other than the lock being gone.
  */
-async function releaseOwned(lockPath: string, token: string): Promise<void> {
+async function refreshOwned(
+  lockPath: string,
+  pid: number,
+  token: string,
+  now: () => number,
+): Promise<boolean> {
   let parsed: unknown
   try {
     parsed = JSON.parse(await readFile(lockPath, 'utf8'))
-  } catch (error) {
-    // Already gone (or replaced by unreadable content): nothing to release.
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-    return
+  } catch {
+    // Missing or unreadable: ownership cannot be proven, so nothing is touched.
+    return false
   }
-  if (!isRecord(parsed) || parsed.token !== token) return
+  if (!isRecord(parsed) || parsed.token !== token) return false
+
   try {
-    await unlink(lockPath)
+    await writeFile(lockPath, JSON.stringify({ pid, at: now(), token }))
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+}
+
+/**
+ * Remove a claim file, tolerating a concurrent removal.
+ *
+ * @param claimPath Temporary name the claim was renamed to.
+ */
+async function unlinkClaim(claimPath: string): Promise<void> {
+  try {
+    await unlink(claimPath)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
 }
 
 /**
+ * Delete the lock only when this holder still owns it.
+ *
+ * The ownership read is followed by an atomic rename to a unique claim name, so
+ * the content that gets deleted is re-read from the claimed file: a lock another
+ * process reclaimed in the meantime is detected by its different token and put
+ * back instead of removed.
+ *
+ * @param lockPath Lock file path.
+ * @param token Token written at acquisition.
+ * @param hooks Test-only seam used to pause inside the read/claim window.
+ */
+async function releaseOwned(
+  lockPath: string,
+  token: string,
+  hooks: LockTestHooks | undefined,
+): Promise<void> {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(await readFile(lockPath, 'utf8'))
+  } catch {
+    // Already gone (or replaced by unreadable content): nothing to release.
+    return
+  }
+  if (!isRecord(parsed) || parsed.token !== token) return
+
+  await hooks?.beforeReleaseClaim?.()
+
+  const claimPath = `${lockPath}.${token}.claim`
+  try {
+    await rename(lockPath, claimPath)
+  } catch (error) {
+    // A concurrent release (or reclamation) already moved it: nothing to do.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  }
+
+  let claimed: unknown
+  try {
+    claimed = JSON.parse(await readFile(claimPath, 'utf8'))
+  } catch {
+    claimed = undefined
+  }
+  if (isRecord(claimed) && claimed.token === token) {
+    await unlinkClaim(claimPath)
+    return
+  }
+
+  // The rename displaced a lock another process acquired after our ownership
+  // read. Restore it (a hard link keeps the displaced record's bytes) unless a
+  // third owner already created a new lock in the gap; then that owner wins.
+  try {
+    await link(claimPath, lockPath)
+  } catch {
+    // EEXIST: a newer owner holds the path, so there is nothing to restore.
+  }
+  await unlinkClaim(claimPath)
+}
+
+/**
  * Acquire the exclusive maintenance lock.
  *
  * @param lockPath Lock file path; its directory must exist.
- * @param opts Staleness threshold and lock-record clock.
+ * @param opts Staleness threshold, lock-record clock and test-only hooks.
  * @returns The acquired lock, whose `release` is idempotent.
  * @throws {LockBusyError} when a live owner holds the lock.
  */
@@ -154,14 +272,18 @@ export async function acquireFileLock(
     typeof opts.staleMs === 'number' && Number.isFinite(opts.staleMs) && opts.staleMs >= 0
       ? opts.staleMs
       : DEFAULT_LOCK_STALE_MS
-  const at = (opts.now ?? nowMs)()
+  const now = opts.now ?? nowMs
+  const pid = process.pid
   const token = randomUUID()
-  const body = JSON.stringify({ pid: process.pid, at, token })
+  const body = JSON.stringify({ pid, at: now(), token })
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       await writeFile(lockPath, body, { flag: 'wx' })
-      return { release: () => releaseOwned(lockPath, token) }
+      return {
+        refresh: () => refreshOwned(lockPath, pid, token, now),
+        release: () => releaseOwned(lockPath, token, opts.testHooks),
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
       if (!(await isStale(lockPath, staleMs))) throw new LockBusyError(lockPath)
