@@ -25,7 +25,6 @@ import { readFileSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { PluginConfig } from './config.ts'
-import type { SearchInput, SearchOutput } from './retrieval/pipeline.ts'
 import { recordAudit, type AuditEntry } from './store/audit.ts'
 import { resolveDataDir } from './store/db.ts'
 import { buildFtsMatch, searchFts } from './store/fts.ts'
@@ -84,20 +83,13 @@ export interface RemoteDeps {
   db: DatabaseSync
   /** Resolved plugin configuration (authoritative for read-only fields). */
   config: PluginConfig
-  /** Retrieval pipeline, reserved for the Task 17 live-apply wiring. */
-  pipeline?: { search(input: SearchInput): Promise<SearchOutput> }
   /** Current vault state; called on every settings read. */
   vaultStatus(): VaultStatusView
-  /**
-   * Persist the applied override patch. Defaults to a merge into
-   * `meta.settings_overrides`; a host may swap in its own writer.
-   */
-  updateSettings?(patch: SettingsOverrides): void
   /** Append one audit entry; defaults to {@link recordAudit} on `db`. */
   audit?(entry: AuditEntry): void
 }
 
-/** One list row; the detail view adds `l2`, tags, provenance and hits. */
+/** One list row; the detail view adds `l2`, provenance and hits. */
 export interface MemoryListItem {
   id: string
   l0: string
@@ -105,6 +97,7 @@ export interface MemoryListItem {
   tier: number
   scope: string
   kind: string
+  tags: string[]
   importance: number
   status: string
   pinned: boolean
@@ -142,12 +135,19 @@ export interface MemoryPage {
   limit: number
 }
 
+/** Stable note code returned by `setSettings`: saved values wait for a reload. */
+export const SETTINGS_NOTE_CODE = 'save-reloads' as const
+
+/** Note codes `setSettings` may return; the client renders the localized copy. */
+export type SettingsNoteCode = typeof SETTINGS_NOTE_CODE
+
 /** Result of `setSettings`. */
 export interface SetSettingsResult {
   ok: boolean
   applied: string[]
   rejected: string[]
-  note: string
+  /** Machine-readable follow-up, never English UI copy. */
+  note: { code: SettingsNoteCode }
 }
 
 /** Complete public settings summary returned by `getSettings`. */
@@ -227,10 +227,6 @@ export interface MemoryStatsView {
   vaultEntries: number
   lastDream: { at: number; trigger: string; ok: boolean } | null
 }
-
-/** Note returned by `setSettings`: Task 16 persists only. */
-const SETTINGS_NOTE =
-  'settings are saved and take effect after the plugin reloads; unsaved runtime changes are not applied'
 
 /** Longest accepted `l0` summary, in characters. */
 const MAX_L0_CHARS = 500
@@ -493,6 +489,7 @@ function listItemOf(row: MemoryRow): MemoryListItem {
     tier: row.tier,
     scope: row.scope,
     kind: row.kind,
+    tags: row.tags,
     importance: row.importance,
     status: row.status,
     pinned: row.pinned,
@@ -563,12 +560,6 @@ export class MemoryRemote extends TypertRemoteService {
   private audit(entry: AuditEntry): void {
     if (this.deps.audit !== undefined) this.deps.audit(entry)
     else recordAudit(this.deps.db, entry)
-  }
-
-  /** Persist one applied override patch. */
-  private persistSettings(patch: SettingsOverrides): void {
-    if (this.deps.updateSettings !== undefined) this.deps.updateSettings(patch)
-    else persistSettingsOverrides(this.deps.db, patch)
   }
 
   /**
@@ -677,11 +668,11 @@ export class MemoryRemote extends TypertRemoteService {
    * Only {@link MUTABLE_FIELDS} are accepted. Immutable fields and unknown keys
    * are reported in `rejected` and leave the stored document untouched. The
    * runtime keeps using the current config until the plugin reloads, which the
-   * returned `note` states.
+   * `note` code states; the Client owns the localized sentence.
    *
    * @param patch Sparse `dotted.path` → value map.
    * @param signal Caller cancellation.
-   * @returns Which fields were applied and which were rejected.
+   * @returns Which fields were applied, which were rejected, and the note code.
    */
   async setSettings(patch: unknown, signal?: AbortSignal): Promise<SetSettingsResult> {
     throwIfAborted(signal)
@@ -707,7 +698,7 @@ export class MemoryRemote extends TypertRemoteService {
       const db = this.deps.db
       db.exec('BEGIN IMMEDIATE')
       try {
-        this.persistSettings(values)
+        persistSettingsOverrides(db, values)
         this.audit({
           actor: 'ui',
           action: 'settings.update',
@@ -723,7 +714,7 @@ export class MemoryRemote extends TypertRemoteService {
       ok: applied.length > 0 || rejected.length === 0,
       applied,
       rejected,
-      note: SETTINGS_NOTE,
+      note: { code: SETTINGS_NOTE_CODE },
     }
   }
 
@@ -732,7 +723,10 @@ export class MemoryRemote extends TypertRemoteService {
    *
    * `query` uses the FTS index (the same CJK tokenization as retrieval) and the
    * SQL filters narrow the page before the limit is applied, so `total` counts
-   * every match. An empty or tokenless query returns an empty page.
+   * every match. `tags` matches rows carrying **any** of the requested tags
+   * (JSON1 `json_each` exists-check against the stored JSON array); `project`
+   * matches the exact project key. An empty or tokenless query returns an empty
+   * page.
    *
    * @param input Filters, optional query and paging.
    * @param signal Caller cancellation.
@@ -747,6 +741,7 @@ export class MemoryRemote extends TypertRemoteService {
     const tier = optionalTier(raw.tier)
     const project =
       raw.project === undefined ? undefined : requiredText(raw.project, 'project', 1024)
+    const tags = raw.tags === undefined ? undefined : tagList(raw.tags)
     const query = raw.query === undefined ? '' : requireQuery(raw.query)
     const limit = pageLimit(raw.limit, DEFAULT_LIST_LIMIT)
     const offset = pageOffset(raw.offset)
@@ -780,6 +775,16 @@ export class MemoryRemote extends TypertRemoteService {
     if (project !== undefined) {
       conditions.push('m.project_key = ?')
       parameters.push(project)
+    }
+    if (tags !== undefined && tags.length > 0) {
+      // Match any requested tag. `IN` over json_each keeps every tag
+      // parameterized; a LIKE pattern would need JSON escaping for `%`/`_`.
+      conditions.push(
+        `EXISTS (SELECT 1 FROM json_each(m.tags) AS tag WHERE tag.value IN (${tags
+          .map(() => '?')
+          .join(', ')}))`,
+      )
+      parameters.push(...tags)
     }
     const where = conditions.length === 0 ? '' : ` WHERE ${conditions.join(' AND ')}`
     const totalRow = this.deps.db
@@ -863,23 +868,23 @@ export class MemoryRemote extends TypertRemoteService {
     const existing = getMemoryRow(this.deps.db, id)
     if (existing === undefined) throw notFound(id)
 
-    const textFields: string[] = []
+    // Track the fields whose value actually changed: the audit row names the
+    // real edit (an importance-only update must still report `importance`), and
+    // an untouched text field must not invalidate a healthy embedding.
+    const changed: string[] = []
     let l0 = existing.l0
     let l1 = existing.l1
     let l2 = existing.l2
     let tags = existing.tags
     let importance = existing.importance
     let kind = existing.kind
-    let textChanged = false
     if (Object.hasOwn(record, 'l0')) {
       l0 = requiredText(record.l0, 'l0', MAX_L0_CHARS)
-      textFields.push('l0')
-      textChanged = true
+      if (l0 !== existing.l0) changed.push('l0')
     }
     if (Object.hasOwn(record, 'l1')) {
       l1 = requiredText(record.l1, 'l1', MAX_L1_CHARS)
-      textFields.push('l1')
-      textChanged = true
+      if (l1 !== existing.l1) changed.push('l1')
     }
     if (Object.hasOwn(record, 'l2')) {
       if (record.l2 !== null && typeof record.l2 !== 'string') {
@@ -890,13 +895,11 @@ export class MemoryRemote extends TypertRemoteService {
         throw invalidInput('l2', `must be at most ${MAX_L2_CHARS} characters`)
       }
       l2 = trimmed === '' ? null : trimmed
-      textFields.push('l2')
-      textChanged = true
+      if (l2 !== existing.l2) changed.push('l2')
     }
     if (Object.hasOwn(record, 'tags')) {
       tags = tagList(record.tags)
-      textFields.push('tags')
-      textChanged = true
+      if (tags.join('\u0000') !== existing.tags.join('\u0000')) changed.push('tags')
     }
     if (Object.hasOwn(record, 'importance')) {
       const value = record.importance
@@ -904,6 +907,7 @@ export class MemoryRemote extends TypertRemoteService {
         throw invalidInput('importance', 'must be a number')
       }
       importance = Math.min(1, Math.max(0, value))
+      if (importance !== existing.importance) changed.push('importance')
     }
     if (Object.hasOwn(record, 'kind')) {
       const value = record.kind
@@ -911,12 +915,12 @@ export class MemoryRemote extends TypertRemoteService {
         throw invalidInput('kind', `must be one of ${MEMORY_KINDS.join(', ')}`)
       }
       kind = value
-      textFields.push('kind')
-      textChanged = true
+      if (kind !== existing.kind) changed.push('kind')
     }
-    if (textFields.length === 0 && !Object.hasOwn(record, 'importance')) {
-      return { ok: true, id, vectorStale: false }
-    }
+    if (changed.length === 0) return { ok: true, id, vectorStale: false }
+    // `kind` participates in the search text (a project index indexes its body),
+    // so it invalidates the embedding like the text fields do.
+    const textChanged = changed.some((field) => field !== 'importance')
 
     const searchText = buildSearchText({
       l0,
@@ -954,7 +958,7 @@ export class MemoryRemote extends TypertRemoteService {
         actor: 'ui',
         action: 'memory.update',
         memoryId: id,
-        detail: { fields: textFields, vectorStale: textChanged },
+        detail: { fields: changed, vectorStale: textChanged },
       })
       db.exec('COMMIT')
     } catch (error) {
@@ -965,7 +969,11 @@ export class MemoryRemote extends TypertRemoteService {
   }
 
   /**
-   * Permanently delete one memory (and its FTS row through the trigger).
+   * Permanently delete one memory, its hit history and its links.
+   *
+   * The schema has no foreign-key cascade, so the dependent rows are removed in
+   * the same transaction as the memory row (the FTS row follows the `memories`
+   * delete trigger). The audit row records how many rows went with it.
    *
    * @param input `{ id }`.
    * @param signal Caller cancellation.
@@ -982,7 +990,22 @@ export class MemoryRemote extends TypertRemoteService {
     db.exec('BEGIN IMMEDIATE')
     try {
       const deleted = deleteMemoryRow(db, id)
-      if (deleted) this.audit({ actor: 'ui', action: 'memory.delete', memoryId: id })
+      let hits = 0
+      let links = 0
+      if (deleted) {
+        const hitResult = db.prepare('DELETE FROM memory_hits WHERE memory_id = ?').run(id)
+        const linkResult = db
+          .prepare('DELETE FROM memory_links WHERE from_id = ? OR to_id = ?')
+          .run(id, id)
+        hits = Number(hitResult.changes)
+        links = Number(linkResult.changes)
+        this.audit({
+          actor: 'ui',
+          action: 'memory.delete',
+          memoryId: id,
+          detail: { hits, links },
+        })
+      }
       db.exec('COMMIT')
       return { ok: true, deleted }
     } catch (error) {
@@ -995,11 +1018,14 @@ export class MemoryRemote extends TypertRemoteService {
    * Browse-only text search.
    *
    * This is the UI's quick search: it never records a hit, so browsing for a
-   * memory does not promote it. An empty or tokenless query returns no items.
+   * memory does not promote it. Only active memories participate (the same
+   * default as retrieval), `items` is capped by `limit`, and `total` is the
+   * number of active matches for the query — not the number returned. An empty
+   * or tokenless query returns no items and a zero total.
    *
    * @param input `{ query, limit? }`.
    * @param signal Caller cancellation.
-   * @returns Matching rows and the number returned.
+   * @returns The capped matching rows and the full match count.
    */
   async searchMemories(
     input: unknown,
@@ -1009,16 +1035,26 @@ export class MemoryRemote extends TypertRemoteService {
     const record = recordOf(input, 'input')
     const query = record.query === undefined ? '' : requireQuery(record.query)
     const limit = pageLimit(record.limit, DEFAULT_LIST_LIMIT)
-    if (query === '') return { items: [], total: 0 }
+    const match = buildFtsMatch(query)
+    if (match === null) return { items: [], total: 0 }
     const hits = searchFts(this.deps.db, query, { limit })
     if (hits.length === 0) return { items: [], total: 0 }
+    const totalRow = this.deps.db
+      .prepare(
+        `SELECT COUNT(*) AS total
+         FROM memories_fts
+         JOIN memories m ON m.rowid = memories_fts.rowid
+         WHERE memories_fts MATCH ? AND m.status = 'active'`,
+      )
+      .get(match) as { total?: unknown } | undefined
+    const total = typeof totalRow?.total === 'number' ? totalRow.total : 0
     const byId = new Map(loadMemoriesByIds(this.deps.db, hits.map((hit) => hit.id)).map((row) => [row.id, row]))
     const items: MemoryListItem[] = []
     for (const hit of hits) {
       const row = byId.get(hit.id)
       if (row !== undefined) items.push(listItemOf(row))
     }
-    return { items, total: items.length }
+    return { items, total }
   }
 
   /**

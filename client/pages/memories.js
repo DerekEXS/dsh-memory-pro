@@ -17,10 +17,12 @@ const {
   formatTime,
   formatScore,
   formatCount,
+  clampOffset,
   callRemote,
   useRemoteCall,
   ErrorBox,
   Loading,
+  Toast,
   Button,
   Field,
   TextInput,
@@ -161,6 +163,7 @@ function MemoryDetail(props) {
     try {
       await callRemote(remote, ready, 'deleteMemory', [{ id }], t)
       props.onChanged()
+      props.onDeleted()
       props.onClose()
     } catch (deleteFailure) {
       setFailure(deleteFailure)
@@ -253,6 +256,10 @@ function MemoryDetail(props) {
         h('span', null, h('pre', { style: styles.pre }, jsonText(data.provenance))),
         h('span', { style: styles.muted }, t('kindLabel')),
         h('span', null, labelled(t, KIND_LABEL, data.kind)),
+        h('span', { style: styles.muted }, t('categoryLabel')),
+        h('span', null, orNone(t, data.category)),
+        h('span', { style: styles.muted }, t('confidenceLabel')),
+        h('span', null, formatScore(data.confidence)),
         h('span', { style: styles.muted }, t('tierLabel')),
         h('span', null, `L${data.tier}`),
         h('span', { style: styles.muted }, t('scopeLabel')),
@@ -310,12 +317,14 @@ function MemoryDetail(props) {
 }
 
 /** Build the Host filter input from the page state. */
-function listInputOf(query, filters, limit, offset) {
+function listInputOf(query, filters, tags, limit, offset) {
   const input = { status: filters.status === '' ? 'active' : filters.status, limit, offset }
   if (query !== '') input.query = query
   if (filters.scope !== '') input.scope = filters.scope
   if (filters.tier !== '') input.tier = Number(filters.tier)
   if (filters.kind !== '') input.kind = filters.kind
+  if (filters.project !== '') input.project = filters.project
+  if (tags.length > 0) input.tags = tags
   return input
 }
 
@@ -328,16 +337,50 @@ function MemoriesPage(props) {
   const ready = props.ready
   const [queryDraft, setQueryDraft] = React.useState('')
   const [query, setQuery] = React.useState('')
-  const [filters, setFilters] = React.useState({ scope: '', tier: '', kind: '', status: 'active' })
+  const [filters, setFilters] = React.useState({
+    scope: '',
+    tier: '',
+    kind: '',
+    status: 'active',
+    project: '',
+  })
+  const [projectDraft, setProjectDraft] = React.useState('')
+  const [tags, setTags] = React.useState([])
+  const [tagsDraft, setTagsDraft] = React.useState('')
   const [limit, setLimit] = React.useState(20)
   const [offset, setOffset] = React.useState(0)
   const [selectedId, setSelectedId] = React.useState(null)
+  const [toast, setToast] = React.useState(null)
 
   const call = React.useCallback(
-    () => callRemote(remote, ready, 'listMemories', [listInputOf(query, filters, limit, offset)], t),
-    [remote, ready, t, query, filters.scope, filters.tier, filters.kind, filters.status, limit, offset],
+    () =>
+      callRemote(remote, ready, 'listMemories', [listInputOf(query, filters, tags, limit, offset)], t),
+    [
+      remote,
+      ready,
+      t,
+      query,
+      filters.scope,
+      filters.tier,
+      filters.kind,
+      filters.status,
+      filters.project,
+      tags,
+      limit,
+      offset,
+    ],
   )
-  const dependencies = [query, filters.scope, filters.tier, filters.kind, filters.status, limit, offset]
+  const dependencies = [
+    query,
+    filters.scope,
+    filters.tier,
+    filters.kind,
+    filters.status,
+    filters.project,
+    tags,
+    limit,
+    offset,
+  ]
   const { data, error, loading, reload } = useRemoteCall(call, dependencies)
   const statsCall = React.useCallback(
     () => callRemote(remote, ready, 'stats', [], t),
@@ -345,9 +388,36 @@ function MemoriesPage(props) {
   )
   const stats = useRemoteCall(statsCall, [])
 
+  // A delete can shrink `total` below the current offset; move to the last
+  // non-empty page instead of leaving the table on an empty winner.
+  React.useEffect(() => {
+    if (data === undefined) return
+    const clamped = clampOffset(data.total, limit, offset)
+    if (clamped !== offset) setOffset(clamped)
+  }, [data, limit, offset])
+
+  // The delete confirmation closes the dialog; its success is reported by the
+  // localized toast the page owns (the deleted row is already gone).
+  React.useEffect(() => {
+    if (toast === null) return undefined
+    const timer = setTimeout(() => setToast(null), 3200)
+    return () => clearTimeout(timer)
+  }, [toast])
+
   const setFilter = (key, value) => {
     setFilters(Object.assign({}, filters, { [key]: value }))
     setOffset(0)
+  }
+  const commitProject = () => {
+    const next = projectDraft.trim()
+    if (next !== filters.project) setFilter('project', next)
+  }
+  const commitTags = () => {
+    const next = parseTags(tagsDraft)
+    if (next.join(',') !== tags.join(',')) {
+      setTags(next)
+      setOffset(0)
+    }
   }
   const submitSearch = () => {
     setQuery(queryDraft.trim())
@@ -356,7 +426,10 @@ function MemoriesPage(props) {
   const resetAll = () => {
     setQueryDraft('')
     setQuery('')
-    setFilters({ scope: '', tier: '', kind: '', status: 'active' })
+    setFilters({ scope: '', tier: '', kind: '', status: 'active', project: '' })
+    setProjectDraft('')
+    setTags([])
+    setTagsDraft('')
     setLimit(20)
     setOffset(0)
   }
@@ -375,13 +448,19 @@ function MemoriesPage(props) {
     { key: 'scope', label: t('colScope'), render: (row) => labelled(t, SCOPE_LABEL, row.scope) },
     { key: 'kind', label: t('colKind'), render: (row) => labelled(t, KIND_LABEL, row.kind) },
     { key: 'importance', label: t('colImportance'), render: (row) => formatScore(row.importance) },
+    {
+      key: 'tags',
+      label: t('colTags'),
+      render: (row) => (row.tags.length === 0 ? t('none') : row.tags.join(', ')),
+    },
+    { key: 'hitCount', label: t('colHits'), render: (row) => formatCount(row.hitCount) },
     { key: 'status', label: t('colStatus'), render: (row) => labelled(t, STATUS_LABEL, row.status) },
     { key: 'updatedAt', label: t('colUpdated'), render: (row) => formatTime(row.updatedAt, t('none')) },
   ]
 
   return h(
     'div',
-    { style: styles.page },
+    { style: styles.mainPage },
     h('h1', { style: styles.pageTitle }, t('memoriesTitle')),
     h('p', { style: styles.pageLead }, t('listIntro')),
 
@@ -432,29 +511,59 @@ function MemoriesPage(props) {
         ],
         onChange: (value) => setFilter('status', value),
       }),
+      h('input', {
+        type: 'text',
+        style: Object.assign({}, styles.input, { minWidth: 130, flex: '0 1 160px' }),
+        placeholder: t('filterTags'),
+        value: tagsDraft,
+        onChange: (event) => setTagsDraft(event.target.value),
+        onBlur: commitTags,
+        onKeyDown: (event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            commitTags()
+          }
+        },
+      }),
+      h('input', {
+        type: 'text',
+        style: Object.assign({}, styles.input, { minWidth: 130, flex: '0 1 180px' }),
+        placeholder: t('filterProject'),
+        value: projectDraft,
+        onChange: (event) => setProjectDraft(event.target.value),
+        onBlur: commitProject,
+        onKeyDown: (event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            commitProject()
+          }
+        },
+      }),
       h(Button, { label: t('reset'), onClick: resetAll }),
       h(Button, { label: t('refresh'), onClick: refresh }),
     ),
 
-    stats.data === undefined
-      ? null
-      : h(
-          'div',
-          { style: styles.toolbar },
-          h('span', { style: styles.muted }, `${t('totalLabel')}: ${formatCount(stats.data.total)}`),
-          h('span', { style: styles.muted }, `${t('vaultEntriesLabel')}: ${formatCount(stats.data.vaultEntries)}`),
-          h(
-            'span',
-            { style: styles.muted },
-            `${t('lastDreamLabel')}: ${
-              stats.data.lastDream === null
-                ? t('none')
-                : `${formatTime(stats.data.lastDream.at, t('none'))} · ${stats.data.lastDream.trigger} · ${
-                    stats.data.lastDream.ok ? t('yes') : t('no')
-                  }`
-            }`,
+    stats.error !== undefined
+      ? h(ErrorBox, { t, error: stats.error, onRetry: stats.reload })
+      : stats.data === undefined
+        ? null
+        : h(
+            'div',
+            { style: styles.toolbar },
+            h('span', { style: styles.muted }, `${t('totalLabel')}: ${formatCount(stats.data.total)}`),
+            h('span', { style: styles.muted }, `${t('vaultEntriesLabel')}: ${formatCount(stats.data.vaultEntries)}`),
+            h(
+              'span',
+              { style: styles.muted },
+              `${t('lastDreamLabel')}: ${
+                stats.data.lastDream === null
+                  ? t('none')
+                  : `${formatTime(stats.data.lastDream.at, t('none'))} · ${stats.data.lastDream.trigger} · ${
+                      stats.data.lastDream.ok ? t('yes') : t('no')
+                    }`
+              }`,
+            ),
           ),
-        ),
 
     error !== undefined
       ? h(ErrorBox, { t, error, onRetry: reload })
@@ -507,7 +616,10 @@ function MemoriesPage(props) {
           id: selectedId,
           onClose: () => setSelectedId(null),
           onChanged: refresh,
+          onDeleted: () => setToast(t('memoryDeleted')),
         }),
+
+    h(Toast, { text: toast }),
   )
 }
 

@@ -14,7 +14,16 @@ const React = require('react')
 
 const h = React.createElement
 
-/** Inline style tokens; theme-neutral and usable in light and dark pages. */
+/**
+ * Inline style tokens.
+ *
+ * Colors come from the host theme aliases (`--dsw-alias-*`) instead of literal
+ * values, so the pages follow the light/dark theme and any user token override.
+ * Backgrounds that need a translucent tint are built with `color-mix` over a
+ * state alias rather than a hardcoded rgba. The token list was verified against
+ * the installed `@deepseek-ai/dsh-client-ui-theme` bundle (`Theme.listTokens`
+ * plus the plugin-manager/ACP client sources).
+ */
 const styles = {
   page: {
     display: 'flex',
@@ -23,35 +32,46 @@ const styles = {
     padding: '20px 24px 40px',
     fontSize: 13,
     lineHeight: 1.5,
-    color: 'inherit',
+    color: 'var(--dsw-alias-label-primary)',
   },
-  pageTitle: { margin: 0, fontSize: 18, fontWeight: 600 },
-  pageLead: { margin: 0, opacity: 0.72 },
+  pageTitle: {
+    margin: 0,
+    fontSize: 18,
+    fontWeight: 600,
+    color: 'var(--dsw-alias-label-primary)',
+  },
+  pageLead: { margin: 0, color: 'var(--dsw-alias-label-secondary)' },
   section: {
     display: 'flex',
     flexDirection: 'column',
     gap: 12,
     padding: 16,
-    border: '1px solid rgba(127, 127, 127, 0.32)',
-    borderRadius: 10,
+    border: '0.5px solid var(--dsw-alias-settings-card-stroke)',
+    borderRadius: 'var(--dsw-radius-md)',
+    background: 'var(--dsw-alias-settings-card-fill)',
   },
   sectionHead: { display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' },
-  sectionTitle: { margin: 0, fontSize: 14, fontWeight: 600 },
-  hint: { margin: 0, opacity: 0.68, fontSize: 12.5 },
+  sectionTitle: {
+    margin: 0,
+    fontSize: 14,
+    fontWeight: 600,
+    color: 'var(--dsw-alias-label-primary)',
+  },
+  hint: { margin: 0, color: 'var(--dsw-alias-label-tertiary)', fontSize: 12.5 },
   grid: {
     display: 'grid',
     gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
     gap: 14,
   },
   field: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 150 },
-  label: { fontSize: 12, opacity: 0.75 },
+  label: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' },
   input: {
     minWidth: 120,
     padding: '5px 8px',
-    borderRadius: 6,
-    border: '1px solid rgba(127, 127, 127, 0.4)',
-    background: 'transparent',
-    color: 'inherit',
+    borderRadius: 'var(--dsw-radius-xs)',
+    border: '1px solid var(--dsw-alias-border-l2)',
+    background: 'var(--dsw-alias-bg-layer-1)',
+    color: 'var(--dsw-alias-label-primary)',
     fontSize: 13,
     fontFamily: 'inherit',
   },
@@ -59,99 +79,112 @@ const styles = {
     minWidth: 120,
     minHeight: 76,
     padding: '6px 8px',
-    borderRadius: 6,
-    border: '1px solid rgba(127, 127, 127, 0.4)',
-    background: 'transparent',
-    color: 'inherit',
+    borderRadius: 'var(--dsw-radius-xs)',
+    border: '1px solid var(--dsw-alias-border-l2)',
+    background: 'var(--dsw-alias-bg-layer-1)',
+    color: 'var(--dsw-alias-label-primary)',
     fontSize: 12.5,
     fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
     resize: 'vertical',
   },
   select: {
     padding: '5px 8px',
-    borderRadius: 6,
-    border: '1px solid rgba(127, 127, 127, 0.4)',
-    background: 'Canvas',
-    color: 'CanvasText',
+    borderRadius: 'var(--dsw-radius-xs)',
+    border: '1px solid var(--dsw-alias-border-l2)',
+    background: 'var(--dsw-alias-bg-layer-1)',
+    color: 'var(--dsw-alias-label-primary)',
     fontSize: 13,
     fontFamily: 'inherit',
   },
   button: {
     padding: '5px 12px',
-    borderRadius: 7,
-    border: '1px solid rgba(127, 127, 127, 0.4)',
-    background: 'rgba(127, 127, 127, 0.12)',
-    color: 'inherit',
+    borderRadius: 'var(--dsw-radius-sm)',
+    border: '0.5px solid var(--dsw-alias-border-l2)',
+    background: 'var(--dsw-alias-bg-layer-2)',
+    color: 'var(--dsw-alias-label-primary)',
     fontSize: 12.5,
     cursor: 'pointer',
     fontFamily: 'inherit',
   },
   buttonPrimary: {
-    background: 'rgba(64, 128, 255, 0.22)',
-    borderColor: 'rgba(64, 128, 255, 0.55)',
+    background: 'var(--dsw-alias-button-primary-fill)',
+    borderColor: 'var(--dsw-alias-button-primary-fill)',
+    color: 'var(--dsw-alias-label-primary-foreground)',
   },
   buttonDanger: {
-    background: 'rgba(220, 70, 70, 0.2)',
-    borderColor: 'rgba(220, 70, 70, 0.55)',
+    background: 'var(--dsw-alias-state-error-primary)',
+    borderColor: 'var(--dsw-alias-state-error-primary)',
+    color: 'var(--dsw-alias-label-primary-foreground)',
   },
   toolbar: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
   toolbarSpacer: { flex: '1 1 auto' },
   tableWrap: {
     overflowX: 'auto',
-    border: '1px solid rgba(127, 127, 127, 0.25)',
-    borderRadius: 8,
+    border: '1px solid var(--dsw-alias-border-l1)',
+    borderRadius: 'var(--dsw-radius-sm)',
   },
   table: { width: '100%', borderCollapse: 'collapse', fontSize: 12.5 },
   th: {
     textAlign: 'left',
     padding: '7px 9px',
-    borderBottom: '1px solid rgba(127, 127, 127, 0.35)',
+    borderBottom: '1px solid var(--dsw-alias-border-l2)',
     fontWeight: 600,
     whiteSpace: 'nowrap',
-    background: 'rgba(127, 127, 127, 0.08)',
+    color: 'var(--dsw-alias-label-secondary)',
+    background: 'var(--dsw-alias-bg-layer-2)',
   },
   td: {
     padding: '6px 9px',
-    borderBottom: '1px solid rgba(127, 127, 127, 0.16)',
+    borderBottom: '0.5px solid var(--dsw-alias-border-l1)',
     verticalAlign: 'top',
   },
   clickableRow: { cursor: 'pointer' },
   badge: {
     display: 'inline-block',
+    marginLeft: 4,
     padding: '0 7px',
     borderRadius: 999,
-    background: 'rgba(127, 127, 127, 0.18)',
+    background: 'var(--dsw-alias-bg-layer-2)',
+    color: 'var(--dsw-alias-label-secondary)',
     fontSize: 11.5,
     whiteSpace: 'nowrap',
   },
-  badgeOn: { background: 'rgba(60, 170, 90, 0.24)' },
-  badgeWarn: { background: 'rgba(220, 160, 40, 0.26)' },
+  badgeOn: {
+    background: 'var(--dsw-alias-state-success-tertiary)',
+    color: 'var(--dsw-alias-label-primary)',
+  },
+  badgeWarn: {
+    background: 'var(--dsw-alias-state-warn-tertiary)',
+    color: 'var(--dsw-alias-label-primary)',
+  },
   error: {
     padding: '8px 10px',
-    borderRadius: 8,
-    border: '1px solid rgba(220, 70, 70, 0.5)',
-    background: 'rgba(220, 70, 70, 0.12)',
+    borderRadius: 'var(--dsw-radius-sm)',
+    border: '1px solid var(--dsw-alias-state-error-primary)',
+    background:
+      'color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent)',
     whiteSpace: 'pre-wrap',
     wordBreak: 'break-word',
     fontSize: 12.5,
   },
   notice: {
     padding: '8px 10px',
-    borderRadius: 8,
-    border: '1px solid rgba(60, 170, 90, 0.45)',
-    background: 'rgba(60, 170, 90, 0.12)',
+    borderRadius: 'var(--dsw-radius-sm)',
+    border: '1px solid var(--dsw-alias-state-success-primary)',
+    background:
+      'color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent)',
     whiteSpace: 'pre-wrap',
     fontSize: 12.5,
   },
   warning: {
     padding: '8px 10px',
-    borderRadius: 8,
-    border: '1px solid rgba(220, 160, 40, 0.5)',
-    background: 'rgba(220, 160, 40, 0.12)',
+    borderRadius: 'var(--dsw-radius-sm)',
+    border: '1px solid var(--dsw-alias-state-warn-primary)',
+    background: 'color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent)',
     whiteSpace: 'pre-wrap',
     fontSize: 12.5,
   },
-  muted: { opacity: 0.65 },
+  muted: { color: 'var(--dsw-alias-label-tertiary)' },
   modalOverlay: {
     position: 'fixed',
     inset: 0,
@@ -160,7 +193,7 @@ const styles = {
     alignItems: 'center',
     justifyContent: 'center',
     padding: 24,
-    background: 'rgba(0, 0, 0, 0.45)',
+    background: 'var(--dsw-alias-bg-mask-2)',
   },
   modal: {
     display: 'flex',
@@ -171,11 +204,11 @@ const styles = {
     maxHeight: '88vh',
     overflowY: 'auto',
     padding: 20,
-    borderRadius: 12,
-    border: '1px solid rgba(127, 127, 127, 0.4)',
-    background: 'Canvas',
-    color: 'CanvasText',
-    boxShadow: '0 18px 48px rgba(0, 0, 0, 0.35)',
+    borderRadius: 'var(--dsw-radius-md)',
+    border: '0.5px solid var(--dsw-alias-border-l3)',
+    background: 'var(--dsw-alias-bg-overlay)',
+    color: 'var(--dsw-alias-label-primary)',
+    boxShadow: 'var(--dsw-elevation-prominent)',
   },
   modalHead: { display: 'flex', alignItems: 'center', gap: 10 },
   modalTitle: { margin: 0, fontSize: 15, fontWeight: 600 },
@@ -183,8 +216,9 @@ const styles = {
   pre: {
     margin: 0,
     padding: 10,
-    borderRadius: 8,
-    background: 'rgba(127, 127, 127, 0.12)',
+    borderRadius: 'var(--dsw-radius-sm)',
+    border: '0.5px solid var(--dsw-alias-border-l1)',
+    background: 'var(--dsw-alias-markdown-code-block)',
     overflow: 'auto',
     maxHeight: 200,
     fontSize: 12,
@@ -200,7 +234,30 @@ const styles = {
   },
   pagination: { display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'flex-end' },
   scrollList: { display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 200, overflowY: 'auto' },
+  toast: {
+    position: 'fixed',
+    left: '50%',
+    bottom: 24,
+    zIndex: 1100,
+    transform: 'translateX(-50%)',
+    padding: '8px 14px',
+    borderRadius: 'var(--dsw-radius-sm)',
+    background: 'var(--dsw-alias-toast-bg)',
+    color: 'var(--dsw-alias-toast-label)',
+    boxShadow: 'var(--dsw-elevation-prominent)',
+    fontSize: 12.5,
+  },
 }
+
+/**
+ * Main-panel page style: the settings section is rendered inside its own frame,
+ * but the sidebar `main` panel sits below the desktop title-bar caption buttons,
+ * whose reserved top area is published as `--dsh-frame-top-clearance` (0 on
+ * platforms without a custom title bar).
+ */
+styles.mainPage = Object.assign({}, styles.page, {
+  paddingTop: 'calc(20px + var(--dsh-frame-top-clearance, 0px))',
+})
 
 /** Format an epoch-ms timestamp for display; unknown times read as an em dash. */
 function formatTime(value, empty) {
@@ -316,6 +373,32 @@ function ErrorBox(props) {
 /** Quiet loading placeholder. */
 function Loading(props) {
   return h('p', { style: styles.muted }, props.label || props.t('loading'))
+}
+
+/**
+ * Clamp a page offset to a page that still contains rows.
+ *
+ * Deleting the last row of the last page shrinks `total` under the current
+ * `offset`; without this clamp the next render asks for an empty page and the
+ * pagination label reads like "Page 2 / 1".
+ *
+ * @param total Total number of matching rows.
+ * @param limit Current page size.
+ * @param offset Requested offset.
+ * @returns The offset of the last non-empty page, or 0 for an empty result.
+ */
+function clampOffset(total, limit, offset) {
+  if (typeof total !== 'number' || !Number.isFinite(total) || total <= 0) return 0
+  if (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 1) return 0
+  if (typeof offset !== 'number' || !Number.isFinite(offset) || offset <= 0) return 0
+  const lastPageOffset = Math.max(0, Math.floor((total - 1) / limit) * limit)
+  return Math.min(Math.floor(offset), lastPageOffset)
+}
+
+/** Transient status message; the caller owns auto-dismiss timing. */
+function Toast(props) {
+  if (props.text === undefined || props.text === null || props.text === '') return null
+  return h('div', { style: styles.toast, role: 'status', 'aria-live': 'polite' }, props.text)
 }
 
 /** Themed button. */
@@ -451,11 +534,14 @@ function KeyValues(props) {
 /**
  * Table over `columns` (`[{ key, label, render? }]`).
  *
- * A row is clickable when `onRowClick` is supplied; the whole row invokes it.
+ * A row is clickable when `onRowClick` is supplied; the whole row invokes it,
+ * and keyboard users get it through a focusable row plus Enter/Space (the
+ * button-in-cell alternative would split the click target from the row).
  */
 function DataTable(props) {
   const columns = props.columns || []
   const rows = props.rows || []
+  const clickable = typeof props.onRowClick === 'function'
   if (rows.length === 0) return h('p', { style: styles.hint }, props.emptyLabel || '')
   return h(
     'div',
@@ -480,8 +566,16 @@ function DataTable(props) {
             'tr',
             {
               key: props.rowKey === undefined ? row.id : props.rowKey(row),
-              style: props.onRowClick === undefined ? undefined : styles.clickableRow,
-              onClick: props.onRowClick === undefined ? undefined : () => props.onRowClick(row),
+              style: clickable ? styles.clickableRow : undefined,
+              tabIndex: clickable ? 0 : undefined,
+              onClick: clickable ? () => props.onRowClick(row) : undefined,
+              onKeyDown: clickable
+                ? (event) => {
+                    if (event.key !== 'Enter' && event.key !== ' ') return
+                    event.preventDefault()
+                    props.onRowClick(row)
+                  }
+                : undefined,
             },
             columns.map((column) =>
               h(
@@ -502,8 +596,10 @@ function Pagination(props) {
   const total = typeof props.total === 'number' ? props.total : 0
   const limit = props.limit
   const offset = props.offset
-  const page = Math.floor(offset / limit) + 1
   const pages = Math.max(1, Math.ceil(total / limit))
+  // The parent clamps `offset` after a delete; the label stays correct for the
+  // render between the shrinking result and that clamp.
+  const page = Math.min(Math.max(1, Math.floor(offset / limit) + 1), pages)
   return h(
     'div',
     { style: styles.pagination },
@@ -521,26 +617,66 @@ function Pagination(props) {
   )
 }
 
-/** Modal dialog: overlay click and Escape close it. */
+/**
+ * Modal dialog: overlay click and Escape close it, focus moves into the dialog
+ * on mount and Tab wraps inside it, so the page behind stays unreachable.
+ */
 function Modal(props) {
+  const dialogRef = React.useRef(null)
+  const onClose = props.onClose
+  React.useEffect(() => {
+    const node = dialogRef.current
+    if (node === null) return
+    const first = firstFocusable(node)
+    if (first !== undefined) first.focus()
+    else node.focus()
+  }, [])
   React.useEffect(() => {
     const onKeyDown = (event) => {
-      if (event.key === 'Escape') props.onClose()
+      if (event.key === 'Escape') onClose()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [props])
+  }, [onClose])
+  const trapTab = (event) => {
+    if (event.key !== 'Tab') return
+    const node = dialogRef.current
+    if (node === null) return
+    const focusable = focusableIn(node)
+    if (focusable.length === 0) {
+      event.preventDefault()
+      node.focus()
+      return
+    }
+    const first = focusable[0]
+    const last = focusable[focusable.length - 1]
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === node)) {
+      event.preventDefault()
+      last.focus()
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault()
+      first.focus()
+    }
+  }
   return h(
     'div',
     {
       style: styles.modalOverlay,
       onClick: (event) => {
-        if (event.target === event.currentTarget) props.onClose()
+        if (event.target === event.currentTarget) onClose()
       },
     },
     h(
       'div',
-      { style: styles.modal, role: 'dialog', 'aria-modal': 'true', 'aria-label': props.title },
+      {
+        ref: dialogRef,
+        style: styles.modal,
+        role: 'dialog',
+        tabIndex: -1,
+        'aria-modal': 'true',
+        'aria-label': props.title,
+        onKeyDown: trapTab,
+      },
       h(
         'div',
         { style: styles.modalHead },
@@ -552,6 +688,20 @@ function Modal(props) {
       props.footer === undefined ? null : h('div', { style: styles.modalFooter }, props.footer),
     ),
   )
+}
+
+/** Selector of the controls a dialog may focus, in document order. */
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
+/** Every focusable control below one node. */
+function focusableIn(node) {
+  return Array.prototype.slice.call(node.querySelectorAll(FOCUSABLE_SELECTOR))
+}
+
+/** The first focusable control below one node. */
+function firstFocusable(node) {
+  return focusableIn(node)[0]
 }
 
 /** Pretty JSON of an unknown value. */
@@ -571,10 +721,12 @@ module.exports = {
   formatTime,
   formatScore,
   formatCount,
+  clampOffset,
   callRemote,
   useRemoteCall,
   ErrorBox,
   Loading,
+  Toast,
   Button,
   Field,
   TextInput,

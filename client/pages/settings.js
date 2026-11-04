@@ -350,7 +350,9 @@ function SettingsPage(props) {
                   { style: styles.warning },
                   `${t('rejectedTitle')}: ${saveResult.rejected.map((path) => labelOf(t, path)).join(', ')}`,
                 ),
-            h('p', { style: styles.hint }, saveResult.note),
+            // The Host returns a stable note code (`save-reloads`), never
+            // English copy: the client renders its own localized sentence.
+            h('p', { style: styles.hint }, t('saveNote')),
           ),
     ),
   )

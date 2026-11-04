@@ -10,7 +10,11 @@
  *    `client/build-pages.mjs` with `require.async`);
  * 2. mounts the `memory` Remote contribution so `ctx.remote.memory.*` exists,
  *    using hand-built strict descriptors for the Host SRC service (no generated
- *    artifact is shipped for a third-party plugin);
+ *    artifact is shipped for a third-party plugin). Every descriptor codec is
+ *    strict `mode`/`typeSymbol` plus a `create()` parser, which is what the
+ *    Client Typert registry requires before it accepts a contribution; a codec
+ *    without `create()` makes `$mount` reject and leaves the pages with no
+ *    Remote namespace;
  * 3. registers the Settings section and the sidebar page pair
  *    (`sidebar.panellist` row + `main` panel keyed `memory`).
  *
@@ -51,9 +55,22 @@ window.__ModuleLoader__.load({
       { method: 'stats', parameters: [] },
     ]
 
-    /** A strict JSON codec for one wire field: the module table only mounts strict inputs. */
+    /**
+     * A strict JSON codec for one wire field.
+     *
+     * The Gateway only mounts strict inputs, and the Client Typert registry
+     * rejects every strict codec that has no `create()` factory
+     * (`typert: <subject> strict codec has no create() factory`). The factory
+     * returns the minimal schema-like parser: the Client never validates or
+     * transforms arguments (the Host re-validates them against its SRC JSON
+     * descriptors), so a pass-through `parse` is the honest shape.
+     */
     function strictCodec(typeSymbol) {
-      return { mode: 'strict', typeSymbol }
+      return {
+        mode: 'strict',
+        typeSymbol,
+        create: () => ({ parse: (value) => value }),
+      }
     }
 
     /** Build the consumer descriptor of one Host SRC method. */
@@ -72,10 +89,7 @@ window.__ModuleLoader__.load({
           codec: strictCodec(`${PACKAGE}#${endpoint}:${name}`),
         })),
         cancellation: { parameter: 'signal' },
-        result: {
-          mode: 'strict',
-          typeSymbol: `${PACKAGE}#${endpoint}:result`,
-        },
+        result: strictCodec(`${PACKAGE}#${endpoint}:result`),
       }
     }
 

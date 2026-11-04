@@ -29,7 +29,16 @@ window.__ModuleLoader__.load({
 
         const h = React.createElement
 
-        /** Inline style tokens; theme-neutral and usable in light and dark pages. */
+        /**
+         * Inline style tokens.
+         *
+         * Colors come from the host theme aliases (`--dsw-alias-*`) instead of literal
+         * values, so the pages follow the light/dark theme and any user token override.
+         * Backgrounds that need a translucent tint are built with `color-mix` over a
+         * state alias rather than a hardcoded rgba. The token list was verified against
+         * the installed `@deepseek-ai/dsh-client-ui-theme` bundle (`Theme.listTokens`
+         * plus the plugin-manager/ACP client sources).
+         */
         const styles = {
           page: {
             display: 'flex',
@@ -38,35 +47,46 @@ window.__ModuleLoader__.load({
             padding: '20px 24px 40px',
             fontSize: 13,
             lineHeight: 1.5,
-            color: 'inherit',
+            color: 'var(--dsw-alias-label-primary)',
           },
-          pageTitle: { margin: 0, fontSize: 18, fontWeight: 600 },
-          pageLead: { margin: 0, opacity: 0.72 },
+          pageTitle: {
+            margin: 0,
+            fontSize: 18,
+            fontWeight: 600,
+            color: 'var(--dsw-alias-label-primary)',
+          },
+          pageLead: { margin: 0, color: 'var(--dsw-alias-label-secondary)' },
           section: {
             display: 'flex',
             flexDirection: 'column',
             gap: 12,
             padding: 16,
-            border: '1px solid rgba(127, 127, 127, 0.32)',
-            borderRadius: 10,
+            border: '0.5px solid var(--dsw-alias-settings-card-stroke)',
+            borderRadius: 'var(--dsw-radius-md)',
+            background: 'var(--dsw-alias-settings-card-fill)',
           },
           sectionHead: { display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' },
-          sectionTitle: { margin: 0, fontSize: 14, fontWeight: 600 },
-          hint: { margin: 0, opacity: 0.68, fontSize: 12.5 },
+          sectionTitle: {
+            margin: 0,
+            fontSize: 14,
+            fontWeight: 600,
+            color: 'var(--dsw-alias-label-primary)',
+          },
+          hint: { margin: 0, color: 'var(--dsw-alias-label-tertiary)', fontSize: 12.5 },
           grid: {
             display: 'grid',
             gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
             gap: 14,
           },
           field: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 150 },
-          label: { fontSize: 12, opacity: 0.75 },
+          label: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' },
           input: {
             minWidth: 120,
             padding: '5px 8px',
-            borderRadius: 6,
-            border: '1px solid rgba(127, 127, 127, 0.4)',
-            background: 'transparent',
-            color: 'inherit',
+            borderRadius: 'var(--dsw-radius-xs)',
+            border: '1px solid var(--dsw-alias-border-l2)',
+            background: 'var(--dsw-alias-bg-layer-1)',
+            color: 'var(--dsw-alias-label-primary)',
             fontSize: 13,
             fontFamily: 'inherit',
           },
@@ -74,99 +94,112 @@ window.__ModuleLoader__.load({
             minWidth: 120,
             minHeight: 76,
             padding: '6px 8px',
-            borderRadius: 6,
-            border: '1px solid rgba(127, 127, 127, 0.4)',
-            background: 'transparent',
-            color: 'inherit',
+            borderRadius: 'var(--dsw-radius-xs)',
+            border: '1px solid var(--dsw-alias-border-l2)',
+            background: 'var(--dsw-alias-bg-layer-1)',
+            color: 'var(--dsw-alias-label-primary)',
             fontSize: 12.5,
             fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
             resize: 'vertical',
           },
           select: {
             padding: '5px 8px',
-            borderRadius: 6,
-            border: '1px solid rgba(127, 127, 127, 0.4)',
-            background: 'Canvas',
-            color: 'CanvasText',
+            borderRadius: 'var(--dsw-radius-xs)',
+            border: '1px solid var(--dsw-alias-border-l2)',
+            background: 'var(--dsw-alias-bg-layer-1)',
+            color: 'var(--dsw-alias-label-primary)',
             fontSize: 13,
             fontFamily: 'inherit',
           },
           button: {
             padding: '5px 12px',
-            borderRadius: 7,
-            border: '1px solid rgba(127, 127, 127, 0.4)',
-            background: 'rgba(127, 127, 127, 0.12)',
-            color: 'inherit',
+            borderRadius: 'var(--dsw-radius-sm)',
+            border: '0.5px solid var(--dsw-alias-border-l2)',
+            background: 'var(--dsw-alias-bg-layer-2)',
+            color: 'var(--dsw-alias-label-primary)',
             fontSize: 12.5,
             cursor: 'pointer',
             fontFamily: 'inherit',
           },
           buttonPrimary: {
-            background: 'rgba(64, 128, 255, 0.22)',
-            borderColor: 'rgba(64, 128, 255, 0.55)',
+            background: 'var(--dsw-alias-button-primary-fill)',
+            borderColor: 'var(--dsw-alias-button-primary-fill)',
+            color: 'var(--dsw-alias-label-primary-foreground)',
           },
           buttonDanger: {
-            background: 'rgba(220, 70, 70, 0.2)',
-            borderColor: 'rgba(220, 70, 70, 0.55)',
+            background: 'var(--dsw-alias-state-error-primary)',
+            borderColor: 'var(--dsw-alias-state-error-primary)',
+            color: 'var(--dsw-alias-label-primary-foreground)',
           },
           toolbar: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
           toolbarSpacer: { flex: '1 1 auto' },
           tableWrap: {
             overflowX: 'auto',
-            border: '1px solid rgba(127, 127, 127, 0.25)',
-            borderRadius: 8,
+            border: '1px solid var(--dsw-alias-border-l1)',
+            borderRadius: 'var(--dsw-radius-sm)',
           },
           table: { width: '100%', borderCollapse: 'collapse', fontSize: 12.5 },
           th: {
             textAlign: 'left',
             padding: '7px 9px',
-            borderBottom: '1px solid rgba(127, 127, 127, 0.35)',
+            borderBottom: '1px solid var(--dsw-alias-border-l2)',
             fontWeight: 600,
             whiteSpace: 'nowrap',
-            background: 'rgba(127, 127, 127, 0.08)',
+            color: 'var(--dsw-alias-label-secondary)',
+            background: 'var(--dsw-alias-bg-layer-2)',
           },
           td: {
             padding: '6px 9px',
-            borderBottom: '1px solid rgba(127, 127, 127, 0.16)',
+            borderBottom: '0.5px solid var(--dsw-alias-border-l1)',
             verticalAlign: 'top',
           },
           clickableRow: { cursor: 'pointer' },
           badge: {
             display: 'inline-block',
+            marginLeft: 4,
             padding: '0 7px',
             borderRadius: 999,
-            background: 'rgba(127, 127, 127, 0.18)',
+            background: 'var(--dsw-alias-bg-layer-2)',
+            color: 'var(--dsw-alias-label-secondary)',
             fontSize: 11.5,
             whiteSpace: 'nowrap',
           },
-          badgeOn: { background: 'rgba(60, 170, 90, 0.24)' },
-          badgeWarn: { background: 'rgba(220, 160, 40, 0.26)' },
+          badgeOn: {
+            background: 'var(--dsw-alias-state-success-tertiary)',
+            color: 'var(--dsw-alias-label-primary)',
+          },
+          badgeWarn: {
+            background: 'var(--dsw-alias-state-warn-tertiary)',
+            color: 'var(--dsw-alias-label-primary)',
+          },
           error: {
             padding: '8px 10px',
-            borderRadius: 8,
-            border: '1px solid rgba(220, 70, 70, 0.5)',
-            background: 'rgba(220, 70, 70, 0.12)',
+            borderRadius: 'var(--dsw-radius-sm)',
+            border: '1px solid var(--dsw-alias-state-error-primary)',
+            background:
+              'color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent)',
             whiteSpace: 'pre-wrap',
             wordBreak: 'break-word',
             fontSize: 12.5,
           },
           notice: {
             padding: '8px 10px',
-            borderRadius: 8,
-            border: '1px solid rgba(60, 170, 90, 0.45)',
-            background: 'rgba(60, 170, 90, 0.12)',
+            borderRadius: 'var(--dsw-radius-sm)',
+            border: '1px solid var(--dsw-alias-state-success-primary)',
+            background:
+              'color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent)',
             whiteSpace: 'pre-wrap',
             fontSize: 12.5,
           },
           warning: {
             padding: '8px 10px',
-            borderRadius: 8,
-            border: '1px solid rgba(220, 160, 40, 0.5)',
-            background: 'rgba(220, 160, 40, 0.12)',
+            borderRadius: 'var(--dsw-radius-sm)',
+            border: '1px solid var(--dsw-alias-state-warn-primary)',
+            background: 'color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent)',
             whiteSpace: 'pre-wrap',
             fontSize: 12.5,
           },
-          muted: { opacity: 0.65 },
+          muted: { color: 'var(--dsw-alias-label-tertiary)' },
           modalOverlay: {
             position: 'fixed',
             inset: 0,
@@ -175,7 +208,7 @@ window.__ModuleLoader__.load({
             alignItems: 'center',
             justifyContent: 'center',
             padding: 24,
-            background: 'rgba(0, 0, 0, 0.45)',
+            background: 'var(--dsw-alias-bg-mask-2)',
           },
           modal: {
             display: 'flex',
@@ -186,11 +219,11 @@ window.__ModuleLoader__.load({
             maxHeight: '88vh',
             overflowY: 'auto',
             padding: 20,
-            borderRadius: 12,
-            border: '1px solid rgba(127, 127, 127, 0.4)',
-            background: 'Canvas',
-            color: 'CanvasText',
-            boxShadow: '0 18px 48px rgba(0, 0, 0, 0.35)',
+            borderRadius: 'var(--dsw-radius-md)',
+            border: '0.5px solid var(--dsw-alias-border-l3)',
+            background: 'var(--dsw-alias-bg-overlay)',
+            color: 'var(--dsw-alias-label-primary)',
+            boxShadow: 'var(--dsw-elevation-prominent)',
           },
           modalHead: { display: 'flex', alignItems: 'center', gap: 10 },
           modalTitle: { margin: 0, fontSize: 15, fontWeight: 600 },
@@ -198,8 +231,9 @@ window.__ModuleLoader__.load({
           pre: {
             margin: 0,
             padding: 10,
-            borderRadius: 8,
-            background: 'rgba(127, 127, 127, 0.12)',
+            borderRadius: 'var(--dsw-radius-sm)',
+            border: '0.5px solid var(--dsw-alias-border-l1)',
+            background: 'var(--dsw-alias-markdown-code-block)',
             overflow: 'auto',
             maxHeight: 200,
             fontSize: 12,
@@ -215,7 +249,30 @@ window.__ModuleLoader__.load({
           },
           pagination: { display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'flex-end' },
           scrollList: { display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 200, overflowY: 'auto' },
+          toast: {
+            position: 'fixed',
+            left: '50%',
+            bottom: 24,
+            zIndex: 1100,
+            transform: 'translateX(-50%)',
+            padding: '8px 14px',
+            borderRadius: 'var(--dsw-radius-sm)',
+            background: 'var(--dsw-alias-toast-bg)',
+            color: 'var(--dsw-alias-toast-label)',
+            boxShadow: 'var(--dsw-elevation-prominent)',
+            fontSize: 12.5,
+          },
         }
+
+        /**
+         * Main-panel page style: the settings section is rendered inside its own frame,
+         * but the sidebar `main` panel sits below the desktop title-bar caption buttons,
+         * whose reserved top area is published as `--dsh-frame-top-clearance` (0 on
+         * platforms without a custom title bar).
+         */
+        styles.mainPage = Object.assign({}, styles.page, {
+          paddingTop: 'calc(20px + var(--dsh-frame-top-clearance, 0px))',
+        })
 
         /** Format an epoch-ms timestamp for display; unknown times read as an em dash. */
         function formatTime(value, empty) {
@@ -331,6 +388,32 @@ window.__ModuleLoader__.load({
         /** Quiet loading placeholder. */
         function Loading(props) {
           return h('p', { style: styles.muted }, props.label || props.t('loading'))
+        }
+
+        /**
+         * Clamp a page offset to a page that still contains rows.
+         *
+         * Deleting the last row of the last page shrinks `total` under the current
+         * `offset`; without this clamp the next render asks for an empty page and the
+         * pagination label reads like "Page 2 / 1".
+         *
+         * @param total Total number of matching rows.
+         * @param limit Current page size.
+         * @param offset Requested offset.
+         * @returns The offset of the last non-empty page, or 0 for an empty result.
+         */
+        function clampOffset(total, limit, offset) {
+          if (typeof total !== 'number' || !Number.isFinite(total) || total <= 0) return 0
+          if (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 1) return 0
+          if (typeof offset !== 'number' || !Number.isFinite(offset) || offset <= 0) return 0
+          const lastPageOffset = Math.max(0, Math.floor((total - 1) / limit) * limit)
+          return Math.min(Math.floor(offset), lastPageOffset)
+        }
+
+        /** Transient status message; the caller owns auto-dismiss timing. */
+        function Toast(props) {
+          if (props.text === undefined || props.text === null || props.text === '') return null
+          return h('div', { style: styles.toast, role: 'status', 'aria-live': 'polite' }, props.text)
         }
 
         /** Themed button. */
@@ -466,11 +549,14 @@ window.__ModuleLoader__.load({
         /**
          * Table over `columns` (`[{ key, label, render? }]`).
          *
-         * A row is clickable when `onRowClick` is supplied; the whole row invokes it.
+         * A row is clickable when `onRowClick` is supplied; the whole row invokes it,
+         * and keyboard users get it through a focusable row plus Enter/Space (the
+         * button-in-cell alternative would split the click target from the row).
          */
         function DataTable(props) {
           const columns = props.columns || []
           const rows = props.rows || []
+          const clickable = typeof props.onRowClick === 'function'
           if (rows.length === 0) return h('p', { style: styles.hint }, props.emptyLabel || '')
           return h(
             'div',
@@ -495,8 +581,16 @@ window.__ModuleLoader__.load({
                     'tr',
                     {
                       key: props.rowKey === undefined ? row.id : props.rowKey(row),
-                      style: props.onRowClick === undefined ? undefined : styles.clickableRow,
-                      onClick: props.onRowClick === undefined ? undefined : () => props.onRowClick(row),
+                      style: clickable ? styles.clickableRow : undefined,
+                      tabIndex: clickable ? 0 : undefined,
+                      onClick: clickable ? () => props.onRowClick(row) : undefined,
+                      onKeyDown: clickable
+                        ? (event) => {
+                            if (event.key !== 'Enter' && event.key !== ' ') return
+                            event.preventDefault()
+                            props.onRowClick(row)
+                          }
+                        : undefined,
                     },
                     columns.map((column) =>
                       h(
@@ -517,8 +611,10 @@ window.__ModuleLoader__.load({
           const total = typeof props.total === 'number' ? props.total : 0
           const limit = props.limit
           const offset = props.offset
-          const page = Math.floor(offset / limit) + 1
           const pages = Math.max(1, Math.ceil(total / limit))
+          // The parent clamps `offset` after a delete; the label stays correct for the
+          // render between the shrinking result and that clamp.
+          const page = Math.min(Math.max(1, Math.floor(offset / limit) + 1), pages)
           return h(
             'div',
             { style: styles.pagination },
@@ -536,26 +632,66 @@ window.__ModuleLoader__.load({
           )
         }
 
-        /** Modal dialog: overlay click and Escape close it. */
+        /**
+         * Modal dialog: overlay click and Escape close it, focus moves into the dialog
+         * on mount and Tab wraps inside it, so the page behind stays unreachable.
+         */
         function Modal(props) {
+          const dialogRef = React.useRef(null)
+          const onClose = props.onClose
+          React.useEffect(() => {
+            const node = dialogRef.current
+            if (node === null) return
+            const first = firstFocusable(node)
+            if (first !== undefined) first.focus()
+            else node.focus()
+          }, [])
           React.useEffect(() => {
             const onKeyDown = (event) => {
-              if (event.key === 'Escape') props.onClose()
+              if (event.key === 'Escape') onClose()
             }
             window.addEventListener('keydown', onKeyDown)
             return () => window.removeEventListener('keydown', onKeyDown)
-          }, [props])
+          }, [onClose])
+          const trapTab = (event) => {
+            if (event.key !== 'Tab') return
+            const node = dialogRef.current
+            if (node === null) return
+            const focusable = focusableIn(node)
+            if (focusable.length === 0) {
+              event.preventDefault()
+              node.focus()
+              return
+            }
+            const first = focusable[0]
+            const last = focusable[focusable.length - 1]
+            if (event.shiftKey && (document.activeElement === first || document.activeElement === node)) {
+              event.preventDefault()
+              last.focus()
+            } else if (!event.shiftKey && document.activeElement === last) {
+              event.preventDefault()
+              first.focus()
+            }
+          }
           return h(
             'div',
             {
               style: styles.modalOverlay,
               onClick: (event) => {
-                if (event.target === event.currentTarget) props.onClose()
+                if (event.target === event.currentTarget) onClose()
               },
             },
             h(
               'div',
-              { style: styles.modal, role: 'dialog', 'aria-modal': 'true', 'aria-label': props.title },
+              {
+                ref: dialogRef,
+                style: styles.modal,
+                role: 'dialog',
+                tabIndex: -1,
+                'aria-modal': 'true',
+                'aria-label': props.title,
+                onKeyDown: trapTab,
+              },
               h(
                 'div',
                 { style: styles.modalHead },
@@ -567,6 +703,20 @@ window.__ModuleLoader__.load({
               props.footer === undefined ? null : h('div', { style: styles.modalFooter }, props.footer),
             ),
           )
+        }
+
+        /** Selector of the controls a dialog may focus, in document order. */
+        const FOCUSABLE_SELECTOR =
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
+        /** Every focusable control below one node. */
+        function focusableIn(node) {
+          return Array.prototype.slice.call(node.querySelectorAll(FOCUSABLE_SELECTOR))
+        }
+
+        /** The first focusable control below one node. */
+        function firstFocusable(node) {
+          return focusableIn(node)[0]
         }
 
         /** Pretty JSON of an unknown value. */
@@ -586,10 +736,12 @@ window.__ModuleLoader__.load({
           formatTime,
           formatScore,
           formatCount,
+          clampOffset,
           callRemote,
           useRemoteCall,
           ErrorBox,
           Loading,
+          Toast,
           Button,
           Field,
           TextInput,
@@ -968,7 +1120,9 @@ window.__ModuleLoader__.load({
                           { style: styles.warning },
                           `${t('rejectedTitle')}: ${saveResult.rejected.map((path) => labelOf(t, path)).join(', ')}`,
                         ),
-                    h('p', { style: styles.hint }, saveResult.note),
+                    // The Host returns a stable note code (`save-reloads`), never
+                    // English copy: the client renders its own localized sentence.
+                    h('p', { style: styles.hint }, t('saveNote')),
                   ),
             ),
           )
@@ -1006,10 +1160,12 @@ window.__ModuleLoader__.load({
           formatTime,
           formatScore,
           formatCount,
+          clampOffset,
           callRemote,
           useRemoteCall,
           ErrorBox,
           Loading,
+          Toast,
           Button,
           Field,
           TextInput,
@@ -1150,6 +1306,7 @@ window.__ModuleLoader__.load({
             try {
               await callRemote(remote, ready, 'deleteMemory', [{ id }], t)
               props.onChanged()
+              props.onDeleted()
               props.onClose()
             } catch (deleteFailure) {
               setFailure(deleteFailure)
@@ -1242,6 +1399,10 @@ window.__ModuleLoader__.load({
                 h('span', null, h('pre', { style: styles.pre }, jsonText(data.provenance))),
                 h('span', { style: styles.muted }, t('kindLabel')),
                 h('span', null, labelled(t, KIND_LABEL, data.kind)),
+                h('span', { style: styles.muted }, t('categoryLabel')),
+                h('span', null, orNone(t, data.category)),
+                h('span', { style: styles.muted }, t('confidenceLabel')),
+                h('span', null, formatScore(data.confidence)),
                 h('span', { style: styles.muted }, t('tierLabel')),
                 h('span', null, `L${data.tier}`),
                 h('span', { style: styles.muted }, t('scopeLabel')),
@@ -1299,12 +1460,14 @@ window.__ModuleLoader__.load({
         }
 
         /** Build the Host filter input from the page state. */
-        function listInputOf(query, filters, limit, offset) {
+        function listInputOf(query, filters, tags, limit, offset) {
           const input = { status: filters.status === '' ? 'active' : filters.status, limit, offset }
           if (query !== '') input.query = query
           if (filters.scope !== '') input.scope = filters.scope
           if (filters.tier !== '') input.tier = Number(filters.tier)
           if (filters.kind !== '') input.kind = filters.kind
+          if (filters.project !== '') input.project = filters.project
+          if (tags.length > 0) input.tags = tags
           return input
         }
 
@@ -1317,16 +1480,50 @@ window.__ModuleLoader__.load({
           const ready = props.ready
           const [queryDraft, setQueryDraft] = React.useState('')
           const [query, setQuery] = React.useState('')
-          const [filters, setFilters] = React.useState({ scope: '', tier: '', kind: '', status: 'active' })
+          const [filters, setFilters] = React.useState({
+            scope: '',
+            tier: '',
+            kind: '',
+            status: 'active',
+            project: '',
+          })
+          const [projectDraft, setProjectDraft] = React.useState('')
+          const [tags, setTags] = React.useState([])
+          const [tagsDraft, setTagsDraft] = React.useState('')
           const [limit, setLimit] = React.useState(20)
           const [offset, setOffset] = React.useState(0)
           const [selectedId, setSelectedId] = React.useState(null)
+          const [toast, setToast] = React.useState(null)
 
           const call = React.useCallback(
-            () => callRemote(remote, ready, 'listMemories', [listInputOf(query, filters, limit, offset)], t),
-            [remote, ready, t, query, filters.scope, filters.tier, filters.kind, filters.status, limit, offset],
+            () =>
+              callRemote(remote, ready, 'listMemories', [listInputOf(query, filters, tags, limit, offset)], t),
+            [
+              remote,
+              ready,
+              t,
+              query,
+              filters.scope,
+              filters.tier,
+              filters.kind,
+              filters.status,
+              filters.project,
+              tags,
+              limit,
+              offset,
+            ],
           )
-          const dependencies = [query, filters.scope, filters.tier, filters.kind, filters.status, limit, offset]
+          const dependencies = [
+            query,
+            filters.scope,
+            filters.tier,
+            filters.kind,
+            filters.status,
+            filters.project,
+            tags,
+            limit,
+            offset,
+          ]
           const { data, error, loading, reload } = useRemoteCall(call, dependencies)
           const statsCall = React.useCallback(
             () => callRemote(remote, ready, 'stats', [], t),
@@ -1334,9 +1531,36 @@ window.__ModuleLoader__.load({
           )
           const stats = useRemoteCall(statsCall, [])
 
+          // A delete can shrink `total` below the current offset; move to the last
+          // non-empty page instead of leaving the table on an empty winner.
+          React.useEffect(() => {
+            if (data === undefined) return
+            const clamped = clampOffset(data.total, limit, offset)
+            if (clamped !== offset) setOffset(clamped)
+          }, [data, limit, offset])
+
+          // The delete confirmation closes the dialog; its success is reported by the
+          // localized toast the page owns (the deleted row is already gone).
+          React.useEffect(() => {
+            if (toast === null) return undefined
+            const timer = setTimeout(() => setToast(null), 3200)
+            return () => clearTimeout(timer)
+          }, [toast])
+
           const setFilter = (key, value) => {
             setFilters(Object.assign({}, filters, { [key]: value }))
             setOffset(0)
+          }
+          const commitProject = () => {
+            const next = projectDraft.trim()
+            if (next !== filters.project) setFilter('project', next)
+          }
+          const commitTags = () => {
+            const next = parseTags(tagsDraft)
+            if (next.join(',') !== tags.join(',')) {
+              setTags(next)
+              setOffset(0)
+            }
           }
           const submitSearch = () => {
             setQuery(queryDraft.trim())
@@ -1345,7 +1569,10 @@ window.__ModuleLoader__.load({
           const resetAll = () => {
             setQueryDraft('')
             setQuery('')
-            setFilters({ scope: '', tier: '', kind: '', status: 'active' })
+            setFilters({ scope: '', tier: '', kind: '', status: 'active', project: '' })
+            setProjectDraft('')
+            setTags([])
+            setTagsDraft('')
             setLimit(20)
             setOffset(0)
           }
@@ -1364,13 +1591,19 @@ window.__ModuleLoader__.load({
             { key: 'scope', label: t('colScope'), render: (row) => labelled(t, SCOPE_LABEL, row.scope) },
             { key: 'kind', label: t('colKind'), render: (row) => labelled(t, KIND_LABEL, row.kind) },
             { key: 'importance', label: t('colImportance'), render: (row) => formatScore(row.importance) },
+            {
+              key: 'tags',
+              label: t('colTags'),
+              render: (row) => (row.tags.length === 0 ? t('none') : row.tags.join(', ')),
+            },
+            { key: 'hitCount', label: t('colHits'), render: (row) => formatCount(row.hitCount) },
             { key: 'status', label: t('colStatus'), render: (row) => labelled(t, STATUS_LABEL, row.status) },
             { key: 'updatedAt', label: t('colUpdated'), render: (row) => formatTime(row.updatedAt, t('none')) },
           ]
 
           return h(
             'div',
-            { style: styles.page },
+            { style: styles.mainPage },
             h('h1', { style: styles.pageTitle }, t('memoriesTitle')),
             h('p', { style: styles.pageLead }, t('listIntro')),
 
@@ -1421,29 +1654,59 @@ window.__ModuleLoader__.load({
                 ],
                 onChange: (value) => setFilter('status', value),
               }),
+              h('input', {
+                type: 'text',
+                style: Object.assign({}, styles.input, { minWidth: 130, flex: '0 1 160px' }),
+                placeholder: t('filterTags'),
+                value: tagsDraft,
+                onChange: (event) => setTagsDraft(event.target.value),
+                onBlur: commitTags,
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    commitTags()
+                  }
+                },
+              }),
+              h('input', {
+                type: 'text',
+                style: Object.assign({}, styles.input, { minWidth: 130, flex: '0 1 180px' }),
+                placeholder: t('filterProject'),
+                value: projectDraft,
+                onChange: (event) => setProjectDraft(event.target.value),
+                onBlur: commitProject,
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    commitProject()
+                  }
+                },
+              }),
               h(Button, { label: t('reset'), onClick: resetAll }),
               h(Button, { label: t('refresh'), onClick: refresh }),
             ),
 
-            stats.data === undefined
-              ? null
-              : h(
-                  'div',
-                  { style: styles.toolbar },
-                  h('span', { style: styles.muted }, `${t('totalLabel')}: ${formatCount(stats.data.total)}`),
-                  h('span', { style: styles.muted }, `${t('vaultEntriesLabel')}: ${formatCount(stats.data.vaultEntries)}`),
-                  h(
-                    'span',
-                    { style: styles.muted },
-                    `${t('lastDreamLabel')}: ${
-                      stats.data.lastDream === null
-                        ? t('none')
-                        : `${formatTime(stats.data.lastDream.at, t('none'))} · ${stats.data.lastDream.trigger} · ${
-                            stats.data.lastDream.ok ? t('yes') : t('no')
-                          }`
-                    }`,
+            stats.error !== undefined
+              ? h(ErrorBox, { t, error: stats.error, onRetry: stats.reload })
+              : stats.data === undefined
+                ? null
+                : h(
+                    'div',
+                    { style: styles.toolbar },
+                    h('span', { style: styles.muted }, `${t('totalLabel')}: ${formatCount(stats.data.total)}`),
+                    h('span', { style: styles.muted }, `${t('vaultEntriesLabel')}: ${formatCount(stats.data.vaultEntries)}`),
+                    h(
+                      'span',
+                      { style: styles.muted },
+                      `${t('lastDreamLabel')}: ${
+                        stats.data.lastDream === null
+                          ? t('none')
+                          : `${formatTime(stats.data.lastDream.at, t('none'))} · ${stats.data.lastDream.trigger} · ${
+                              stats.data.lastDream.ok ? t('yes') : t('no')
+                            }`
+                      }`,
+                    ),
                   ),
-                ),
 
             error !== undefined
               ? h(ErrorBox, { t, error, onRetry: reload })
@@ -1496,7 +1759,10 @@ window.__ModuleLoader__.load({
                   id: selectedId,
                   onClose: () => setSelectedId(null),
                   onChanged: refresh,
+                  onDeleted: () => setToast(t('memoryDeleted')),
                 }),
+
+            h(Toast, { text: toast }),
           )
         }
 
@@ -1565,6 +1831,8 @@ window.__ModuleLoader__.load({
         "allScopes": "All scopes",
         "allTiers": "All tiers",
         "allKinds": "All kinds",
+        "filterTags": "Filter by tag",
+        "filterProject": "Project key",
         "statusActive": "Active",
         "statusArchived": "Archived",
         "statusAll": "All statuses",
@@ -1589,6 +1857,8 @@ window.__ModuleLoader__.load({
         "colScope": "Scope",
         "colKind": "Kind",
         "colImportance": "Importance",
+        "colTags": "Tags",
+        "colHits": "Hits",
         "colStatus": "Status",
         "colUpdated": "Updated",
         "listIntro": "Browse, search, edit and delete stored memories. Opening a memory does not count as a hit.",
@@ -1600,6 +1870,8 @@ window.__ModuleLoader__.load({
         "tagsHint": "Comma-separated",
         "importanceLabel": "Importance",
         "kindLabel": "Kind",
+        "categoryLabel": "Category",
+        "confidenceLabel": "Confidence",
         "tierLabel": "Tier",
         "scopeLabel": "Scope",
         "statusLabel": "Status",
@@ -1618,7 +1890,7 @@ window.__ModuleLoader__.load({
         "delete": "Delete",
         "deleting": "Deleting…",
         "confirmDelete": "Confirm delete",
-        "confirmDeleteHint": "This permanently removes the memory and its search index entry. This cannot be undone.",
+        "confirmDeleteHint": "This permanently removes the memory, its hit history, its links and its search index entry. This cannot be undone.",
         "save": "Save",
         "edit": "Edit",
         "cancel": "Cancel",
@@ -1697,6 +1969,8 @@ window.__ModuleLoader__.load({
         "allScopes": "全部范围",
         "allTiers": "全部层级",
         "allKinds": "全部类型",
+        "filterTags": "按标签筛选",
+        "filterProject": "项目键",
         "statusActive": "活跃",
         "statusArchived": "已归档",
         "statusAll": "全部状态",
@@ -1721,6 +1995,8 @@ window.__ModuleLoader__.load({
         "colScope": "范围",
         "colKind": "类型",
         "colImportance": "重要度",
+        "colTags": "标签",
+        "colHits": "命中",
         "colStatus": "状态",
         "colUpdated": "更新时间",
         "listIntro": "浏览、搜索、编辑和删除已存记忆。打开记忆不会计为一次命中。",
@@ -1732,6 +2008,8 @@ window.__ModuleLoader__.load({
         "tagsHint": "逗号分隔",
         "importanceLabel": "重要度",
         "kindLabel": "类型",
+        "categoryLabel": "分类",
+        "confidenceLabel": "置信度",
         "tierLabel": "层级",
         "scopeLabel": "范围",
         "statusLabel": "状态",
@@ -1750,7 +2028,7 @@ window.__ModuleLoader__.load({
         "delete": "删除",
         "deleting": "删除中…",
         "confirmDelete": "确认删除",
-        "confirmDeleteHint": "这会永久删除该记忆及其搜索索引条目，且无法撤销。",
+        "confirmDeleteHint": "这会永久删除该记忆、其命中历史、关联关系及搜索索引条目，且无法撤销。",
         "save": "保存",
         "edit": "编辑",
         "cancel": "取消",
