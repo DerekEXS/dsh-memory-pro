@@ -722,6 +722,45 @@ test('a concurrent scheduler run is skipped', async () => {
   assert.deepEqual(triggers, ['manual'])
 })
 
+test('isRunning reports an in-flight run, including one that refuses a concurrent call', async () => {
+  const clock = new FakeClock(NOW)
+  let release: (() => void) | undefined
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const scheduler = createDreamScheduler({
+    run: async () => {
+      await gate
+      return makeStats()
+    },
+    dailyAt: '04:00',
+    idleMinutes: 15,
+    enabled: true,
+    timer: clock.timer,
+    now: () => clock.now,
+  })
+
+  assert.equal(scheduler.isRunning(), false)
+  const first = scheduler.runNow()
+  assert.equal(scheduler.isRunning(), true)
+  assert.equal(await scheduler.runNow(), null, 'a concurrent call is refused while running')
+  release!()
+  assert.ok(await first)
+  assert.equal(scheduler.isRunning(), false)
+
+  // A disabled scheduler never has a run in flight.
+  const disabled = createDreamScheduler({
+    run: async () => makeStats(),
+    dailyAt: '04:00',
+    idleMinutes: 15,
+    enabled: false,
+    timer: clock.timer,
+    now: () => clock.now,
+  })
+  assert.equal(await disabled.runNow(), null)
+  assert.equal(disabled.isRunning(), false)
+})
+
 test('a run refused by the dream_runs guard is skipped with a warning', async () => {
   const clock = new FakeClock(NOW)
   const warnings: string[] = []

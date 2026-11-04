@@ -1,0 +1,477 @@
+/**
+ * Vault page: status, first-run creation, unlock/lock, entry management and the
+ * approval/audit trail.
+ *
+ * The page never displays a secret: `vaultList`/`vaultAudit` only ever carry
+ * metadata, the add form masks its input and clears it after submit (success or
+ * failure), and errors show a localized message plus the Host code - never the
+ * value the user typed. Deleting asks for a second confirmation because it
+ * destroys the only copy of a stored secret.
+ *
+ * The page is a page module wrapped into the package-local `client.pages.js`
+ * chunk by `client/build-pages.mjs`; see `client/pages/shared.js` for the loader
+ * contract.
+ */
+const React = require('react')
+const {
+  h,
+  styles,
+  formatTime,
+  formatCount,
+  callRemote,
+  useRemoteCall,
+  ErrorBox,
+  Loading,
+  Toast,
+  Button,
+  SmallButton,
+  Field,
+  TextInput,
+  Badge,
+  Section,
+  DataTable,
+  jsonText,
+} = require('./shared.js')
+
+/** Locale key of each stable vault failure code. */
+const VAULT_ERROR_LABEL = {
+  'vault-wrong-passphrase': 'vaultErrorWrongPassphrase',
+  'vault-device-mismatch': 'vaultErrorDeviceMismatch',
+  'vault-disabled': 'vaultErrorDisabled',
+  'vault-not-initialized': 'vaultErrorNotInitialized',
+  'vault-protector-failed': 'vaultErrorProtectorFailed',
+  'vault-locked': 'vaultErrorLocked',
+  'vault-not-found': 'vaultErrorNotFound',
+}
+
+/**
+ * Locale key of one stable vault failure code, or `null` when unknown.
+ *
+ * @param {string} code Host failure code.
+ * @returns {string|null} A `memory.*` locale key.
+ */
+function vaultErrorKey(code) {
+  return Object.prototype.hasOwnProperty.call(VAULT_ERROR_LABEL, code)
+    ? VAULT_ERROR_LABEL[code]
+    : null
+}
+
+/**
+ * Rebuild one thrown Remote failure with localized copy while keeping its code.
+ *
+ * The code stays on the error so `ErrorBox` still renders `(code)` for support,
+ * and an unknown code falls back to the Host's own message.
+ */
+function localizedFailure(t, error) {
+  if (!(error instanceof Error)) return error
+  const code = typeof error.code === 'string' ? error.code : undefined
+  const key = code === undefined ? null : vaultErrorKey(code)
+  if (key === null) return error
+  const localized = new Error(t(key))
+  localized.code = code
+  return localized
+}
+
+/** Read-only vault status card. */
+function VaultStatusCard(props) {
+  const t = props.t
+  const status = props.status
+  const tone = status.enabled === false ? 'warn' : status.unlocked ? 'on' : 'warn'
+  const state =
+    status.enabled === false
+      ? t('vaultDisabled')
+      : status.unlocked
+        ? t('vaultUnlocked')
+        : t('vaultLocked')
+  return h(
+    Section,
+    { title: t('vaultTitle'), hint: t('vaultHint') },
+    h(
+      'div',
+      { style: styles.toolbar },
+      h(Badge, { tone }, state),
+      status.initialized
+        ? h(Badge, null, t('vaultInitialized'))
+        : h(Badge, null, t('vaultNotInitialized')),
+      h('span', { style: styles.muted }, `${t('vaultEntryCount')}: ${formatCount(status.entryCount)}`),
+      status.protectorKind === undefined
+        ? null
+        : h('span', { style: styles.muted }, `${t('vaultProtector')}: ${status.protectorKind}`),
+    ),
+    status.degradation === undefined
+      ? null
+      : h(
+          'div',
+          { style: styles.warning },
+          `${t('vaultDegradation')}: ${status.degradation.message} (${status.degradation.requested} → ${status.degradation.effective})`,
+        ),
+    h('p', { style: styles.hint }, t('vaultSecretsNote')),
+  )
+}
+
+/**
+ * Vault page component rendered inside the memory tab shell.
+ */
+function VaultPage(props) {
+  const t = props.t
+  const remote = props.remote
+  const ready = props.ready
+  const [createPassphrase, setCreatePassphrase] = React.useState('')
+  const [createConfirm, setCreateConfirm] = React.useState('')
+  const [unlockPassphrase, setUnlockPassphrase] = React.useState('')
+  const [entryLabel, setEntryLabel] = React.useState('')
+  const [entrySecret, setEntrySecret] = React.useState('')
+  const [busy, setBusy] = React.useState(null)
+  const [actionError, setActionError] = React.useState(null)
+  const [confirmingId, setConfirmingId] = React.useState(null)
+  const [toast, setToast] = React.useState(null)
+
+  const call = React.useCallback(async () => {
+    const status = await callRemote(remote, ready, 'vaultStatus', [], t)
+    const list = await callRemote(remote, ready, 'vaultList', [], t)
+    return { status, list }
+  }, [remote, ready, t])
+  const { data, error, loading, reload } = useRemoteCall(call, [])
+  const auditCall = React.useCallback(
+    () => callRemote(remote, ready, 'vaultAudit', [{ limit: 50 }], t),
+    [remote, ready, t],
+  )
+  const audit = useRemoteCall(auditCall, [])
+  const refresh = () => {
+    reload()
+    audit.reload()
+  }
+
+  React.useEffect(() => {
+    if (toast === null) return undefined
+    const timer = setTimeout(() => setToast(null), 3200)
+    return () => clearTimeout(timer)
+  }, [toast])
+
+  /** Run one action with a shared busy flag, error box and refresh. */
+  const run = async (key, action, noticeKey) => {
+    setBusy(key)
+    setActionError(null)
+    try {
+      await action()
+      setToast(t(noticeKey))
+      refresh()
+    } catch (failure) {
+      setActionError(localizedFailure(t, failure))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const onCreate = async () => {
+    if (createPassphrase === '') {
+      setActionError(new Error(t('vaultPassphraseRequired')))
+      return
+    }
+    if (createPassphrase !== createConfirm) {
+      setActionError(new Error(t('vaultPassphraseMismatch')))
+      return
+    }
+    await run('create', async () => {
+      await callRemote(remote, ready, 'vaultUnlock', [{ passphrase: createPassphrase }], t)
+      setCreatePassphrase('')
+      setCreateConfirm('')
+    }, 'vaultCreatedNotice')
+  }
+
+  const onUnlock = async () => {
+    if (unlockPassphrase === '') {
+      setActionError(new Error(t('vaultPassphraseRequired')))
+      return
+    }
+    await run('unlock', async () => {
+      await callRemote(remote, ready, 'vaultUnlock', [{ passphrase: unlockPassphrase }], t)
+      setUnlockPassphrase('')
+    }, 'vaultUnlockedNotice')
+  }
+
+  const onLock = async () => {
+    setBusy('lock')
+    setActionError(null)
+    try {
+      await callRemote(remote, ready, 'vaultLock', [], t)
+      setToast(t('vaultLockedNotice'))
+      refresh()
+    } catch (failure) {
+      setActionError(localizedFailure(t, failure))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const onAdd = async () => {
+    setBusy('add')
+    setActionError(null)
+    try {
+      await callRemote(
+        remote,
+        ready,
+        'vaultAdd',
+        [{ label: entryLabel.trim(), secret: entrySecret }],
+        t,
+      )
+      setEntryLabel('')
+      setToast(t('vaultEntryAdded'))
+      refresh()
+    } catch (failure) {
+      setActionError(localizedFailure(t, failure))
+    } finally {
+      // The masked input is cleared whether the entry was stored or not.
+      setEntrySecret('')
+      setBusy(null)
+    }
+  }
+
+  const status = data === undefined ? null : data.status
+  const entries = data === undefined ? [] : data.list.items
+
+  const entryColumns = [
+    {
+      key: 'name',
+      label: t('vaultColLabel'),
+      render: (row) =>
+        h('div', null, row.name, row.auto ? h(Badge, { tone: 'on' }, t('vaultAuto')) : null),
+    },
+    {
+      key: 'allowlist',
+      label: t('vaultColAllowlist'),
+      render: (row) =>
+        row.allowlist.length === 0 ? t('vaultAllowlistEmpty') : row.allowlist.join(', '),
+    },
+    { key: 'uses', label: t('vaultColUses'), render: (row) => formatCount(row.uses) },
+    {
+      key: 'createdAt',
+      label: t('vaultColCreated'),
+      render: (row) => formatTime(row.createdAt, t('none')),
+    },
+    {
+      key: 'updatedAt',
+      label: t('vaultColUpdated'),
+      render: (row) => formatTime(row.updatedAt, t('none')),
+    },
+    {
+      key: 'lastUsedAt',
+      label: t('vaultColLastUsed'),
+      render: (row) => formatTime(row.lastUsedAt, t('none')),
+    },
+    {
+      key: 'actions',
+      label: t('vaultColActions'),
+      render: (row) =>
+        h(
+          'div',
+          { style: styles.rowActions },
+          h(SmallButton, {
+            label: busy === `rotate:${row.id}` ? t('vaultRotating') : t('vaultRotate'),
+            disabled: busy !== null,
+            onClick: () =>
+              run(`rotate:${row.id}`, async () => {
+                await callRemote(remote, ready, 'vaultRotate', [{ id: row.id }], t)
+              }, 'vaultEntryRotated'),
+          }),
+          confirmingId === row.id
+            ? h(SmallButton, {
+                label: t('confirmDelete'),
+                variant: 'danger',
+                disabled: busy !== null,
+                onClick: () =>
+                  run(`remove:${row.id}`, async () => {
+                    await callRemote(remote, ready, 'vaultRemove', [{ id: row.id }], t)
+                    setConfirmingId(null)
+                  }, 'vaultEntryRemoved'),
+              })
+            : h(SmallButton, {
+                label: t('delete'),
+                variant: 'danger',
+                disabled: busy !== null,
+                onClick: () => setConfirmingId(row.id),
+              }),
+          confirmingId === row.id
+            ? h(SmallButton, {
+                label: t('cancel'),
+                disabled: busy !== null,
+                onClick: () => setConfirmingId(null),
+              })
+            : null,
+        ),
+    },
+  ]
+
+  const auditColumns = [
+    { key: 'at', label: t('colTime'), render: (row) => formatTime(row.at, t('none')) },
+    { key: 'action', label: t('vaultColAction'), render: (row) => row.action },
+    {
+      key: 'detail',
+      label: t('vaultColDetail'),
+      render: (row) => h('pre', { style: styles.pre }, jsonText(row.detail)),
+    },
+  ]
+
+  /** The enabled-state body: create, unlock or manage. */
+  let body
+  if (status !== null && status.enabled === false) {
+    body = h('div', { style: styles.notice }, t('vaultDisabledHint'))
+  } else if (status !== null && status.initialized !== true) {
+    body = h(
+      Section,
+      { title: t('vaultCreateTitle'), hint: t('vaultCreateHint') },
+      h(
+        'div',
+        { style: styles.grid },
+        h(
+          Field,
+          { label: t('vaultPassphrase') },
+          h(TextInput, {
+            type: 'password',
+            value: createPassphrase,
+            onChange: setCreatePassphrase,
+          }),
+        ),
+        h(
+          Field,
+          { label: t('vaultPassphraseConfirm') },
+          h(TextInput, {
+            type: 'password',
+            value: createConfirm,
+            onChange: setCreateConfirm,
+          }),
+        ),
+      ),
+      h(
+        'div',
+        null,
+        h(Button, {
+          label: busy === 'create' ? t('vaultCreating') : t('vaultCreateAction'),
+          variant: 'primary',
+          disabled: busy !== null,
+          onClick: onCreate,
+        }),
+      ),
+    )
+  } else if (status !== null && !status.unlocked) {
+    body = h(
+      Section,
+      { title: t('vaultUnlockTitle'), hint: t('vaultUnlockHint') },
+      h(
+        'div',
+        { style: styles.toolbar },
+        h(
+          Field,
+          { label: t('vaultPassphrase') },
+          h(TextInput, {
+            type: 'password',
+            value: unlockPassphrase,
+            onChange: setUnlockPassphrase,
+          }),
+        ),
+        h(Button, {
+          label: busy === 'unlock' ? t('vaultUnlocking') : t('vaultUnlock'),
+          variant: 'primary',
+          disabled: busy !== null,
+          onClick: onUnlock,
+        }),
+      ),
+    )
+  } else if (status !== null) {
+    body = h(
+      React.Fragment,
+      null,
+      h(
+        Section,
+        { title: t('vaultEntriesTitle'), hint: t('vaultEntriesHint') },
+        h(
+          'div',
+          { style: styles.toolbar },
+          h(Button, {
+            label: busy === 'lock' ? t('vaultLocking') : t('vaultLock'),
+            disabled: busy !== null,
+            onClick: onLock,
+          }),
+        ),
+        h(DataTable, {
+          columns: entryColumns,
+          rows: entries,
+          rowKey: (row) => row.id,
+          emptyLabel: t('vaultEmpty'),
+        }),
+      ),
+      h(
+        Section,
+        { title: t('vaultAddTitle'), hint: t('vaultAddHint') },
+        h(
+          'div',
+          { style: styles.grid },
+          h(
+            Field,
+            { label: t('vaultLabel') },
+            h(TextInput, { value: entryLabel, onChange: setEntryLabel }),
+          ),
+          h(
+            Field,
+            { label: t('vaultSecret'), hint: t('vaultSecretHint') },
+            h(TextInput, {
+              type: 'password',
+              value: entrySecret,
+              onChange: setEntrySecret,
+            }),
+          ),
+        ),
+        h(
+          'div',
+          null,
+          h(Button, {
+            label: busy === 'add' ? t('vaultAdding') : t('vaultAdd'),
+            variant: 'primary',
+            disabled: busy !== null,
+            onClick: onAdd,
+          }),
+        ),
+      ),
+    )
+  } else {
+    body = h(Loading, { t })
+  }
+
+  return h(
+    'div',
+    { style: styles.page },
+    h('h1', { style: styles.pageTitle }, t('vaultTitle')),
+    h('p', { style: styles.pageLead }, t('vaultIntro')),
+
+    error !== undefined
+      ? h(ErrorBox, { t, error, onRetry: refresh })
+      : loading || data === undefined
+        ? h(Loading, { t })
+        : h(
+            React.Fragment,
+            null,
+            h(VaultStatusCard, { t, status }),
+            actionError === null ? null : h(ErrorBox, { t, error: actionError }),
+            body,
+            status.enabled === false
+              ? null
+              : h(
+                  Section,
+                  { title: t('vaultAuditTitle'), hint: t('vaultAuditHint') },
+                  audit.error !== undefined
+                    ? h(ErrorBox, { t, error: audit.error, onRetry: audit.reload })
+                    : h(DataTable, {
+                        columns: auditColumns,
+                        rows: audit.data === undefined ? [] : audit.data.items,
+                        rowKey: (row) =>
+                          `${row.at}-${row.action}-${JSON.stringify(row.detail).slice(0, 40)}`,
+                        emptyLabel: t('vaultNoAudit'),
+                      }),
+                ),
+          ),
+
+    h(Toast, { text: toast }),
+  )
+}
+
+module.exports = { VaultPage, vaultErrorKey }

@@ -24,7 +24,7 @@ import { join } from 'node:path'
 const here = fileURLToPath(new URL('.', import.meta.url))
 const outputPath = join(here, 'client.pages.js')
 const entryPath = join(here, 'index.js')
-const PAGES = ['shared', 'settings', 'memories']
+const PAGES = ['shared', 'settings', 'memories', 'tiers', 'vault', 'dream']
 
 /** Indent raw source uniformly as a template literal body. */
 function indent(source, spaces) {

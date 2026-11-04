@@ -10,6 +10,7 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -21,22 +22,137 @@ import * as cordis from '@deepseek-ai/cordis'
 import { RemoteError, remoteMethods } from '@deepseek-ai/dsh-typert-protocol'
 import * as zod from 'zod'
 import { Config, type PluginConfig } from '../../src/config.ts'
+import type { DreamStats } from '../../src/dream/mechanical.ts'
+import { apply } from '../../src/index.ts'
 import {
   REMOTE_METHOD_NAMES,
   MemoryRemote,
   createMemoryRemote,
+  type DreamSchedulerLike,
   type RemoteDeps,
+  type VaultSession,
 } from '../../src/remote.ts'
 import { archiveMemory, getMemory, saveMemory, setMemoryVector } from '../../src/store/memories.ts'
 import { openDb, resolveDataDir } from '../../src/store/db.ts'
 import { recordHit } from '../../src/store/hits.ts'
 import { searchFts } from '../../src/store/fts.ts'
+import { VaultError, type VaultErrorCode } from '../../src/vault/keyguard.ts'
+import type { VaultRuntime } from '../../src/vault/use.ts'
 
 interface Fixture {
   dir: string
   db: DatabaseSync
   config: PluginConfig
   remote: MemoryRemote
+  session: FakeVaultSession
+}
+
+/** Optional shape overrides of one fixture. */
+interface FixtureOptions {
+  /** Configuration override; the default is `Config({ dataDir: dir })`. */
+  config?: PluginConfig
+  /** Override of the data directory (used to prebuild a matching config). */
+  dir?: string
+  /** Injected vault session; the default is a fresh fake script. */
+  session?: VaultSession
+  /** Injected dream scheduler; omitted means "no scheduler mounted". */
+  scheduler?: DreamSchedulerLike
+  /** Fake vault convenience: `unlocked`. */
+  unlocked?: boolean
+  /** Fake vault convenience: `initialized`. */
+  initialized?: boolean
+}
+
+/** Options of the scripted vault session test double. */
+interface FakeVaultOptions {
+  enabled?: boolean
+  initialized?: boolean
+  unlocked?: boolean
+  protectorKind?: 'dpapi' | 'passphrase' | 'memory'
+  passphrase?: string
+  /** Failure thrown by `initialize`. */
+  initializeError?: VaultErrorCode
+  /** Failure thrown by `unlock`. */
+  unlockError?: VaultErrorCode
+}
+
+/** The fake session plus the call counters an assertion may read. */
+interface FakeVaultSession extends VaultSession {
+  readonly initializeCalls: number
+  readonly unlockCalls: number
+  readonly lockCalls: number
+}
+
+const FAKE_PASSPHRASE = 'correct horse battery staple'
+
+/**
+ * Scripted vault session: seals by prefixing the secret inside the ciphertext
+ * bytes (no crypto is needed to test the Remote/UI contract) and reports
+ * controllable status and failure codes.
+ */
+function makeFakeVaultSession(options: FakeVaultOptions = {}): FakeVaultSession {
+  const enabled = options.enabled ?? true
+  const protectorKind = options.protectorKind ?? 'passphrase'
+  const passphrase = options.passphrase ?? FAKE_PASSPHRASE
+  let initialized = options.initialized ?? false
+  let unlocked = options.unlocked ?? false
+  const counters = { initialize: 0, unlock: 0, lock: 0 }
+  const stop = (code: VaultErrorCode): never => {
+    throw new VaultError(code)
+  }
+  return {
+    get initializeCalls() {
+      return counters.initialize
+    },
+    get unlockCalls() {
+      return counters.unlock
+    },
+    get lockCalls() {
+      return counters.lock
+    },
+    status: () => ({
+      enabled,
+      initialized,
+      unlocked,
+      ...(enabled ? { protectorKind } : {}),
+    }),
+    isUnlocked: () => unlocked,
+    async initialize(value: string): Promise<void> {
+      counters.initialize += 1
+      if (options.initializeError !== undefined) stop(options.initializeError)
+      if (value !== passphrase) stop('wrong-passphrase')
+      initialized = true
+      unlocked = true
+    },
+    async unlock(value: string): Promise<void> {
+      counters.unlock += 1
+      if (options.unlockError !== undefined) stop(options.unlockError)
+      if (value !== passphrase) stop('wrong-passphrase')
+      initialized = true
+      unlocked = true
+    },
+    lock(): void {
+      counters.lock += 1
+      unlocked = false
+    },
+    sealEntry(secret: string, _aad: Buffer) {
+      if (!unlocked) stop('locked')
+      return {
+        ciphertext: Buffer.from(`sealed:${secret}`, 'utf8'),
+        nonce: randomBytes(12),
+        tag: randomBytes(16),
+      }
+    },
+    openEntry(blob: { ciphertext: Buffer; nonce: Buffer; tag: Buffer }, _aad: Buffer): string {
+      if (!unlocked) stop('locked')
+      const text = Buffer.from(blob.ciphertext).toString('utf8')
+      if (!text.startsWith('sealed:')) stop('locked')
+      return text.slice('sealed:'.length)
+    },
+    fingerprint(secret: string): string {
+      return createHash('sha256').update(secret).digest('hex')
+    },
+  }
 }
 
 const createdDirs: string[] = []
@@ -51,17 +167,24 @@ function makeConfig(dir: string): PluginConfig {
   return Config({ dataDir: dir })
 }
 
-function makeFixture(): Fixture {
-  const dir = makeDataDir()
+function makeFixture(options: FixtureOptions = {}): Fixture {
+  const dir = options.dir ?? makeDataDir()
   const db = openDb(dir)
-  const config = makeConfig(dir)
+  const config = options.config ?? makeConfig(dir)
+  const session = (options.session ??
+    makeFakeVaultSession({
+      unlocked: options.unlocked ?? false,
+      initialized: options.initialized ?? false,
+    })) as FakeVaultSession
   const deps: RemoteDeps = {
     db,
     config,
-    vaultStatus: () => ({ enabled: true, initialized: false, unlocked: false }),
+    vaultStatus: () => session.status(),
+    vaultSession: session,
+    ...(options.scheduler === undefined ? {} : { scheduler: options.scheduler }),
   }
   const remote = createMemoryRemote(new Context(), deps)
-  return { dir, db, config, remote }
+  return { dir, db, config, remote, session }
 }
 
 function seed(fixture: Fixture): { globalId: string; projectId: string; archivedId: string } {
@@ -534,6 +657,9 @@ test('client halves parse, locale copy is complete and the manifest exports the 
     'client/pages/shared.js',
     'client/pages/settings.js',
     'client/pages/memories.js',
+    'client/pages/tiers.js',
+    'client/pages/vault.js',
+    'client/pages/dream.js',
   ]
   for (const relative of files) runCheck(join(root, ...relative.split('/')))
 
@@ -541,7 +667,8 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   // main panel reserves the desktop caption-bar clearance, table rows are
   // keyboard-activatable, and the save note is localized on the client while
   // the Host only returns its code.
-  for (const page of ['shared', 'settings', 'memories']) {
+  const pages = ['shared', 'settings', 'memories', 'tiers', 'vault', 'dream']
+  for (const page of pages) {
     const source = readFileSync(join(root, 'client', 'pages', `${page}.js`), 'utf8')
     assert.equal(
       /rgba?\(|Canvas|#[0-9a-fA-F]{3,8}\b/.test(source),
@@ -563,11 +690,34 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   assert.equal(settingsSource.includes('saveResult.note'), false)
   assert.ok(settingsSource.includes("t('saveNote')"))
 
+  // T17 surfaces: the tier board calls its four Remote methods, the vault page
+  // never reads a secret/ciphertext field from a response and masks its input,
+  // and the dream page uses the health/history/run methods.
+  const tiersSource = readFileSync(join(root, 'client', 'pages', 'tiers.js'), 'utf8')
+  for (const call of ['tierBoard', 'promote', 'demote', 'pin', 'dreamRun']) {
+    assert.ok(tiersSource.includes(`'${call}'`), `tiers.js calls ${call}`)
+  }
+  const vaultSource = readFileSync(join(root, 'client', 'pages', 'vault.js'), 'utf8')
+  for (const call of ['vaultStatus', 'vaultUnlock', 'vaultLock', 'vaultList', 'vaultAdd', 'vaultRotate', 'vaultRemove', 'vaultAudit']) {
+    assert.ok(vaultSource.includes(`'${call}'`), `vault.js calls ${call}`)
+  }
+  assert.ok(vaultSource.includes("'password'"), 'the secret input is masked')
+  assert.equal(/\.(ciphertext|nonce|tag|fingerprint)\b/.test(vaultSource), false)
+  const dreamSource = readFileSync(join(root, 'client', 'pages', 'dream.js'), 'utf8')
+  for (const call of ['health', 'dreamHistory', 'dreamRun']) {
+    assert.ok(dreamSource.includes(`'${call}'`), `dream.js calls ${call}`)
+  }
+  const entrySource = readFileSync(join(root, 'client', 'index.js'), 'utf8')
+  for (const marker of ['Tabs', 'TiersPage', 'VaultPage', 'DreamPage', 'tierBoard', 'vaultUnlock', 'dreamHistory', 'health']) {
+    assert.ok(entrySource.includes(marker), `client/index.js wires ${marker}`)
+  }
+
   // The generated chunk must stay in sync with the authored pages and locale JSON.
   execFileSync(process.execPath, [join(root, 'client', 'build-pages.mjs'), '--check'], {
     stdio: 'pipe',
   })
 
+  const dictionaries: Record<string, Record<string, unknown>> = {}
   for (const language of ['en', 'zh']) {
     const document = JSON.parse(
       readFileSync(join(root, 'client', 'locale', `${language}.json`), 'utf8'),
@@ -575,6 +725,7 @@ test('client halves parse, locale copy is complete and the manifest exports the 
     assert.equal(typeof document.meta?.title, 'string')
     assert.equal(typeof document.meta?.description, 'string')
     assert.ok(document.memory !== undefined && Object.keys(document.memory).length > 0)
+    dictionaries[language] = document.memory!
     for (const key of [
       'title',
       'settingsTitle',
@@ -593,10 +744,71 @@ test('client halves parse, locale copy is complete and the manifest exports the 
       'filterProject',
       'categoryLabel',
       'confidenceLabel',
+      'tabMemories',
+      'tabTiers',
+      'tabVault',
+      'tabDream',
+      'tiersTitle',
+      'tierL1',
+      'tierL2',
+      'tierL3',
+      'tierReasonPromote',
+      'tierReasonL1Idle',
+      'tierReasonL2Idle',
+      'tierReasonRevive',
+      'tierReasonForget',
+      'tierReasonDemote',
+      'tierReasonPin',
+      'tierReasonUnpin',
+      'promote',
+      'demote',
+      'pin',
+      'unpin',
+      'runDreamNow',
+      'vaultIntro',
+      'vaultCreateAction',
+      'vaultUnlock',
+      'vaultLock',
+      'vaultAdd',
+      'vaultRotate',
+      'vaultRemove',
+      'vaultAuditTitle',
+      'vaultErrorWrongPassphrase',
+      'vaultErrorDeviceMismatch',
+      'vaultErrorDisabled',
+      'vaultErrorNotInitialized',
+      'vaultErrorProtectorFailed',
+      'vaultErrorLocked',
+      'vaultErrorNotFound',
+      'dreamPageTitle',
+      'healthTitle',
+      'healthProviderEmbedding',
+      'healthProviderRerank',
+      'healthProviderExtraction',
+      'dreamHistoryTitle',
+      'dreamRunNow',
+      'dreamErrorText',
     ]) {
       assert.equal(typeof document.memory?.[key], 'string', `${language} memory.${key}`)
     }
   }
+  assert.deepEqual(
+    Object.keys(dictionaries.en!).sort(),
+    Object.keys(dictionaries.zh!).sort(),
+    'en and zh must expose the same locale keys',
+  )
+
+  // Every literal `t('key')` used by the client must exist in the dictionary
+  // (keys passed through variables are listed explicitly above).
+  const missing: string[] = []
+  for (const relative of ['client/index.js', ...pages.map((page) => `client/pages/${page}.js`)]) {
+    const source = readFileSync(join(root, ...relative.split('/')), 'utf8')
+    for (const match of source.matchAll(/\bt\('([A-Za-z0-9_]+)'\)/g)) {
+      const key = match[1]!
+      if (typeof dictionaries.en![key] !== 'string') missing.push(`${relative}: ${key}`)
+    }
+  }
+  assert.deepEqual(missing.sort(), [])
 
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
     exports: Record<string, unknown>
@@ -735,13 +947,25 @@ test('client entry mounts the memory contribution and registers its UI surfaces'
       if (specifier === 'react') return reactStub
       throw new Error(`unexpected chunk require ${String(specifier)}`)
     }) as {
-      shared: { callRemote: unknown; useRemoteCall: unknown; clampOffset(total: number, limit: number, offset: number): number }
+      shared: {
+        callRemote: unknown
+        useRemoteCall: unknown
+        Tabs: unknown
+        clampOffset(total: number, limit: number, offset: number): number
+      }
       settings: { SettingsPage: unknown }
       memories: { MemoriesPage: unknown }
+      tiers: { TiersPage: unknown; reasonKey(reason: string): string | null }
+      vault: { VaultPage: unknown; vaultErrorKey(code: string): string | null }
+      dream: { DreamPage: unknown; formatBytes(value: number): string }
       locale: Record<string, Record<string, unknown>>
     }
     assert.equal(typeof pages.settings.SettingsPage, 'function')
     assert.equal(typeof pages.memories.MemoriesPage, 'function')
+    assert.equal(typeof pages.tiers.TiersPage, 'function')
+    assert.equal(typeof pages.vault.VaultPage, 'function')
+    assert.equal(typeof pages.dream.DreamPage, 'function')
+    assert.equal(typeof pages.shared.Tabs, 'function')
     assert.equal(pages.locale.en.title, 'Memory')
     assert.equal(pages.locale.zh.title, '记忆')
     // Deleting the only row of the last page must fall back to a real page.
@@ -860,7 +1084,8 @@ test('client entry mounts the memory contribution and registers its UI surfaces'
     assert.equal(settings.component, pages.settings.SettingsPage)
     const panel = byName.get('main')!
     assert.equal(panel.options.key, 'memory')
-    assert.equal(panel.component, pages.memories.MemoriesPage)
+    // The main panel is the tab shell; the individual pages are asserted above.
+    assert.equal(typeof panel.component, 'function')
     const sidebar = byName.get('sidebar.panellist')!
     assert.equal(sidebar.options.id, 'memory')
     assert.equal((sidebar.options.label as () => string)(), 'title')
@@ -1035,4 +1260,923 @@ test('shared table rows activate from the keyboard with Enter and Space', async 
   } finally {
     delete (globalThis as unknown as Record<string, unknown>).window
   }
+})
+
+// ---------------------------------------------------------------------------
+// Task 17: tier board, vault session, dream control and health
+// ---------------------------------------------------------------------------
+
+/** Save one memory and return its id. */
+function addMemory(fixture: Fixture, l0: string, extra: Record<string, unknown> = {}): string {
+  return saveMemory(fixture.db, {
+    scope: 'user',
+    kind: 'fact',
+    l0,
+    l1: `${l0} overview`,
+    ...extra,
+  } as never)
+}
+
+test('tierBoard returns three tier columns, counts, recent changes and a clamped page size', async () => {
+  const fixture = makeFixture()
+  try {
+    const ids = seed(fixture)
+    fixture.db.prepare('UPDATE memories SET tier = 1, pinned = 1 WHERE id = ?').run(ids.globalId)
+    fixture.db.prepare('UPDATE memories SET tier = 3 WHERE id = ?').run(ids.projectId)
+    for (let index = 0; index < 6; index += 1) addMemory(fixture, `Working memory ${index}`)
+
+    const board = await fixture.remote.tierBoard({ perTier: 1 })
+    assert.deepEqual(board.counts, { l1: 1, l2: 6, l3: 1, archived: 1 })
+    assert.equal(board.pinnedCount, 1)
+    assert.equal(board.columns.l1.length, 1)
+    assert.equal(board.columns.l2.length, 5, 'perTier is clamped to at least 5')
+    assert.equal(board.columns.l3.length, 1)
+    assert.deepEqual(Object.keys(board.columns.l1[0]!).sort(), [
+      'id',
+      'importance',
+      'kind',
+      'l0',
+      'lastHitAt',
+      'pinned',
+      'scope',
+      'tier',
+      'updatedAt',
+    ])
+    const pinned = board.columns.l1[0]!
+    assert.equal(pinned.id, ids.globalId)
+    assert.equal(pinned.tier, 1)
+    assert.equal(pinned.pinned, true)
+    assert.equal(pinned.scope, 'global')
+
+    const wide = await fixture.remote.tierBoard({})
+    assert.equal(wide.columns.l2.length, 6, 'the default page size keeps every row')
+    assert.equal((await fixture.remote.tierBoard({ perTier: 999 })).columns.l2.length, 6)
+    for (let index = 0; index < 51; index += 1) addMemory(fixture, `Overflow memory ${index}`)
+    assert.equal(
+      (await fixture.remote.tierBoard({ perTier: 999 })).columns.l2.length,
+      50,
+      'perTier is clamped to at most 50',
+    )
+    assert.equal(board.recentChanges.length, 0)
+
+    await assert.rejects(
+      () => fixture.remote.tierBoard({ perTier: 'many' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('promote and demote move active unpinned memories within the tier bounds', async () => {
+  const fixture = makeFixture()
+  try {
+    const ids = seed(fixture)
+    assert.deepEqual(await fixture.remote.promote({ id: ids.globalId }), { ok: true, tier: 1 })
+    assert.equal(getMemory(fixture.db, ids.globalId)!.tier, 1)
+    const promoteAudit = fixture.db
+      .prepare("SELECT detail FROM audit_log WHERE action = 'promote' ORDER BY id DESC LIMIT 1")
+      .get() as { detail: string }
+    assert.deepEqual(JSON.parse(promoteAudit.detail), { from: 2, to: 1, source: 'manual' })
+
+    assert.deepEqual(await fixture.remote.demote({ id: ids.globalId }), { ok: true, tier: 2 })
+    assert.equal(getMemory(fixture.db, ids.globalId)!.tier, 2)
+    const demoteAudit = fixture.db
+      .prepare("SELECT detail FROM audit_log WHERE action = 'demote' ORDER BY id DESC LIMIT 1")
+      .get() as { detail: string }
+    assert.deepEqual(JSON.parse(demoteAudit.detail), { from: 1, to: 2, source: 'manual' })
+
+    // L1 cannot be promoted any further; L3 cannot be demoted any further.
+    await fixture.remote.promote({ id: ids.globalId })
+    await assert.rejects(
+      () => fixture.remote.promote({ id: ids.globalId }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+    await fixture.remote.demote({ id: ids.projectId })
+    await assert.rejects(
+      () => fixture.remote.demote({ id: ids.projectId }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+
+    // Archived and pinned memories are user decisions, not manual moves.
+    await assert.rejects(
+      () => fixture.remote.promote({ id: ids.archivedId }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+    await fixture.remote.pin({ id: ids.globalId, pinned: true })
+    await assert.rejects(
+      () => fixture.remote.demote({ id: ids.globalId }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+    await assert.rejects(
+      () => fixture.remote.promote({ id: 'missing-id' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/not-found',
+    )
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('pin forces L1 and restores an archived memory while unpin keeps the tier', async () => {
+  const fixture = makeFixture()
+  try {
+    const ids = seed(fixture)
+    assert.deepEqual(await fixture.remote.pin({ id: ids.archivedId, pinned: true }), {
+      ok: true,
+      pinned: true,
+    })
+    const restored = getMemory(fixture.db, ids.archivedId)!
+    assert.equal(restored.pinned, true)
+    assert.equal(restored.tier, 1)
+    assert.equal(restored.status, 'active')
+    const pinAudit = fixture.db
+      .prepare("SELECT action, detail FROM audit_log WHERE memory_id = ? AND action = 'pin'")
+      .get(ids.archivedId) as { action: string; detail: string }
+    assert.deepEqual(JSON.parse(pinAudit.detail), { tier: 1, unarchived: true })
+
+    assert.deepEqual(await fixture.remote.pin({ id: ids.archivedId, pinned: false }), {
+      ok: true,
+      pinned: false,
+    })
+    const released = getMemory(fixture.db, ids.archivedId)!
+    assert.equal(released.pinned, false)
+    assert.equal(released.tier, 1, 'unpin keeps the manual tier')
+
+    await assert.rejects(
+      () => fixture.remote.pin({ id: 'missing-id', pinned: true }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/not-found',
+    )
+    await assert.rejects(
+      () => fixture.remote.pin({ id: ids.globalId, pinned: 'yes' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('tierBoard lists recent tier changes from the audit log, newest first', async () => {
+  const fixture = makeFixture()
+  try {
+    const ids = seed(fixture)
+    await fixture.remote.promote({ id: ids.globalId })
+    await fixture.remote.demote({ id: ids.projectId })
+    const board = await fixture.remote.tierBoard({})
+    assert.equal(board.recentChanges.length, 2)
+    assert.deepEqual(Object.keys(board.recentChanges[0]!).sort(), [
+      'at',
+      'from',
+      'id',
+      'l0',
+      'reason',
+      'to',
+    ])
+    const [latest, previous] = board.recentChanges
+    assert.equal(latest!.id, ids.projectId)
+    assert.equal(latest!.l0, 'Beta project decision')
+    assert.equal(latest!.from, 2)
+    assert.equal(latest!.to, 3)
+    assert.equal(latest!.reason, 'demote')
+    assert.equal(typeof latest!.at, 'number')
+    assert.equal(previous!.reason, 'promote')
+    assert.equal(previous!.from, 2)
+    assert.equal(previous!.to, 1)
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('listMemories tolerates a corrupt tags column instead of failing the tag filter', async () => {
+  const fixture = makeFixture()
+  try {
+    const ids = seed(fixture)
+    fixture.db.prepare("UPDATE memories SET tags = '{not json' WHERE id = ?").run(ids.globalId)
+    const filtered = await fixture.remote.listMemories({ tags: ['alpha'], status: 'all' })
+    assert.equal(filtered.total, 0)
+    assert.equal((await fixture.remote.listMemories({ tags: ['beta'], status: 'all' })).total, 1)
+    const listed = await fixture.remote.listMemories({ status: 'all' })
+    assert.equal(listed.total, 3)
+    assert.deepEqual(listed.items.find((item) => item.id === ids.globalId)!.tags, [])
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('vaultList exposes entry metadata only and no secret or ciphertext field', async () => {
+  const fixture = makeFixture({ unlocked: true, initialized: true })
+  try {
+    const secret = 'ghp_task17VaultSecretValue'
+    const added = await fixture.remote.vaultAdd({ label: '  GitHub token  ', secret })
+    assert.deepEqual(Object.keys(added).sort(), ['id', 'ok', 'placeholder'])
+    assert.equal(added.ok, true)
+    assert.equal(added.placeholder, `{{vault:${added.id}}}`)
+    assert.equal(JSON.stringify(added).includes(secret), false)
+
+    const list = await fixture.remote.vaultList()
+    assert.equal(list.unlocked, true)
+    assert.equal(list.items.length, 1)
+    const item = list.items[0]!
+    assert.deepEqual(Object.keys(item).sort(), [
+      'allowlist',
+      'auto',
+      'createdAt',
+      'id',
+      'lastUsedAt',
+      'name',
+      'updatedAt',
+      'uses',
+    ])
+    assert.equal(item.id, added.id)
+    assert.equal(item.name, 'GitHub token')
+    assert.deepEqual(item.allowlist, [])
+    assert.equal(item.auto, false)
+    assert.equal(item.uses, 0)
+    assert.equal(item.lastUsedAt, null)
+    assert.equal(typeof item.createdAt, 'number')
+    assert.equal(typeof item.updatedAt, 'number')
+    const wire = JSON.stringify(list)
+    for (const forbidden of [secret, 'ciphertext', 'nonce', 'tag', 'fingerprint']) {
+      assert.equal(wire.includes(forbidden), false, `vaultList must not expose ${forbidden}`)
+    }
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('vaultAdd, vaultRotate and vaultRemove manage entries without returning the secret', async () => {
+  const fixture = makeFixture({ unlocked: true, initialized: true })
+  try {
+    const secret = 'sk-live-task17-abcdef'
+    const added = await fixture.remote.vaultAdd({ label: 'App key', secret })
+    const readBlob = (): { ciphertext: Buffer; nonce: Buffer } => {
+      const row = fixture.db
+        .prepare('SELECT ciphertext, nonce FROM vault_entries WHERE id = ?')
+        .get(added.id) as { ciphertext: Uint8Array; nonce: Uint8Array }
+      return { ciphertext: Buffer.from(row.ciphertext), nonce: Buffer.from(row.nonce) }
+    }
+    const before = readBlob()
+    const rotated = await fixture.remote.vaultRotate({ id: added.id })
+    assert.deepEqual(rotated, { ok: true, id: added.id })
+    assert.equal(JSON.stringify(rotated).includes(secret), false)
+    const after = readBlob()
+    assert.notDeepEqual(after.nonce, before.nonce, 'rotate re-seals with a fresh nonce')
+
+    const removed = await fixture.remote.vaultRemove({ id: added.id })
+    assert.deepEqual(removed, { ok: true, id: added.id, deleted: true })
+    assert.equal((await fixture.remote.vaultList()).items.length, 0)
+    assert.deepEqual(await fixture.remote.vaultRemove({ id: added.id }), {
+      ok: true,
+      id: added.id,
+      deleted: false,
+    })
+    const actions = fixture.db
+      .prepare("SELECT action FROM audit_log WHERE action LIKE 'vault%' ORDER BY id")
+      .all() as Array<{ action: string }>
+    assert.deepEqual(
+      actions.map((row) => row.action),
+      ['vault_add', 'vault_rotate', 'vault_delete', 'vault_delete'],
+    )
+    const audited = JSON.stringify(
+      fixture.db.prepare('SELECT detail FROM audit_log').all(),
+    )
+    assert.equal(audited.includes(secret), false)
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('vault entry operations report vault-locked while the session is locked', async () => {
+  const fixture = makeFixture({ unlocked: true, initialized: true })
+  try {
+    const added = await fixture.remote.vaultAdd({ label: 'Locked key', secret: 'sk-live-locked' })
+    assert.deepEqual(await fixture.remote.vaultLock(), { ok: true })
+    assert.equal(fixture.session.lockCalls, 1)
+    for (const operation of [
+      () => fixture.remote.vaultAdd({ label: 'x', secret: 'y' }),
+      () => fixture.remote.vaultRotate({ id: added.id }),
+    ]) {
+      await assert.rejects(
+        operation,
+        (error: unknown) => error instanceof RemoteError && error.code === 'vault-locked',
+      )
+    }
+    // Metadata stays listable while locked; deletion does not need the key.
+    const list = await fixture.remote.vaultList()
+    assert.equal(list.unlocked, false)
+    assert.equal(list.items.length, 1)
+    assert.deepEqual((await fixture.remote.vaultRemove({ id: added.id })).deleted, true)
+    await assert.rejects(
+      () => fixture.remote.vaultRotate({ id: 'missing-id' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'vault-locked',
+    )
+    const unlockedFixture = makeFixture({ unlocked: true, initialized: true })
+    try {
+      await assert.rejects(
+        () => unlockedFixture.remote.vaultRotate({ id: 'missing-id' }),
+        (error: unknown) => error instanceof RemoteError && error.code === 'vault-not-found',
+      )
+    } finally {
+      unlockedFixture.db.close()
+    }
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('vaultUnlock initializes an empty vault on the first call', async () => {
+  const session = makeFakeVaultSession({ initialized: false, unlocked: false })
+  const fixture = makeFixture({ session })
+  try {
+    const result = await fixture.remote.vaultUnlock({ passphrase: FAKE_PASSPHRASE })
+    assert.deepEqual(result, { ok: true, initialized: true, protectorKind: 'passphrase' })
+    assert.equal(session.initializeCalls, 1)
+    assert.equal(session.unlockCalls, 0)
+    assert.equal(JSON.stringify(result).includes(FAKE_PASSPHRASE), false)
+    const status = await fixture.remote.vaultStatus()
+    assert.equal(status.initialized, true)
+    assert.equal(status.unlocked, true)
+    assert.equal(status.entryCount, 0)
+    const audit = fixture.db
+      .prepare("SELECT detail FROM audit_log WHERE action = 'vault_unlock' ORDER BY id DESC LIMIT 1")
+      .get() as { detail: string }
+    const detail = JSON.parse(audit.detail) as Record<string, unknown>
+    assert.equal(JSON.stringify(detail).includes(FAKE_PASSPHRASE), false)
+    assert.deepEqual(detail, { ok: true, initialized: true })
+  } finally {
+    fixture.db.close()
+  }
+
+  // A missing key file over existing ciphertext is not a first run: creating a
+  // new vault would make every stored secret undecryptable.
+  const protectedFixture = makeFixture({ initialized: false, unlocked: false })
+  try {
+    protectedFixture.db
+      .prepare(
+        `INSERT INTO vault_entries
+           (id, name, ciphertext, nonce, tag, created_at, updated_at, last_used_at, uses, meta, fingerprint, allowlist, auto)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, '[]', 0)`,
+      )
+      .run('kept-entry', 'kept', Buffer.from('sealed:kept'), Buffer.alloc(12, 1), Buffer.alloc(16, 2), 1, 1)
+    await assert.rejects(
+      () => protectedFixture.remote.vaultUnlock({ passphrase: FAKE_PASSPHRASE }),
+      (error: unknown) =>
+        error instanceof RemoteError && error.code === 'vault-not-initialized',
+    )
+    assert.equal(protectedFixture.session.initializeCalls, 0)
+    assert.equal(protectedFixture.session.unlockCalls, 0)
+  } finally {
+    protectedFixture.db.close()
+  }
+})
+
+test('vaultUnlock maps session failures to stable codes and never echoes the passphrase', async () => {
+  const cases: Array<[VaultErrorCode, string]> = [
+    ['wrong-passphrase', 'vault-wrong-passphrase'],
+    ['device-mismatch', 'vault-device-mismatch'],
+    ['protector-failed', 'vault-protector-failed'],
+    ['corrupt-keyfile', 'vault-protector-failed'],
+  ]
+  for (const [failure, code] of cases) {
+    const session = makeFakeVaultSession({ initialized: true, unlockError: failure })
+    const fixture = makeFixture({ session })
+    try {
+      const passphrase = 'do-not-echo-this-passphrase'
+      await assert.rejects(
+        () => fixture.remote.vaultUnlock({ passphrase }),
+        (error: unknown) => error instanceof RemoteError && error.code === code,
+      )
+      const rows = fixture.db
+        .prepare("SELECT detail FROM audit_log WHERE action = 'vault_unlock'")
+        .all() as Array<{ detail: string }>
+      assert.equal(JSON.stringify(rows).includes(passphrase), false)
+    } finally {
+      fixture.db.close()
+    }
+  }
+
+  const notInitialized = makeFixture({
+    session: makeFakeVaultSession({ initialized: false, initializeError: 'not-initialized' }),
+  })
+  try {
+    await assert.rejects(
+      () => notInitialized.remote.vaultUnlock({ passphrase: 'x' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'vault-not-initialized',
+    )
+  } finally {
+    notInitialized.db.close()
+  }
+
+  const disabled = makeFixture({ session: makeFakeVaultSession({ enabled: false }) })
+  try {
+    await assert.rejects(
+      () => disabled.remote.vaultUnlock({ passphrase: 'x' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'vault-disabled',
+    )
+    await assert.rejects(
+      () => disabled.remote.vaultUnlock({ passphrase: '   ' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'vault-disabled',
+    )
+  } finally {
+    disabled.db.close()
+  }
+
+  const invalid = makeFixture()
+  try {
+    await assert.rejects(
+      () => invalid.remote.vaultUnlock({ passphrase: '' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+    await assert.rejects(
+      () => invalid.remote.vaultUnlock({}),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+  } finally {
+    invalid.db.close()
+  }
+})
+
+test('vaultAudit lists vault rows with redacted, bounded details', async () => {
+  const fixture = makeFixture({ unlocked: true, initialized: true })
+  try {
+    const secret = 'ghp_task17AuditSecret'
+    await fixture.remote.vaultAdd({ label: 'Audit key', secret })
+    fixture.db
+      .prepare('INSERT INTO audit_log (at, actor, action, memory_id, detail) VALUES (?, ?, ?, ?, ?)')
+      .run(
+        999,
+        'vault',
+        'vault_use',
+        null,
+        JSON.stringify({ host: 'api.example.test', token: 'ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }),
+      )
+    const audit = await fixture.remote.vaultAudit({ limit: 50 })
+    assert.ok(audit.items.length >= 2)
+    assert.deepEqual(Object.keys(audit.items[0]!).sort(), ['action', 'at', 'detail'])
+    assert.ok(audit.items.some((item) => item.action === 'vault_add'))
+    const wire = JSON.stringify(audit)
+    assert.equal(wire.includes(secret), false)
+    assert.equal(wire.includes('ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), false)
+    assert.equal((await fixture.remote.vaultAudit({ limit: 0 })).items.length, 1)
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('dreamRun invokes the injected scheduler once and reports its stats', async () => {
+  const stats: DreamStats = {
+    ranAt: 1_800_000_000_000,
+    tierChanges: 2,
+    forgotten: 1,
+    hitsPruned: 3,
+    vacuumed: true,
+    warnings: [],
+  }
+  const holder: { db?: DatabaseSync } = {}
+  let calls = 0
+  const scheduler: DreamSchedulerLike = {
+    isRunning: () => false,
+    async runNow(): Promise<DreamStats> {
+      calls += 1
+      holder.db!
+        .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger, stats) VALUES (?, ?, ?, ?)')
+        .run(stats.ranAt, stats.ranAt + 40, 'manual', JSON.stringify(stats))
+      return stats
+    },
+  }
+  const fixture = makeFixture({ scheduler })
+  holder.db = fixture.db
+  try {
+    const result = await fixture.remote.dreamRun({ trigger: 'manual' })
+    assert.equal(result.ok, true)
+    assert.equal(calls, 1)
+    assert.equal(typeof result.runId, 'number')
+    assert.deepEqual(result.stats, stats)
+    const audit = fixture.db
+      .prepare("SELECT detail FROM audit_log WHERE action = 'dream.run' ORDER BY id DESC LIMIT 1")
+      .get() as { detail: string }
+    assert.deepEqual(JSON.parse(audit.detail), {
+      trigger: 'manual',
+      ok: true,
+      tierChanges: 2,
+      forgotten: 1,
+      hitsPruned: 3,
+    })
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('dreamRun reports busy, disabled, unavailable and invalid triggers without running', async () => {
+  let calls = 0
+  const busyFixture = makeFixture({
+    scheduler: {
+      isRunning: () => true,
+      async runNow() {
+        calls += 1
+        return null
+      },
+    },
+  })
+  try {
+    assert.deepEqual(await busyFixture.remote.dreamRun({}), { ok: false, busy: true })
+    assert.equal(calls, 0)
+  } finally {
+    busyFixture.db.close()
+  }
+
+  const disabledDir = makeDataDir()
+  const disabledFixture = makeFixture({
+    dir: disabledDir,
+    config: Config({ dataDir: disabledDir, dream: { enabled: false } }),
+  })
+  try {
+    assert.deepEqual(await disabledFixture.remote.dreamRun({}), {
+      ok: false,
+      error: 'dream-disabled',
+    })
+  } finally {
+    disabledFixture.db.close()
+  }
+
+  const unavailable = makeFixture()
+  try {
+    assert.deepEqual(await unavailable.remote.dreamRun({}), {
+      ok: false,
+      error: 'dream-unavailable',
+    })
+    await assert.rejects(
+      () => unavailable.remote.dreamRun({ trigger: 'sometimes' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+  } finally {
+    unavailable.db.close()
+  }
+
+  const failed = makeFixture({
+    scheduler: {
+      isRunning: () => false,
+      async runNow() {
+        return null
+      },
+    },
+  })
+  try {
+    assert.deepEqual(await failed.remote.dreamRun({}), { ok: false, error: 'dream-failed' })
+  } finally {
+    failed.db.close()
+  }
+})
+
+test('dreamHistory returns bounded run reports with a stats summary', async () => {
+  const fixture = makeFixture()
+  try {
+    const stats = {
+      ranAt: 1000,
+      tierChanges: 4,
+      forgotten: 2,
+      hitsPruned: 6,
+      vacuumed: true,
+      warnings: ['a warning'],
+      semantic: {
+        merges: 1,
+        superseded: 0,
+        summarized: 2,
+        llmCalls: 3,
+        errors: [],
+        warnings: [],
+        warningsTruncated: 0,
+        projectIndexed: 0,
+        aborted: false,
+        truncated: false,
+      },
+    }
+    fixture.db
+      .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger, stats) VALUES (?, ?, ?, ?)')
+      .run(1000, 1100, 'manual', JSON.stringify(stats))
+    fixture.db
+      .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger) VALUES (?, ?, ?)')
+      .run(2000, null, 'idle')
+    fixture.db
+      .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger, errors) VALUES (?, ?, ?, ?)')
+      .run(3000, 3200, 'daily', JSON.stringify({ message: 'x'.repeat(1000) }))
+
+    const history = await fixture.remote.dreamHistory({ limit: 2 })
+    assert.equal(history.items.length, 2)
+    const [latest, previous] = history.items
+    assert.equal(latest!.id, 3)
+    assert.equal(latest!.trigger, 'daily')
+    assert.equal(latest!.startedAt, 3000)
+    assert.equal(latest!.finishedAt, 3200)
+    assert.equal(latest!.durationMs, 200)
+    assert.equal(latest!.ok, false)
+    assert.equal(latest!.stats, null)
+    assert.ok(latest!.errors !== null && latest!.errors!.length <= 320)
+    assert.equal(previous!.trigger, 'idle')
+    assert.equal(previous!.finishedAt, null)
+    assert.equal(previous!.durationMs, null)
+    assert.equal(previous!.ok, false)
+
+    const all = await fixture.remote.dreamHistory({ limit: 999 })
+    assert.equal(all.items.length, 3)
+    assert.equal(all.items.length, 3)
+    assert.equal(all.items[2]!.durationMs, 100)
+    assert.equal(all.items[2]!.ok, true)
+    assert.deepEqual(all.items[2]!.stats, {
+      tierChanges: 4,
+      forgotten: 2,
+      hitsPruned: 6,
+      vacuumed: true,
+      warnings: ['a warning'],
+      semantic: {
+        merges: 1,
+        superseded: 0,
+        summarized: 2,
+        llmCalls: 3,
+        projectIndexed: 0,
+        aborted: false,
+        truncated: false,
+        warnings: [],
+        errors: [],
+      },
+    })
+    await assert.rejects(
+      () => fixture.remote.dreamHistory({ limit: 'many' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('health reports database, count, vault, dream and provider state', async () => {
+  const fixture = makeFixture()
+  try {
+    seed(fixture)
+    addMemory(fixture, 'Indexed project file', { kind: 'project_index', scope: 'project', projectKey: '/work/beta' })
+    fixture.db
+      .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger, stats) VALUES (?, ?, ?, ?)')
+      .run(5000, 5100, 'manual', '{}')
+
+    const health = await fixture.remote.health()
+    assert.ok(health.dbBytes > 0)
+    assert.equal(typeof health.walBytes, 'number')
+    assert.equal(health.counts.memories, 4)
+    assert.deepEqual(health.counts.byTier, { 1: 0, 2: 4, 3: 0 })
+    assert.equal(health.counts.byStatus.active, 3)
+    assert.equal(health.counts.byStatus.archived, 1)
+    assert.equal(health.counts.projectIndex, 1)
+    assert.equal(health.vault.enabled, true)
+    assert.equal(health.vault.initialized, false)
+    assert.equal(health.vault.unlocked, false)
+    assert.equal(health.vault.entryCount, 0)
+    assert.deepEqual(health.dream.lastRun, {
+      at: 5000,
+      trigger: 'manual',
+      ok: true,
+      durationMs: 100,
+    })
+    assert.deepEqual(health.providers, {
+      embedding: { configured: false },
+      rerank: { configured: false },
+      extraction: { configured: true },
+    })
+  } finally {
+    fixture.db.close()
+  }
+
+  const configuredDir = makeDataDir()
+  const configured = makeFixture({
+    dir: configuredDir,
+    config: Config({
+      dataDir: configuredDir,
+      embedding: { enabled: true, baseURL: 'https://example.invalid/v1', model: 'embed-1' },
+      rerank: { enabled: true, baseURL: 'https://example.invalid/rerank', protocol: 'tei' },
+      extraction: { enabled: true, provider: 'fake', model: 'extract-1' },
+    }),
+  })
+  try {
+    assert.deepEqual((await configured.remote.health()).providers, {
+      embedding: { configured: true },
+      rerank: { configured: true },
+      extraction: { configured: true },
+    })
+  } finally {
+    configured.db.close()
+  }
+})
+
+test('apply mounts the memory remote over the shared vault runtime and a real database', async () => {
+  const dir = makeDataDir()
+  const tools = new Map<string, { name: string; execute(args: unknown, exec: unknown): Promise<unknown> }>()
+  let unlocked = true
+  const runtime: VaultRuntime = {
+    cfg: { maxEntryBytes: 65536 },
+    dataDir: dir,
+    isUnlocked: () => unlocked,
+    lock: () => {
+      unlocked = false
+    },
+    sealEntry: (secret: string, _aad: Buffer) => ({
+      ciphertext: Buffer.from(`sealed:${secret}`, 'utf8'),
+      nonce: Buffer.alloc(12, 1),
+      tag: Buffer.alloc(16, 2),
+    }),
+    openEntry: (blob: { ciphertext: Buffer }) =>
+      Buffer.from(blob.ciphertext).toString('utf8').slice('sealed:'.length),
+    fingerprint: (secret: string) => createHash('sha256').update(secret).digest('hex'),
+  }
+  const ctx = new Context()
+  ctx.provide('tools', {
+    register(tool: { name: string; execute(args: unknown, exec: unknown): Promise<unknown> }) {
+      tools.set(tool.name, tool)
+      return () => tools.delete(tool.name)
+    },
+  })
+  ctx.provide('systemPrompt', { section: () => () => {} })
+  const fiber = ctx.plugin({
+    apply: (child: Context) =>
+      apply(
+        child,
+        Config({
+          dataDir: dir,
+          dream: { enabled: false },
+          extraction: { enabled: false },
+          project: { enabled: false },
+          vault: { autoCapture: false, keyProtector: 'passphrase' },
+        }),
+        { vaultRuntime: runtime },
+      ),
+  })
+  try {
+    await fiber
+    const remote = (ctx as unknown as { get(name: string): unknown }).get('memory') as
+      | MemoryRemote
+      | undefined
+    assert.ok(remote, 'apply registered the memory remote service')
+
+    const status = await remote.vaultStatus()
+    assert.equal(status.enabled, true)
+    assert.equal(status.initialized, false)
+    assert.equal(status.unlocked, true, 'the injected runtime is the session runtime')
+
+    // The vault tool and the Remote entry path share that same runtime.
+    const addTool = tools.get('vault_add')
+    assert.ok(addTool, 'vault_add is registered')
+    await addTool.execute({ label: 'tool token', secret: 'sk-live-tool' }, {})
+    assert.equal((await remote.vaultList()).items[0]!.name, 'tool token')
+    await remote.vaultAdd({ label: 'ui token', secret: 'sk-live-ui' })
+    assert.equal((await remote.vaultList()).items.length, 2)
+
+    // Memories saved through the registered tool are visible to the tier board.
+    const saveTool = tools.get('memory_save')
+    assert.ok(saveTool, 'memory_save is registered')
+    await saveTool.execute(
+      { scope: 'user', kind: 'fact', l0: 'Wired fact', l1: 'Visible through the remote board' },
+      {},
+    )
+    const board = await remote.tierBoard({})
+    assert.equal(board.counts.l2, 1)
+    assert.equal(board.columns.l2[0]!.l0, 'Wired fact')
+
+    // A disabled dream schedule is reported in-band instead of running.
+    assert.deepEqual(await remote.dreamRun({}), { ok: false, error: 'dream-disabled' })
+
+    // Locking the shared runtime is visible to the remote entry operations too.
+    assert.deepEqual(await remote.vaultLock(), { ok: true })
+    await assert.rejects(
+      () => remote.vaultAdd({ label: 'x', secret: 'y' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'vault-locked',
+    )
+    const health = await remote.health()
+    assert.equal(health.counts.memories, 1)
+    assert.equal(health.vault.entryCount, 2)
+    assert.deepEqual(health.providers, {
+      embedding: { configured: false },
+      rerank: { configured: false },
+      extraction: { configured: false },
+    })
+  } finally {
+    await fiber.dispose()
+  }
+})
+
+/** Load the generated page chunk with a recording `createElement`. */
+async function loadPagesWithRecorder(): Promise<{
+  shared: Record<string, any>
+  tiers: Record<string, any>
+  vault: Record<string, any>
+  dream: Record<string, any>
+  memories: Record<string, any>
+}> {
+  const root = fileURLToPath(new URL('../../', import.meta.url))
+  const registrations: LoadedClientModule[] = []
+  ;(globalThis as unknown as Record<string, unknown>).window = {
+    __ModuleLoader__: {
+      load(registration: LoadedClientModule) {
+        registrations.push(registration)
+      },
+    },
+  }
+  try {
+    const chunkUrl = pathToFileURL(join(root, 'client', 'client.pages.js'))
+    await import(`${chunkUrl.href}?probe=pages-${Date.now()}`)
+    const registration = registrations[0]
+    if (registration === undefined) throw new Error('no chunk registration was captured')
+    const createElement = (
+      type: unknown,
+      props: Record<string, any> | null,
+      ...children: unknown[]
+    ): RecordedElement => ({ type, props: props ?? {}, children })
+    return registration.factory((specifier: unknown) => {
+      if (specifier === 'react') return { createElement }
+      throw new Error(`unexpected chunk require ${String(specifier)}`)
+    }) as never
+  } finally {
+    delete (globalThis as unknown as Record<string, unknown>).window
+  }
+}
+
+test('shared tabs expose the tablist contract and keyboard navigation', async () => {
+  const pages = await loadPagesWithRecorder()
+  const changed: string[] = []
+  let prevented = 0
+  const t = (key: string): string => key
+  const tabs = [
+    { key: 'memories', labelKey: 'tabMemories' },
+    { key: 'tiers', labelKey: 'tabTiers' },
+    { key: 'vault', labelKey: 'tabVault' },
+    { key: 'dream', labelKey: 'tabDream' },
+  ]
+  const bar = pages.shared.Tabs({
+    t,
+    tabs,
+    active: 'tiers',
+    onChange: (key: string) => changed.push(key),
+    idPrefix: 'memory',
+  }) as RecordedElement
+  assert.equal(bar.type, 'div')
+  assert.equal(bar.props.role, 'tablist')
+  assert.equal(bar.props['aria-label'], 'tabsLabel')
+  const buttons = bar.children as RecordedElement[]
+  assert.equal(buttons.length, 4)
+  const active = buttons[1]!
+  assert.equal(active.props.role, 'tab')
+  assert.equal(active.props['aria-selected'], true)
+  assert.equal(active.props['aria-controls'], 'memory-panel-tiers')
+  assert.equal(active.props.tabIndex, 0)
+  assert.equal(buttons[0]!.props.tabIndex, -1)
+  assert.equal(active.children[0], 'tabTiers')
+
+  const press = (key: string): void => {
+    bar.props.onKeyDown({ key, preventDefault: () => (prevented += 1) })
+  }
+  press('ArrowRight')
+  press('ArrowLeft')
+  press('Home')
+  press('End')
+  press('Tab')
+  press('a')
+  assert.deepEqual(changed, ['vault', 'memories', 'memories', 'dream'])
+  assert.equal(prevented, 4)
+
+  buttons[3]!.props.onClick()
+  assert.deepEqual(changed, ['vault', 'memories', 'memories', 'dream', 'dream'])
+})
+
+test('advanced pages expose localization and formatting helpers', async () => {
+  const pages = await loadPagesWithRecorder()
+  const reasons: Record<string, string> = {
+    promote: 'tierReasonPromote',
+    demote: 'tierReasonDemote',
+    'l1-idle': 'tierReasonL1Idle',
+    'l2-idle': 'tierReasonL2Idle',
+    revive: 'tierReasonRevive',
+    forget: 'tierReasonForget',
+    pin: 'tierReasonPin',
+    unpin: 'tierReasonUnpin',
+  }
+  for (const [reason, key] of Object.entries(reasons)) {
+    assert.equal(pages.tiers.reasonKey(reason), key)
+  }
+  assert.equal(pages.tiers.reasonKey('unknown-action'), null)
+
+  const vaultErrors: Record<string, string> = {
+    'vault-wrong-passphrase': 'vaultErrorWrongPassphrase',
+    'vault-device-mismatch': 'vaultErrorDeviceMismatch',
+    'vault-disabled': 'vaultErrorDisabled',
+    'vault-not-initialized': 'vaultErrorNotInitialized',
+    'vault-protector-failed': 'vaultErrorProtectorFailed',
+    'vault-locked': 'vaultErrorLocked',
+    'vault-not-found': 'vaultErrorNotFound',
+  }
+  for (const [code, key] of Object.entries(vaultErrors)) {
+    assert.equal(pages.vault.vaultErrorKey(code), key)
+  }
+  assert.equal(pages.vault.vaultErrorKey('something-else'), null)
+
+  assert.equal(pages.dream.formatBytes(0), '0 B')
+  assert.equal(pages.dream.formatBytes(999), '999 B')
+  assert.equal(pages.dream.formatBytes(1536), '1.5 KB')
+  assert.equal(pages.dream.formatBytes(1024 * 1024), '1.0 MB')
+  assert.equal(pages.dream.formatBytes(Number.NaN), '—')
 })

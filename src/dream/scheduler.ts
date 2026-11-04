@@ -112,6 +112,8 @@ export interface DreamScheduler {
   checkIdle(): Promise<boolean>
   /** Run a dream immediately and report its result. */
   runNow(): Promise<DreamStats | null>
+  /** Whether a run is in flight; the UI uses it to report a busy manual run. */
+  isRunning(): boolean
 }
 
 /**
@@ -355,6 +357,10 @@ export function createDreamScheduler(deps: DreamSchedulerDeps): DreamScheduler {
     },
 
     checkIdle,
+
+    isRunning(): boolean {
+      return running
+    },
 
     async runNow(): Promise<DreamStats | null> {
       return execute('manual')

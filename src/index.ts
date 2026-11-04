@@ -59,14 +59,19 @@ import {
 } from './store/memories.ts'
 import { countVaultEntries } from './store/vault.ts'
 import { registerMemoryTools, type VaultToolsOptions } from './tools.ts'
-import { createMemoryRemote, type VaultStatusView } from './remote.ts'
+import { createMemoryRemote, type VaultSession, type VaultStatusView } from './remote.ts'
 import { applyRevivals } from './tiers.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets, replaceSecrets, scanSecrets, type AutoCaptureHook } from './util/redact.ts'
 import { nowMs } from './util/time.ts'
 import type { ScryptParams } from './vault/crypto.ts'
-import { createVault, VAULT_KEY_FILE, type Vault, type VaultConfig } from './vault/keyguard.ts'
-import { createAutoCapture, type VaultApproval, type VaultRuntime } from './vault/use.ts'
+import { createVault, VAULT_KEY_FILE, VaultError, type Vault, type VaultConfig } from './vault/keyguard.ts'
+import {
+  createAutoCapture,
+  fingerprintVaultSecret,
+  type VaultApproval,
+  type VaultRuntime,
+} from './vault/use.ts'
 
 /** Plugin name shown by the Harness. */
 export const name = 'dsh-memory-pro'
@@ -1261,18 +1266,47 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     }
   }
 
-  // Host Remote surface of the client UI (T16): the `memory` namespace backs the
-  // settings page and the memory browser. Structural test contexts implement only
-  // the services a test uses and have no Cordis service registry, so the service
-  // is mounted only where a real context can register it.
-  const serviceHost = ctx as unknown as { reflect?: { provide?: unknown } }
-  if (typeof serviceHost.reflect?.provide === 'function') {
-    ctx.effect(() => {
-      createMemoryRemote(ctx, { db, config, vaultStatus })
-      // The service registration belongs to this plugin fiber; Cordis removes it
-      // when the fiber unloads. The effect states (and owns) that lifetime.
-      return () => {}
-    }, 'dsh-memory-pro: memory remote')
+  /**
+   * The one vault session every path shares (T17).
+   *
+   * The Remote's unlock/lock calls, the `vault_*` tools and automatic capture
+   * all delegate to the same `vaultRuntime` (the lazily created keyguard in
+   * production, or an injected test runtime), so unlocking from the UI makes
+   * capture work and locking it takes the tools back to locked. A wrapper over
+   * an injected runtime has no key material of its own and never initializes a
+   * second vault.
+   */
+  const vaultSession: VaultSession = {
+    status: vaultStatus,
+    isUnlocked: () => vaultRuntime.isUnlocked(),
+    async initialize(passphrase: string): Promise<void> {
+      if (!vaultEnabled) throw new VaultError('not-initialized', 'the vault is disabled')
+      if (deps.vaultRuntime !== undefined) {
+        throw new VaultError(
+          'not-initialized',
+          'the injected vault runtime owns its own key lifecycle',
+        )
+      }
+      await keyguard().initialize(passphrase)
+    },
+    async unlock(passphrase: string): Promise<void> {
+      if (!vaultEnabled) throw new VaultError('not-initialized', 'the vault is disabled')
+      if (deps.vaultRuntime !== undefined) {
+        if (!deps.vaultRuntime.isUnlocked()) {
+          throw new VaultError('not-initialized', 'the injected vault runtime is locked')
+        }
+        return
+      }
+      await keyguard().unlock(passphrase)
+    },
+    lock(): void {
+      if (deps.vaultRuntime !== undefined) deps.vaultRuntime.lock()
+      else keyguardVault?.lock()
+    },
+    sealEntry: (secret, aad) => vaultRuntime.sealEntry(secret, aad),
+    openEntry: (blob, aad) => vaultRuntime.openEntry(blob, aad),
+    fingerprint: (secret: string): string | null =>
+      fingerprintVaultSecret(vaultRuntime, secret),
   }
 
   // Project knowledge index (T13, design §10/§19.1-7). Root registration,
@@ -1549,6 +1583,33 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   })
   ctx.effect(() => () => dreamScheduler.stop(), 'dsh-memory-pro: stop the dream scheduler')
   if (config.dream.enabled && dreamTimer !== undefined) dreamScheduler.start()
+
+  // Host Remote surface of the client UI (T16/T17): the `memory` namespace backs
+  // the settings, memory browser, tier board, vault and dream pages. Structural
+  // test contexts implement only the services a test uses and have no Cordis
+  // service registry, so the service is mounted only where a real context can
+  // register it. It is mounted after the scheduler exists so `dreamRun` always
+  // reaches the live controller, and it receives the one vault session above so
+  // the UI and automatic capture share the same unlocked runtime.
+  const serviceHost = ctx as unknown as { reflect?: { provide?: unknown } }
+  if (typeof serviceHost.reflect?.provide === 'function') {
+    ctx.effect(() => {
+      createMemoryRemote(ctx, {
+        db,
+        config,
+        vaultStatus,
+        vaultSession,
+        scheduler: {
+          runNow: () => dreamScheduler.runNow(),
+          isRunning: () => dreamScheduler.isRunning(),
+        },
+      })
+      // The service registration belongs to this plugin fiber; Cordis removes it
+      // when the fiber unloads. The effect states (and owns) that lifetime.
+      return () => {}
+    }, 'dsh-memory-pro: memory remote')
+  }
+
   // Any agent step is activity: it postpones the idle trigger. This is a
   // waterfall listener, so it reports the activity and delegates the step.
   ctx.effect(

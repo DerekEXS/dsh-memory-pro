@@ -234,6 +234,76 @@ const styles = {
   },
   pagination: { display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'flex-end' },
   scrollList: { display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 200, overflowY: 'auto' },
+  tabs: {
+    display: 'flex',
+    alignItems: 'flex-end',
+    gap: 2,
+    flexWrap: 'wrap',
+    padding: 'calc(14px + var(--dsh-frame-top-clearance, 0px)) 24px 0',
+    borderBottom: '0.5px solid var(--dsw-alias-border-l1)',
+  },
+  tab: {
+    padding: '7px 12px',
+    marginBottom: -1,
+    border: 'none',
+    borderBottom: '2px solid transparent',
+    background: 'transparent',
+    color: 'var(--dsw-alias-label-secondary)',
+    fontFamily: 'inherit',
+    fontSize: 13,
+    cursor: 'pointer',
+  },
+  tabActive: {
+    color: 'var(--dsw-alias-label-primary)',
+    borderBottomColor: 'var(--dsw-alias-label-primary)',
+    fontWeight: 600,
+  },
+  columns: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+    gap: 14,
+    alignItems: 'start',
+  },
+  column: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 8,
+    padding: 12,
+    border: '0.5px solid var(--dsw-alias-settings-card-stroke)',
+    borderRadius: 'var(--dsw-radius-md)',
+    background: 'var(--dsw-alias-settings-card-fill)',
+  },
+  columnHead: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 },
+  columnTitle: { margin: 0, fontSize: 13.5, fontWeight: 600 },
+  card: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+    padding: '8px 10px',
+    border: '0.5px solid var(--dsw-alias-border-l1)',
+    borderRadius: 'var(--dsw-radius-xs)',
+    background: 'var(--dsw-alias-bg-layer-1)',
+  },
+  cardTitle: { fontSize: 12.5, wordBreak: 'break-word', color: 'var(--dsw-alias-label-primary)' },
+  cardMeta: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: 8,
+    fontSize: 11.5,
+    color: 'var(--dsw-alias-label-tertiary)',
+  },
+  rowActions: { display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 2 },
+  smallButton: {
+    padding: '2px 8px',
+    borderRadius: 'var(--dsw-radius-xs)',
+    border: '0.5px solid var(--dsw-alias-border-l2)',
+    background: 'var(--dsw-alias-bg-layer-2)',
+    color: 'var(--dsw-alias-label-primary)',
+    fontSize: 11.5,
+    cursor: 'pointer',
+    fontFamily: 'inherit',
+  },
+  mono: { fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace', fontSize: 11.5 },
   toast: {
     position: 'fixed',
     left: '50%',
@@ -425,6 +495,27 @@ function Button(props) {
   )
 }
 
+/** Compact inline action button used inside cards and table rows. */
+function SmallButton(props) {
+  const style = Object.assign(
+    {},
+    styles.smallButton,
+    props.variant === 'danger' ? styles.buttonDanger : null,
+    props.disabled === true ? { opacity: 0.55, cursor: 'default' } : null,
+  )
+  return h(
+    'button',
+    {
+      type: 'button',
+      style,
+      disabled: props.disabled === true,
+      title: props.title,
+      onClick: props.disabled === true ? undefined : props.onClick,
+    },
+    props.label,
+  )
+}
+
 /** Labeled form control. */
 function Field(props) {
   return h(
@@ -493,6 +584,66 @@ function Checkbox(props) {
       onChange: (event) => props.onChange(event.target.checked),
     }),
     h('span', null, props.label),
+  )
+}
+
+/**
+ * Controlled tab bar (`tabs` = `[{ key, labelKey }]`).
+ *
+ * The parent owns the active tab. Roving `tabIndex` keeps one stop in the tab
+ * order; ArrowLeft/ArrowRight/Home/End select a sibling, which is the WAI-ARIA
+ * tab pattern. The panel the parent renders next to this bar carries
+ * `role="tabpanel"` with `id={`${idPrefix}-panel-${active}`}`.
+ */
+function Tabs(props) {
+  const tabs = props.tabs || []
+  const prefix = props.idPrefix || 'tab'
+  const onChange = props.onChange
+  const current = Math.max(0, tabs.findIndex((tab) => tab.key === props.active))
+  const select = (index) => {
+    const tab = tabs[index]
+    if (tab === undefined) return
+    onChange(tab.key)
+    if (typeof document !== 'undefined' && document !== null) {
+      const node = document.getElementById(`${prefix}-tab-${tab.key}`)
+      if (node !== null && typeof node.focus === 'function') node.focus()
+    }
+  }
+  const onKeyDown = (event) => {
+    if (tabs.length === 0) return
+    let next = null
+    if (event.key === 'ArrowRight') next = (current + 1) % tabs.length
+    else if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = tabs.length - 1
+    if (next === null) return
+    event.preventDefault()
+    select(next)
+  }
+  return h(
+    'div',
+    { style: styles.tabs, role: 'tablist', 'aria-label': props.t('tabsLabel'), onKeyDown },
+    ...tabs.map((tab) =>
+      h(
+        'button',
+        {
+          key: tab.key,
+          type: 'button',
+          role: 'tab',
+          id: `${prefix}-tab-${tab.key}`,
+          'aria-selected': tab.key === props.active,
+          'aria-controls': `${prefix}-panel-${tab.key}`,
+          tabIndex: tab.key === props.active ? 0 : -1,
+          style: Object.assign(
+            {},
+            styles.tab,
+            tab.key === props.active ? styles.tabActive : null,
+          ),
+          onClick: () => select(tabs.indexOf(tab)),
+        },
+        props.t(tab.labelKey),
+      ),
+    ),
   )
 }
 
@@ -728,11 +879,13 @@ module.exports = {
   Loading,
   Toast,
   Button,
+  SmallButton,
   Field,
   TextInput,
   NumberInput,
   Select,
   Checkbox,
+  Tabs,
   Badge,
   Section,
   KeyValues,

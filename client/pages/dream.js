@@ -1,0 +1,301 @@
+/**
+ * Dream/health page: store health, provider configuration, the last run and the
+ * run history, plus a manual "run dream now" button.
+ *
+ * `health` is the read-only aggregate (database/WAL size, counts, vault state,
+ * provider configuration); `dreamHistory` lists stored runs with bounded stats
+ * and error text. `dreamRun` reports busy/disabled/failure in-band, so those are
+ * shown as a toast rather than a thrown error.
+ *
+ * The page is a page module wrapped into the package-local `client.pages.js`
+ * chunk by `client/build-pages.mjs`; see `client/pages/shared.js` for the loader
+ * contract.
+ */
+const React = require('react')
+const {
+  h,
+  styles,
+  formatTime,
+  formatCount,
+  callRemote,
+  useRemoteCall,
+  ErrorBox,
+  Loading,
+  Toast,
+  Button,
+  Badge,
+  Section,
+  KeyValues,
+  DataTable,
+} = require('./shared.js')
+
+/** Locale key of each dream trigger label. */
+const TRIGGER_LABEL = {
+  manual: 'dreamTriggerManual',
+  daily: 'dreamTriggerDaily',
+  idle: 'dreamTriggerIdle',
+}
+
+/** Format a byte count with binary units; unknown values read as an em dash. */
+function formatBytes(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '—'
+  if (value < 1024) return `${Math.round(value)} B`
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
+  if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`
+  return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+/** Localized trigger label with a raw fallback. */
+function triggerLabel(t, trigger) {
+  const key = TRIGGER_LABEL[trigger]
+  return key === undefined ? trigger : t(key)
+}
+
+/** Localized duration; `null` (an unfinished run) reads as an em dash. */
+function formatDuration(t, value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return t('none')
+  return `${formatCount(Math.round(value))} ${t('milliseconds')}`
+}
+
+/** One-line summary of a stored dream run's stats. */
+function statsText(t, stats) {
+  if (stats === null || typeof stats !== 'object') return t('none')
+  const parts = [
+    `${t('dreamStatTierChanges')}: ${formatCount(stats.tierChanges)}`,
+    `${t('dreamStatForgotten')}: ${formatCount(stats.forgotten)}`,
+    `${t('dreamStatHitsPruned')}: ${formatCount(stats.hitsPruned)}`,
+    stats.vacuumed === true ? t('dreamStatVacuumed') : t('dreamStatNotVacuumed'),
+  ]
+  if (stats.semantic !== null && typeof stats.semantic === 'object') {
+    parts.push(
+      `${t('dreamStatSemantic')}: ${formatCount(stats.semantic.merges)}/${formatCount(
+        stats.semantic.superseded,
+      )}/${formatCount(stats.semantic.summarized)}`,
+    )
+  }
+  return parts.join(' · ')
+}
+
+/** Field row of one provider configuration flag. */
+function providerText(t, provider) {
+  return provider.configured === true ? t('configured') : t('notConfigured')
+}
+
+/**
+ * Dream and health page component rendered inside the memory tab shell.
+ */
+function DreamPage(props) {
+  const t = props.t
+  const remote = props.remote
+  const ready = props.ready
+  const [runBusy, setRunBusy] = React.useState(false)
+  const [actionError, setActionError] = React.useState(null)
+  const [toast, setToast] = React.useState(null)
+
+  const healthCall = React.useCallback(
+    () => callRemote(remote, ready, 'health', [], t),
+    [remote, ready, t],
+  )
+  const health = useRemoteCall(healthCall, [])
+  const historyCall = React.useCallback(
+    () => callRemote(remote, ready, 'dreamHistory', [{ limit: 20 }], t),
+    [remote, ready, t],
+  )
+  const history = useRemoteCall(historyCall, [])
+  const refresh = () => {
+    health.reload()
+    history.reload()
+  }
+
+  React.useEffect(() => {
+    if (toast === null) return undefined
+    const timer = setTimeout(() => setToast(null), 3200)
+    return () => clearTimeout(timer)
+  }, [toast])
+
+  const runDream = async () => {
+    setRunBusy(true)
+    setActionError(null)
+    try {
+      const outcome = await callRemote(remote, ready, 'dreamRun', [{ trigger: 'manual' }], t)
+      if (outcome !== null && typeof outcome === 'object' && outcome.ok === true) {
+        setToast(t('dreamRunDone'))
+        refresh()
+      } else if (outcome !== null && typeof outcome === 'object' && outcome.busy === true) {
+        setToast(t('dreamRunBusy'))
+      } else {
+        setToast(t('dreamRunFailed'))
+      }
+    } catch (failure) {
+      setActionError(failure)
+    } finally {
+      setRunBusy(false)
+    }
+  }
+
+  const columns = [
+    {
+      key: 'trigger',
+      label: t('dreamColTrigger'),
+      render: (row) => triggerLabel(t, row.trigger),
+    },
+    {
+      key: 'startedAt',
+      label: t('dreamColStarted'),
+      render: (row) => formatTime(row.startedAt, t('none')),
+    },
+    {
+      key: 'durationMs',
+      label: t('dreamColDuration'),
+      render: (row) => formatDuration(t, row.durationMs),
+    },
+    {
+      key: 'ok',
+      label: t('dreamColStatus'),
+      render: (row) =>
+        row.ok
+          ? h(Badge, { tone: 'on' }, t('yes'))
+          : h(Badge, { tone: 'warn' }, t('no')),
+    },
+    {
+      key: 'stats',
+      label: t('dreamColStats'),
+      render: (row) => statsText(t, row.stats),
+    },
+    {
+      key: 'errors',
+      label: t('dreamColErrors'),
+      render: (row) => (row.errors === null ? t('none') : row.errors),
+    },
+  ]
+
+  const healthView = health.data
+  const healthEntries =
+    healthView === undefined
+      ? []
+      : [
+          {
+            key: 'dbBytes',
+            label: t('healthDbBytes'),
+            value: formatBytes(healthView.dbBytes),
+          },
+          {
+            key: 'walBytes',
+            label: t('healthWalBytes'),
+            value: formatBytes(healthView.walBytes),
+          },
+          {
+            key: 'memories',
+            label: t('healthMemories'),
+            value: formatCount(healthView.counts.memories),
+          },
+          {
+            key: 'byTier',
+            label: t('healthByTier'),
+            value: [
+              `${t('tierL1')} ${formatCount(healthView.counts.byTier[1])}`,
+              `${t('tierL2')} ${formatCount(healthView.counts.byTier[2])}`,
+              `${t('tierL3')} ${formatCount(healthView.counts.byTier[3])}`,
+            ].join(' · '),
+          },
+          {
+            key: 'byStatus',
+            label: t('healthByStatus'),
+            value: [
+              `${t('statusActive')} ${formatCount(healthView.counts.byStatus.active)}`,
+              `${t('statusArchived')} ${formatCount(healthView.counts.byStatus.archived)}`,
+            ].join(' · '),
+          },
+          {
+            key: 'projectIndex',
+            label: t('healthProjectIndex'),
+            value: formatCount(healthView.counts.projectIndex),
+          },
+          {
+            key: 'vault',
+            label: t('healthVault'),
+            value:
+              healthView.vault.enabled === false
+                ? t('vaultDisabled')
+                : `${healthView.vault.unlocked ? t('vaultUnlocked') : t('vaultLocked')} · ${t(
+                    'vaultEntryCount',
+                  )}: ${formatCount(healthView.vault.entryCount)}`,
+          },
+          {
+            key: 'embedding',
+            label: t('healthProviderEmbedding'),
+            value: providerText(t, healthView.providers.embedding),
+          },
+          {
+            key: 'rerank',
+            label: t('healthProviderRerank'),
+            value: providerText(t, healthView.providers.rerank),
+          },
+          {
+            key: 'extraction',
+            label: t('healthProviderExtraction'),
+            value: providerText(t, healthView.providers.extraction),
+          },
+          {
+            key: 'lastRun',
+            label: t('dreamLastRun'),
+            value:
+              healthView.dream.lastRun === null
+                ? t('none')
+                : `${formatTime(healthView.dream.lastRun.at, t('none'))} · ${triggerLabel(
+                    t,
+                    healthView.dream.lastRun.trigger,
+                  )} · ${healthView.dream.lastRun.ok ? t('yes') : t('no')} · ${formatDuration(
+                    t,
+                    healthView.dream.lastRun.durationMs,
+                  )}`,
+          },
+        ]
+
+  return h(
+    'div',
+    { style: styles.page },
+    h('h1', { style: styles.pageTitle }, t('dreamPageTitle')),
+    h('p', { style: styles.pageLead }, t('dreamPageIntro')),
+
+    actionError === null ? null : h(ErrorBox, { t, error: actionError }),
+
+    health.error !== undefined
+      ? h(ErrorBox, { t, error: health.error, onRetry: health.reload })
+      : health.loading || healthView === undefined
+        ? h(Loading, { t })
+        : h(
+            Section,
+            { title: t('healthTitle'), hint: t('healthHint') },
+            h('div', { style: styles.grid }, h(KeyValues, { entries: healthEntries })),
+          ),
+
+    h(
+      Section,
+      {
+        title: t('dreamHistoryTitle'),
+        hint: t('dreamHistoryHint'),
+        actions: h(Button, {
+          label: runBusy ? t('dreamRunning') : t('dreamRunNow'),
+          variant: 'primary',
+          disabled: runBusy,
+          onClick: runDream,
+        }),
+      },
+      history.error !== undefined
+        ? h(ErrorBox, { t, error: history.error, onRetry: history.reload })
+        : history.loading
+          ? h(Loading, { t })
+          : h(DataTable, {
+              columns,
+              rows: history.data === undefined ? [] : history.data.items,
+              rowKey: (row) => String(row.id),
+              emptyLabel: t('noDreamRuns'),
+            }),
+    ),
+
+    h(Toast, { text: toast }),
+  )
+}
+
+module.exports = { DreamPage, formatBytes }

@@ -249,6 +249,76 @@ window.__ModuleLoader__.load({
           },
           pagination: { display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'flex-end' },
           scrollList: { display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 200, overflowY: 'auto' },
+          tabs: {
+            display: 'flex',
+            alignItems: 'flex-end',
+            gap: 2,
+            flexWrap: 'wrap',
+            padding: 'calc(14px + var(--dsh-frame-top-clearance, 0px)) 24px 0',
+            borderBottom: '0.5px solid var(--dsw-alias-border-l1)',
+          },
+          tab: {
+            padding: '7px 12px',
+            marginBottom: -1,
+            border: 'none',
+            borderBottom: '2px solid transparent',
+            background: 'transparent',
+            color: 'var(--dsw-alias-label-secondary)',
+            fontFamily: 'inherit',
+            fontSize: 13,
+            cursor: 'pointer',
+          },
+          tabActive: {
+            color: 'var(--dsw-alias-label-primary)',
+            borderBottomColor: 'var(--dsw-alias-label-primary)',
+            fontWeight: 600,
+          },
+          columns: {
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+            gap: 14,
+            alignItems: 'start',
+          },
+          column: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            padding: 12,
+            border: '0.5px solid var(--dsw-alias-settings-card-stroke)',
+            borderRadius: 'var(--dsw-radius-md)',
+            background: 'var(--dsw-alias-settings-card-fill)',
+          },
+          columnHead: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 },
+          columnTitle: { margin: 0, fontSize: 13.5, fontWeight: 600 },
+          card: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+            padding: '8px 10px',
+            border: '0.5px solid var(--dsw-alias-border-l1)',
+            borderRadius: 'var(--dsw-radius-xs)',
+            background: 'var(--dsw-alias-bg-layer-1)',
+          },
+          cardTitle: { fontSize: 12.5, wordBreak: 'break-word', color: 'var(--dsw-alias-label-primary)' },
+          cardMeta: {
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 8,
+            fontSize: 11.5,
+            color: 'var(--dsw-alias-label-tertiary)',
+          },
+          rowActions: { display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 2 },
+          smallButton: {
+            padding: '2px 8px',
+            borderRadius: 'var(--dsw-radius-xs)',
+            border: '0.5px solid var(--dsw-alias-border-l2)',
+            background: 'var(--dsw-alias-bg-layer-2)',
+            color: 'var(--dsw-alias-label-primary)',
+            fontSize: 11.5,
+            cursor: 'pointer',
+            fontFamily: 'inherit',
+          },
+          mono: { fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace', fontSize: 11.5 },
           toast: {
             position: 'fixed',
             left: '50%',
@@ -440,6 +510,27 @@ window.__ModuleLoader__.load({
           )
         }
 
+        /** Compact inline action button used inside cards and table rows. */
+        function SmallButton(props) {
+          const style = Object.assign(
+            {},
+            styles.smallButton,
+            props.variant === 'danger' ? styles.buttonDanger : null,
+            props.disabled === true ? { opacity: 0.55, cursor: 'default' } : null,
+          )
+          return h(
+            'button',
+            {
+              type: 'button',
+              style,
+              disabled: props.disabled === true,
+              title: props.title,
+              onClick: props.disabled === true ? undefined : props.onClick,
+            },
+            props.label,
+          )
+        }
+
         /** Labeled form control. */
         function Field(props) {
           return h(
@@ -508,6 +599,66 @@ window.__ModuleLoader__.load({
               onChange: (event) => props.onChange(event.target.checked),
             }),
             h('span', null, props.label),
+          )
+        }
+
+        /**
+         * Controlled tab bar (`tabs` = `[{ key, labelKey }]`).
+         *
+         * The parent owns the active tab. Roving `tabIndex` keeps one stop in the tab
+         * order; ArrowLeft/ArrowRight/Home/End select a sibling, which is the WAI-ARIA
+         * tab pattern. The panel the parent renders next to this bar carries
+         * `role="tabpanel"` with `id={`${idPrefix}-panel-${active}`}`.
+         */
+        function Tabs(props) {
+          const tabs = props.tabs || []
+          const prefix = props.idPrefix || 'tab'
+          const onChange = props.onChange
+          const current = Math.max(0, tabs.findIndex((tab) => tab.key === props.active))
+          const select = (index) => {
+            const tab = tabs[index]
+            if (tab === undefined) return
+            onChange(tab.key)
+            if (typeof document !== 'undefined' && document !== null) {
+              const node = document.getElementById(`${prefix}-tab-${tab.key}`)
+              if (node !== null && typeof node.focus === 'function') node.focus()
+            }
+          }
+          const onKeyDown = (event) => {
+            if (tabs.length === 0) return
+            let next = null
+            if (event.key === 'ArrowRight') next = (current + 1) % tabs.length
+            else if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length
+            else if (event.key === 'Home') next = 0
+            else if (event.key === 'End') next = tabs.length - 1
+            if (next === null) return
+            event.preventDefault()
+            select(next)
+          }
+          return h(
+            'div',
+            { style: styles.tabs, role: 'tablist', 'aria-label': props.t('tabsLabel'), onKeyDown },
+            ...tabs.map((tab) =>
+              h(
+                'button',
+                {
+                  key: tab.key,
+                  type: 'button',
+                  role: 'tab',
+                  id: `${prefix}-tab-${tab.key}`,
+                  'aria-selected': tab.key === props.active,
+                  'aria-controls': `${prefix}-panel-${tab.key}`,
+                  tabIndex: tab.key === props.active ? 0 : -1,
+                  style: Object.assign(
+                    {},
+                    styles.tab,
+                    tab.key === props.active ? styles.tabActive : null,
+                  ),
+                  onClick: () => select(tabs.indexOf(tab)),
+                },
+                props.t(tab.labelKey),
+              ),
+            ),
           )
         }
 
@@ -743,11 +894,13 @@ window.__ModuleLoader__.load({
           Loading,
           Toast,
           Button,
+          SmallButton,
           Field,
           TextInput,
           NumberInput,
           Select,
           Checkbox,
+          Tabs,
           Badge,
           Section,
           KeyValues,
@@ -1603,7 +1756,7 @@ window.__ModuleLoader__.load({
 
           return h(
             'div',
-            { style: styles.mainPage },
+            { style: props.embedded === true ? styles.page : styles.mainPage },
             h('h1', { style: styles.pageTitle }, t('memoriesTitle')),
             h('p', { style: styles.pageLead }, t('listIntro')),
 
@@ -1771,6 +1924,1126 @@ window.__ModuleLoader__.load({
       return module.exports
     })()
 
+    // client/pages/tiers.js
+    modules["tiers"] = (function () {
+      const module = { exports: {} }
+      const localRequire = (specifier) => {
+        if (specifier === './shared.js') return modules.shared
+        return require(specifier)
+      }
+      ;(function (module, exports, require) {
+        /**
+         * Tier board page: L1/L2/L3 columns, manual promote/demote/pin and dream runs.
+         *
+         * The page reads `tierBoard` and acts through `promote`/`demote`/`pin`; every
+         * action reloads the board because the Host commits the tier change and its
+         * audit row in one transaction. "Run dream now" calls `dreamRun`, which reports
+         * a busy/disabled schedule in-band (the page does not turn that into an error).
+         *
+         * The page is a page module wrapped into the package-local `client.pages.js`
+         * chunk by `client/build-pages.mjs`; see `client/pages/shared.js` for the loader
+         * contract.
+         */
+        const React = require('react')
+        const {
+          h,
+          styles,
+          formatTime,
+          formatScore,
+          formatCount,
+          callRemote,
+          useRemoteCall,
+          ErrorBox,
+          Loading,
+          Toast,
+          Button,
+          SmallButton,
+          Select,
+          Badge,
+          DataTable,
+          Section,
+        } = require('./shared.js')
+
+        /** Locale key of each tier label. */
+        const TIER_LABEL = { 1: 'tierL1', 2: 'tierL2', 3: 'tierL3' }
+
+        /** Locale key of each audit-reason label the board can display. */
+        const REASON_LABEL = {
+          promote: 'tierReasonPromote',
+          demote: 'tierReasonDemote',
+          'l1-idle': 'tierReasonL1Idle',
+          'l2-idle': 'tierReasonL2Idle',
+          revive: 'tierReasonRevive',
+          forget: 'tierReasonForget',
+          pin: 'tierReasonPin',
+          unpin: 'tierReasonUnpin',
+        }
+
+        /**
+         * Locale key of one audited tier transition, or `null` for an unknown action.
+         *
+         * @param {string} reason Audit action name.
+         * @returns {string|null} A `memory.*` locale key.
+         */
+        function reasonKey(reason) {
+          return Object.prototype.hasOwnProperty.call(REASON_LABEL, reason)
+            ? REASON_LABEL[reason]
+            : null
+        }
+
+        /** Localized tier label. */
+        function tierLabel(t, tier) {
+          const key = TIER_LABEL[tier]
+          return key === undefined ? `L${tier}` : t(key)
+        }
+
+        /** One tier column with its counted header and per-row actions. */
+        function TierColumn(props) {
+          const t = props.t
+          const items = props.items || []
+          return h(
+            'div',
+            { style: styles.column },
+            h(
+              'div',
+              { style: styles.columnHead },
+              h('h3', { style: styles.columnTitle }, tierLabel(t, props.tier)),
+              h('span', { style: styles.muted }, formatCount(props.count)),
+            ),
+            items.length === 0
+              ? h('p', { style: styles.hint }, t('tierEmpty'))
+              : h(
+                  'div',
+                  { style: styles.scrollList },
+                  items.map((item) =>
+                    h(
+                      'div',
+                      { key: item.id, style: styles.card },
+                      h('div', { style: styles.cardTitle }, item.l0),
+                      h(
+                        'div',
+                        { style: styles.cardMeta },
+                        h('span', null, `${t('colScope')}: ${item.scope}`),
+                        h('span', null, `${t('colKind')}: ${item.kind}`),
+                        h('span', null, `${t('colImportance')}: ${formatScore(item.importance)}`),
+                        h('span', null, `${t('lastHitLabel')}: ${formatTime(item.lastHitAt, t('none'))}`),
+                        h('span', null, `${t('colUpdated')}: ${formatTime(item.updatedAt, t('none'))}`),
+                        item.pinned ? h(Badge, { tone: 'on' }, t('pinned')) : null,
+                      ),
+                      h(
+                        'div',
+                        { style: styles.rowActions },
+                        h(SmallButton, {
+                          label: t('promote'),
+                          title: item.tier === 1 ? t('tierBoundaryTop') : undefined,
+                          disabled: item.pinned || item.tier === 1 || props.busy === item.id,
+                          onClick: () => props.onAct('promote', item.id),
+                        }),
+                        h(SmallButton, {
+                          label: t('demote'),
+                          title: item.tier === 3 ? t('tierBoundaryBottom') : undefined,
+                          disabled: item.pinned || item.tier === 3 || props.busy === item.id,
+                          onClick: () => props.onAct('demote', item.id),
+                        }),
+                        h(SmallButton, {
+                          label: item.pinned ? t('unpin') : t('pin'),
+                          disabled: props.busy === item.id,
+                          onClick: () => props.onPin(item.id, item.pinned !== true),
+                        }),
+                      ),
+                    ),
+                  ),
+                ),
+          )
+        }
+
+        /**
+         * Tier board page component rendered inside the memory tab shell.
+         */
+        function TiersPage(props) {
+          const t = props.t
+          const remote = props.remote
+          const ready = props.ready
+          const [perTier, setPerTier] = React.useState(20)
+          const [busyId, setBusyId] = React.useState(null)
+          const [actionError, setActionError] = React.useState(null)
+          const [toast, setToast] = React.useState(null)
+          const [runBusy, setRunBusy] = React.useState(false)
+
+          const call = React.useCallback(
+            () => callRemote(remote, ready, 'tierBoard', [{ perTier }], t),
+            [remote, ready, t, perTier],
+          )
+          const { data, error, loading, reload } = useRemoteCall(call, [perTier])
+
+          React.useEffect(() => {
+            if (toast === null) return undefined
+            const timer = setTimeout(() => setToast(null), 3200)
+            return () => clearTimeout(timer)
+          }, [toast])
+
+          const act = async (method, id) => {
+            setBusyId(id)
+            setActionError(null)
+            try {
+              await callRemote(remote, ready, method, [{ id }], t)
+              setToast(t(method === 'promote' ? 'tierPromoted' : 'tierDemoted'))
+              reload()
+            } catch (failure) {
+              setActionError(failure)
+            } finally {
+              setBusyId(null)
+            }
+          }
+
+          const pin = async (id, pinned) => {
+            setBusyId(id)
+            setActionError(null)
+            try {
+              await callRemote(remote, ready, 'pin', [{ id, pinned }], t)
+              setToast(pinned ? t('tierPinned') : t('tierUnpinned'))
+              reload()
+            } catch (failure) {
+              setActionError(failure)
+            } finally {
+              setBusyId(null)
+            }
+          }
+
+          const runDream = async () => {
+            setRunBusy(true)
+            setActionError(null)
+            try {
+              // `dreamRun` reports busy/disabled/failure in-band; only transport and
+              // validation failures throw.
+              const outcome = await callRemote(remote, ready, 'dreamRun', [{ trigger: 'manual' }], t)
+              if (outcome !== null && typeof outcome === 'object' && outcome.ok === true) {
+                setToast(t('dreamRunDone'))
+                reload()
+              } else if (outcome !== null && typeof outcome === 'object' && outcome.busy === true) {
+                setToast(t('dreamRunBusy'))
+              } else {
+                setToast(t('dreamRunFailed'))
+              }
+            } catch (failure) {
+              setActionError(failure)
+            } finally {
+              setRunBusy(false)
+            }
+          }
+
+          const changeColumns = [
+            { key: 'at', label: t('colTime'), render: (row) => formatTime(row.at, t('none')) },
+            { key: 'l0', label: t('colMemory'), render: (row) => row.l0 || t('none') },
+            {
+              key: 'change',
+              label: t('colChange'),
+              render: (row) => (row.from === row.to ? `L${row.from}` : `L${row.from} → L${row.to}`),
+            },
+            {
+              key: 'reason',
+              label: t('colReason'),
+              render: (row) => {
+                const key = reasonKey(row.reason)
+                return key === null ? row.reason : t(key)
+              },
+            },
+          ]
+
+          const counts = data === undefined ? null : data.counts
+          const columns =
+            data === undefined
+              ? null
+              : [
+                  { tier: 1, count: counts.l1, items: data.columns.l1 },
+                  { tier: 2, count: counts.l2, items: data.columns.l2 },
+                  { tier: 3, count: counts.l3, items: data.columns.l3 },
+                ]
+
+          return h(
+            'div',
+            { style: styles.page },
+            h('h1', { style: styles.pageTitle }, t('tiersTitle')),
+            h('p', { style: styles.pageLead }, t('tiersIntro')),
+
+            h(
+              'div',
+              { style: styles.toolbar },
+              h(Select, {
+                value: String(perTier),
+                options: ['5', '10', '20', '50'].map((value) => ({
+                  value,
+                  label: `${t('perTierLabel')}: ${value}`,
+                })),
+                onChange: (value) => setPerTier(Number(value)),
+              }),
+              h(Button, { label: t('refresh'), onClick: reload }),
+              h(Button, {
+                label: runBusy ? t('dreamRunning') : t('runDreamNow'),
+                variant: 'primary',
+                disabled: runBusy,
+                onClick: runDream,
+              }),
+              h('span', { style: styles.toolbarSpacer }),
+              data === undefined
+                ? null
+                : h(
+                    'span',
+                    { style: styles.muted },
+                    `${t('tierArchived')}: ${formatCount(counts.archived)} · ${t('tierPinnedCount')}: ${formatCount(
+                      data.pinnedCount,
+                    )}`,
+                  ),
+            ),
+
+            actionError === null ? null : h(ErrorBox, { t, error: actionError }),
+
+            error !== undefined
+              ? h(ErrorBox, { t, error, onRetry: reload })
+              : loading
+                ? h(Loading, { t })
+                : h(
+                    React.Fragment,
+                    null,
+                    h(
+                      'div',
+                      { style: styles.columns },
+                      (columns || []).map((column) =>
+                        h(TierColumn, {
+                          key: column.tier,
+                          t,
+                          tier: column.tier,
+                          count: column.count,
+                          items: column.items,
+                          busy: busyId,
+                          onAct: act,
+                          onPin: pin,
+                        }),
+                      ),
+                    ),
+                    h(
+                      Section,
+                      { title: t('recentChangesTitle'), hint: t('recentChangesHint') },
+                      h(DataTable, {
+                        columns: changeColumns,
+                        rows: data === undefined ? [] : data.recentChanges,
+                        rowKey: (row) => `${row.at}-${row.id}-${row.reason}`,
+                        emptyLabel: t('noRecentChanges'),
+                      }),
+                    ),
+                  ),
+
+            h(Toast, { text: toast }),
+          )
+        }
+
+        module.exports = { TiersPage, reasonKey }
+      })(module, module.exports, localRequire)
+      return module.exports
+    })()
+
+    // client/pages/vault.js
+    modules["vault"] = (function () {
+      const module = { exports: {} }
+      const localRequire = (specifier) => {
+        if (specifier === './shared.js') return modules.shared
+        return require(specifier)
+      }
+      ;(function (module, exports, require) {
+        /**
+         * Vault page: status, first-run creation, unlock/lock, entry management and the
+         * approval/audit trail.
+         *
+         * The page never displays a secret: `vaultList`/`vaultAudit` only ever carry
+         * metadata, the add form masks its input and clears it after submit (success or
+         * failure), and errors show a localized message plus the Host code - never the
+         * value the user typed. Deleting asks for a second confirmation because it
+         * destroys the only copy of a stored secret.
+         *
+         * The page is a page module wrapped into the package-local `client.pages.js`
+         * chunk by `client/build-pages.mjs`; see `client/pages/shared.js` for the loader
+         * contract.
+         */
+        const React = require('react')
+        const {
+          h,
+          styles,
+          formatTime,
+          formatCount,
+          callRemote,
+          useRemoteCall,
+          ErrorBox,
+          Loading,
+          Toast,
+          Button,
+          SmallButton,
+          Field,
+          TextInput,
+          Badge,
+          Section,
+          DataTable,
+          jsonText,
+        } = require('./shared.js')
+
+        /** Locale key of each stable vault failure code. */
+        const VAULT_ERROR_LABEL = {
+          'vault-wrong-passphrase': 'vaultErrorWrongPassphrase',
+          'vault-device-mismatch': 'vaultErrorDeviceMismatch',
+          'vault-disabled': 'vaultErrorDisabled',
+          'vault-not-initialized': 'vaultErrorNotInitialized',
+          'vault-protector-failed': 'vaultErrorProtectorFailed',
+          'vault-locked': 'vaultErrorLocked',
+          'vault-not-found': 'vaultErrorNotFound',
+        }
+
+        /**
+         * Locale key of one stable vault failure code, or `null` when unknown.
+         *
+         * @param {string} code Host failure code.
+         * @returns {string|null} A `memory.*` locale key.
+         */
+        function vaultErrorKey(code) {
+          return Object.prototype.hasOwnProperty.call(VAULT_ERROR_LABEL, code)
+            ? VAULT_ERROR_LABEL[code]
+            : null
+        }
+
+        /**
+         * Rebuild one thrown Remote failure with localized copy while keeping its code.
+         *
+         * The code stays on the error so `ErrorBox` still renders `(code)` for support,
+         * and an unknown code falls back to the Host's own message.
+         */
+        function localizedFailure(t, error) {
+          if (!(error instanceof Error)) return error
+          const code = typeof error.code === 'string' ? error.code : undefined
+          const key = code === undefined ? null : vaultErrorKey(code)
+          if (key === null) return error
+          const localized = new Error(t(key))
+          localized.code = code
+          return localized
+        }
+
+        /** Read-only vault status card. */
+        function VaultStatusCard(props) {
+          const t = props.t
+          const status = props.status
+          const tone = status.enabled === false ? 'warn' : status.unlocked ? 'on' : 'warn'
+          const state =
+            status.enabled === false
+              ? t('vaultDisabled')
+              : status.unlocked
+                ? t('vaultUnlocked')
+                : t('vaultLocked')
+          return h(
+            Section,
+            { title: t('vaultTitle'), hint: t('vaultHint') },
+            h(
+              'div',
+              { style: styles.toolbar },
+              h(Badge, { tone }, state),
+              status.initialized
+                ? h(Badge, null, t('vaultInitialized'))
+                : h(Badge, null, t('vaultNotInitialized')),
+              h('span', { style: styles.muted }, `${t('vaultEntryCount')}: ${formatCount(status.entryCount)}`),
+              status.protectorKind === undefined
+                ? null
+                : h('span', { style: styles.muted }, `${t('vaultProtector')}: ${status.protectorKind}`),
+            ),
+            status.degradation === undefined
+              ? null
+              : h(
+                  'div',
+                  { style: styles.warning },
+                  `${t('vaultDegradation')}: ${status.degradation.message} (${status.degradation.requested} → ${status.degradation.effective})`,
+                ),
+            h('p', { style: styles.hint }, t('vaultSecretsNote')),
+          )
+        }
+
+        /**
+         * Vault page component rendered inside the memory tab shell.
+         */
+        function VaultPage(props) {
+          const t = props.t
+          const remote = props.remote
+          const ready = props.ready
+          const [createPassphrase, setCreatePassphrase] = React.useState('')
+          const [createConfirm, setCreateConfirm] = React.useState('')
+          const [unlockPassphrase, setUnlockPassphrase] = React.useState('')
+          const [entryLabel, setEntryLabel] = React.useState('')
+          const [entrySecret, setEntrySecret] = React.useState('')
+          const [busy, setBusy] = React.useState(null)
+          const [actionError, setActionError] = React.useState(null)
+          const [confirmingId, setConfirmingId] = React.useState(null)
+          const [toast, setToast] = React.useState(null)
+
+          const call = React.useCallback(async () => {
+            const status = await callRemote(remote, ready, 'vaultStatus', [], t)
+            const list = await callRemote(remote, ready, 'vaultList', [], t)
+            return { status, list }
+          }, [remote, ready, t])
+          const { data, error, loading, reload } = useRemoteCall(call, [])
+          const auditCall = React.useCallback(
+            () => callRemote(remote, ready, 'vaultAudit', [{ limit: 50 }], t),
+            [remote, ready, t],
+          )
+          const audit = useRemoteCall(auditCall, [])
+          const refresh = () => {
+            reload()
+            audit.reload()
+          }
+
+          React.useEffect(() => {
+            if (toast === null) return undefined
+            const timer = setTimeout(() => setToast(null), 3200)
+            return () => clearTimeout(timer)
+          }, [toast])
+
+          /** Run one action with a shared busy flag, error box and refresh. */
+          const run = async (key, action, noticeKey) => {
+            setBusy(key)
+            setActionError(null)
+            try {
+              await action()
+              setToast(t(noticeKey))
+              refresh()
+            } catch (failure) {
+              setActionError(localizedFailure(t, failure))
+            } finally {
+              setBusy(null)
+            }
+          }
+
+          const onCreate = async () => {
+            if (createPassphrase === '') {
+              setActionError(new Error(t('vaultPassphraseRequired')))
+              return
+            }
+            if (createPassphrase !== createConfirm) {
+              setActionError(new Error(t('vaultPassphraseMismatch')))
+              return
+            }
+            await run('create', async () => {
+              await callRemote(remote, ready, 'vaultUnlock', [{ passphrase: createPassphrase }], t)
+              setCreatePassphrase('')
+              setCreateConfirm('')
+            }, 'vaultCreatedNotice')
+          }
+
+          const onUnlock = async () => {
+            if (unlockPassphrase === '') {
+              setActionError(new Error(t('vaultPassphraseRequired')))
+              return
+            }
+            await run('unlock', async () => {
+              await callRemote(remote, ready, 'vaultUnlock', [{ passphrase: unlockPassphrase }], t)
+              setUnlockPassphrase('')
+            }, 'vaultUnlockedNotice')
+          }
+
+          const onLock = async () => {
+            setBusy('lock')
+            setActionError(null)
+            try {
+              await callRemote(remote, ready, 'vaultLock', [], t)
+              setToast(t('vaultLockedNotice'))
+              refresh()
+            } catch (failure) {
+              setActionError(localizedFailure(t, failure))
+            } finally {
+              setBusy(null)
+            }
+          }
+
+          const onAdd = async () => {
+            setBusy('add')
+            setActionError(null)
+            try {
+              await callRemote(
+                remote,
+                ready,
+                'vaultAdd',
+                [{ label: entryLabel.trim(), secret: entrySecret }],
+                t,
+              )
+              setEntryLabel('')
+              setToast(t('vaultEntryAdded'))
+              refresh()
+            } catch (failure) {
+              setActionError(localizedFailure(t, failure))
+            } finally {
+              // The masked input is cleared whether the entry was stored or not.
+              setEntrySecret('')
+              setBusy(null)
+            }
+          }
+
+          const status = data === undefined ? null : data.status
+          const entries = data === undefined ? [] : data.list.items
+
+          const entryColumns = [
+            {
+              key: 'name',
+              label: t('vaultColLabel'),
+              render: (row) =>
+                h('div', null, row.name, row.auto ? h(Badge, { tone: 'on' }, t('vaultAuto')) : null),
+            },
+            {
+              key: 'allowlist',
+              label: t('vaultColAllowlist'),
+              render: (row) =>
+                row.allowlist.length === 0 ? t('vaultAllowlistEmpty') : row.allowlist.join(', '),
+            },
+            { key: 'uses', label: t('vaultColUses'), render: (row) => formatCount(row.uses) },
+            {
+              key: 'createdAt',
+              label: t('vaultColCreated'),
+              render: (row) => formatTime(row.createdAt, t('none')),
+            },
+            {
+              key: 'updatedAt',
+              label: t('vaultColUpdated'),
+              render: (row) => formatTime(row.updatedAt, t('none')),
+            },
+            {
+              key: 'lastUsedAt',
+              label: t('vaultColLastUsed'),
+              render: (row) => formatTime(row.lastUsedAt, t('none')),
+            },
+            {
+              key: 'actions',
+              label: t('vaultColActions'),
+              render: (row) =>
+                h(
+                  'div',
+                  { style: styles.rowActions },
+                  h(SmallButton, {
+                    label: busy === `rotate:${row.id}` ? t('vaultRotating') : t('vaultRotate'),
+                    disabled: busy !== null,
+                    onClick: () =>
+                      run(`rotate:${row.id}`, async () => {
+                        await callRemote(remote, ready, 'vaultRotate', [{ id: row.id }], t)
+                      }, 'vaultEntryRotated'),
+                  }),
+                  confirmingId === row.id
+                    ? h(SmallButton, {
+                        label: t('confirmDelete'),
+                        variant: 'danger',
+                        disabled: busy !== null,
+                        onClick: () =>
+                          run(`remove:${row.id}`, async () => {
+                            await callRemote(remote, ready, 'vaultRemove', [{ id: row.id }], t)
+                            setConfirmingId(null)
+                          }, 'vaultEntryRemoved'),
+                      })
+                    : h(SmallButton, {
+                        label: t('delete'),
+                        variant: 'danger',
+                        disabled: busy !== null,
+                        onClick: () => setConfirmingId(row.id),
+                      }),
+                  confirmingId === row.id
+                    ? h(SmallButton, {
+                        label: t('cancel'),
+                        disabled: busy !== null,
+                        onClick: () => setConfirmingId(null),
+                      })
+                    : null,
+                ),
+            },
+          ]
+
+          const auditColumns = [
+            { key: 'at', label: t('colTime'), render: (row) => formatTime(row.at, t('none')) },
+            { key: 'action', label: t('vaultColAction'), render: (row) => row.action },
+            {
+              key: 'detail',
+              label: t('vaultColDetail'),
+              render: (row) => h('pre', { style: styles.pre }, jsonText(row.detail)),
+            },
+          ]
+
+          /** The enabled-state body: create, unlock or manage. */
+          let body
+          if (status !== null && status.enabled === false) {
+            body = h('div', { style: styles.notice }, t('vaultDisabledHint'))
+          } else if (status !== null && status.initialized !== true) {
+            body = h(
+              Section,
+              { title: t('vaultCreateTitle'), hint: t('vaultCreateHint') },
+              h(
+                'div',
+                { style: styles.grid },
+                h(
+                  Field,
+                  { label: t('vaultPassphrase') },
+                  h(TextInput, {
+                    type: 'password',
+                    value: createPassphrase,
+                    onChange: setCreatePassphrase,
+                  }),
+                ),
+                h(
+                  Field,
+                  { label: t('vaultPassphraseConfirm') },
+                  h(TextInput, {
+                    type: 'password',
+                    value: createConfirm,
+                    onChange: setCreateConfirm,
+                  }),
+                ),
+              ),
+              h(
+                'div',
+                null,
+                h(Button, {
+                  label: busy === 'create' ? t('vaultCreating') : t('vaultCreateAction'),
+                  variant: 'primary',
+                  disabled: busy !== null,
+                  onClick: onCreate,
+                }),
+              ),
+            )
+          } else if (status !== null && !status.unlocked) {
+            body = h(
+              Section,
+              { title: t('vaultUnlockTitle'), hint: t('vaultUnlockHint') },
+              h(
+                'div',
+                { style: styles.toolbar },
+                h(
+                  Field,
+                  { label: t('vaultPassphrase') },
+                  h(TextInput, {
+                    type: 'password',
+                    value: unlockPassphrase,
+                    onChange: setUnlockPassphrase,
+                  }),
+                ),
+                h(Button, {
+                  label: busy === 'unlock' ? t('vaultUnlocking') : t('vaultUnlock'),
+                  variant: 'primary',
+                  disabled: busy !== null,
+                  onClick: onUnlock,
+                }),
+              ),
+            )
+          } else if (status !== null) {
+            body = h(
+              React.Fragment,
+              null,
+              h(
+                Section,
+                { title: t('vaultEntriesTitle'), hint: t('vaultEntriesHint') },
+                h(
+                  'div',
+                  { style: styles.toolbar },
+                  h(Button, {
+                    label: busy === 'lock' ? t('vaultLocking') : t('vaultLock'),
+                    disabled: busy !== null,
+                    onClick: onLock,
+                  }),
+                ),
+                h(DataTable, {
+                  columns: entryColumns,
+                  rows: entries,
+                  rowKey: (row) => row.id,
+                  emptyLabel: t('vaultEmpty'),
+                }),
+              ),
+              h(
+                Section,
+                { title: t('vaultAddTitle'), hint: t('vaultAddHint') },
+                h(
+                  'div',
+                  { style: styles.grid },
+                  h(
+                    Field,
+                    { label: t('vaultLabel') },
+                    h(TextInput, { value: entryLabel, onChange: setEntryLabel }),
+                  ),
+                  h(
+                    Field,
+                    { label: t('vaultSecret'), hint: t('vaultSecretHint') },
+                    h(TextInput, {
+                      type: 'password',
+                      value: entrySecret,
+                      onChange: setEntrySecret,
+                    }),
+                  ),
+                ),
+                h(
+                  'div',
+                  null,
+                  h(Button, {
+                    label: busy === 'add' ? t('vaultAdding') : t('vaultAdd'),
+                    variant: 'primary',
+                    disabled: busy !== null,
+                    onClick: onAdd,
+                  }),
+                ),
+              ),
+            )
+          } else {
+            body = h(Loading, { t })
+          }
+
+          return h(
+            'div',
+            { style: styles.page },
+            h('h1', { style: styles.pageTitle }, t('vaultTitle')),
+            h('p', { style: styles.pageLead }, t('vaultIntro')),
+
+            error !== undefined
+              ? h(ErrorBox, { t, error, onRetry: refresh })
+              : loading || data === undefined
+                ? h(Loading, { t })
+                : h(
+                    React.Fragment,
+                    null,
+                    h(VaultStatusCard, { t, status }),
+                    actionError === null ? null : h(ErrorBox, { t, error: actionError }),
+                    body,
+                    status.enabled === false
+                      ? null
+                      : h(
+                          Section,
+                          { title: t('vaultAuditTitle'), hint: t('vaultAuditHint') },
+                          audit.error !== undefined
+                            ? h(ErrorBox, { t, error: audit.error, onRetry: audit.reload })
+                            : h(DataTable, {
+                                columns: auditColumns,
+                                rows: audit.data === undefined ? [] : audit.data.items,
+                                rowKey: (row) =>
+                                  `${row.at}-${row.action}-${JSON.stringify(row.detail).slice(0, 40)}`,
+                                emptyLabel: t('vaultNoAudit'),
+                              }),
+                        ),
+                  ),
+
+            h(Toast, { text: toast }),
+          )
+        }
+
+        module.exports = { VaultPage, vaultErrorKey }
+      })(module, module.exports, localRequire)
+      return module.exports
+    })()
+
+    // client/pages/dream.js
+    modules["dream"] = (function () {
+      const module = { exports: {} }
+      const localRequire = (specifier) => {
+        if (specifier === './shared.js') return modules.shared
+        return require(specifier)
+      }
+      ;(function (module, exports, require) {
+        /**
+         * Dream/health page: store health, provider configuration, the last run and the
+         * run history, plus a manual "run dream now" button.
+         *
+         * `health` is the read-only aggregate (database/WAL size, counts, vault state,
+         * provider configuration); `dreamHistory` lists stored runs with bounded stats
+         * and error text. `dreamRun` reports busy/disabled/failure in-band, so those are
+         * shown as a toast rather than a thrown error.
+         *
+         * The page is a page module wrapped into the package-local `client.pages.js`
+         * chunk by `client/build-pages.mjs`; see `client/pages/shared.js` for the loader
+         * contract.
+         */
+        const React = require('react')
+        const {
+          h,
+          styles,
+          formatTime,
+          formatCount,
+          callRemote,
+          useRemoteCall,
+          ErrorBox,
+          Loading,
+          Toast,
+          Button,
+          Badge,
+          Section,
+          KeyValues,
+          DataTable,
+        } = require('./shared.js')
+
+        /** Locale key of each dream trigger label. */
+        const TRIGGER_LABEL = {
+          manual: 'dreamTriggerManual',
+          daily: 'dreamTriggerDaily',
+          idle: 'dreamTriggerIdle',
+        }
+
+        /** Format a byte count with binary units; unknown values read as an em dash. */
+        function formatBytes(value) {
+          if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '—'
+          if (value < 1024) return `${Math.round(value)} B`
+          if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
+          if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`
+          return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`
+        }
+
+        /** Localized trigger label with a raw fallback. */
+        function triggerLabel(t, trigger) {
+          const key = TRIGGER_LABEL[trigger]
+          return key === undefined ? trigger : t(key)
+        }
+
+        /** Localized duration; `null` (an unfinished run) reads as an em dash. */
+        function formatDuration(t, value) {
+          if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return t('none')
+          return `${formatCount(Math.round(value))} ${t('milliseconds')}`
+        }
+
+        /** One-line summary of a stored dream run's stats. */
+        function statsText(t, stats) {
+          if (stats === null || typeof stats !== 'object') return t('none')
+          const parts = [
+            `${t('dreamStatTierChanges')}: ${formatCount(stats.tierChanges)}`,
+            `${t('dreamStatForgotten')}: ${formatCount(stats.forgotten)}`,
+            `${t('dreamStatHitsPruned')}: ${formatCount(stats.hitsPruned)}`,
+            stats.vacuumed === true ? t('dreamStatVacuumed') : t('dreamStatNotVacuumed'),
+          ]
+          if (stats.semantic !== null && typeof stats.semantic === 'object') {
+            parts.push(
+              `${t('dreamStatSemantic')}: ${formatCount(stats.semantic.merges)}/${formatCount(
+                stats.semantic.superseded,
+              )}/${formatCount(stats.semantic.summarized)}`,
+            )
+          }
+          return parts.join(' · ')
+        }
+
+        /** Field row of one provider configuration flag. */
+        function providerText(t, provider) {
+          return provider.configured === true ? t('configured') : t('notConfigured')
+        }
+
+        /**
+         * Dream and health page component rendered inside the memory tab shell.
+         */
+        function DreamPage(props) {
+          const t = props.t
+          const remote = props.remote
+          const ready = props.ready
+          const [runBusy, setRunBusy] = React.useState(false)
+          const [actionError, setActionError] = React.useState(null)
+          const [toast, setToast] = React.useState(null)
+
+          const healthCall = React.useCallback(
+            () => callRemote(remote, ready, 'health', [], t),
+            [remote, ready, t],
+          )
+          const health = useRemoteCall(healthCall, [])
+          const historyCall = React.useCallback(
+            () => callRemote(remote, ready, 'dreamHistory', [{ limit: 20 }], t),
+            [remote, ready, t],
+          )
+          const history = useRemoteCall(historyCall, [])
+          const refresh = () => {
+            health.reload()
+            history.reload()
+          }
+
+          React.useEffect(() => {
+            if (toast === null) return undefined
+            const timer = setTimeout(() => setToast(null), 3200)
+            return () => clearTimeout(timer)
+          }, [toast])
+
+          const runDream = async () => {
+            setRunBusy(true)
+            setActionError(null)
+            try {
+              const outcome = await callRemote(remote, ready, 'dreamRun', [{ trigger: 'manual' }], t)
+              if (outcome !== null && typeof outcome === 'object' && outcome.ok === true) {
+                setToast(t('dreamRunDone'))
+                refresh()
+              } else if (outcome !== null && typeof outcome === 'object' && outcome.busy === true) {
+                setToast(t('dreamRunBusy'))
+              } else {
+                setToast(t('dreamRunFailed'))
+              }
+            } catch (failure) {
+              setActionError(failure)
+            } finally {
+              setRunBusy(false)
+            }
+          }
+
+          const columns = [
+            {
+              key: 'trigger',
+              label: t('dreamColTrigger'),
+              render: (row) => triggerLabel(t, row.trigger),
+            },
+            {
+              key: 'startedAt',
+              label: t('dreamColStarted'),
+              render: (row) => formatTime(row.startedAt, t('none')),
+            },
+            {
+              key: 'durationMs',
+              label: t('dreamColDuration'),
+              render: (row) => formatDuration(t, row.durationMs),
+            },
+            {
+              key: 'ok',
+              label: t('dreamColStatus'),
+              render: (row) =>
+                row.ok
+                  ? h(Badge, { tone: 'on' }, t('yes'))
+                  : h(Badge, { tone: 'warn' }, t('no')),
+            },
+            {
+              key: 'stats',
+              label: t('dreamColStats'),
+              render: (row) => statsText(t, row.stats),
+            },
+            {
+              key: 'errors',
+              label: t('dreamColErrors'),
+              render: (row) => (row.errors === null ? t('none') : row.errors),
+            },
+          ]
+
+          const healthView = health.data
+          const healthEntries =
+            healthView === undefined
+              ? []
+              : [
+                  {
+                    key: 'dbBytes',
+                    label: t('healthDbBytes'),
+                    value: formatBytes(healthView.dbBytes),
+                  },
+                  {
+                    key: 'walBytes',
+                    label: t('healthWalBytes'),
+                    value: formatBytes(healthView.walBytes),
+                  },
+                  {
+                    key: 'memories',
+                    label: t('healthMemories'),
+                    value: formatCount(healthView.counts.memories),
+                  },
+                  {
+                    key: 'byTier',
+                    label: t('healthByTier'),
+                    value: [
+                      `${t('tierL1')} ${formatCount(healthView.counts.byTier[1])}`,
+                      `${t('tierL2')} ${formatCount(healthView.counts.byTier[2])}`,
+                      `${t('tierL3')} ${formatCount(healthView.counts.byTier[3])}`,
+                    ].join(' · '),
+                  },
+                  {
+                    key: 'byStatus',
+                    label: t('healthByStatus'),
+                    value: [
+                      `${t('statusActive')} ${formatCount(healthView.counts.byStatus.active)}`,
+                      `${t('statusArchived')} ${formatCount(healthView.counts.byStatus.archived)}`,
+                    ].join(' · '),
+                  },
+                  {
+                    key: 'projectIndex',
+                    label: t('healthProjectIndex'),
+                    value: formatCount(healthView.counts.projectIndex),
+                  },
+                  {
+                    key: 'vault',
+                    label: t('healthVault'),
+                    value:
+                      healthView.vault.enabled === false
+                        ? t('vaultDisabled')
+                        : `${healthView.vault.unlocked ? t('vaultUnlocked') : t('vaultLocked')} · ${t(
+                            'vaultEntryCount',
+                          )}: ${formatCount(healthView.vault.entryCount)}`,
+                  },
+                  {
+                    key: 'embedding',
+                    label: t('healthProviderEmbedding'),
+                    value: providerText(t, healthView.providers.embedding),
+                  },
+                  {
+                    key: 'rerank',
+                    label: t('healthProviderRerank'),
+                    value: providerText(t, healthView.providers.rerank),
+                  },
+                  {
+                    key: 'extraction',
+                    label: t('healthProviderExtraction'),
+                    value: providerText(t, healthView.providers.extraction),
+                  },
+                  {
+                    key: 'lastRun',
+                    label: t('dreamLastRun'),
+                    value:
+                      healthView.dream.lastRun === null
+                        ? t('none')
+                        : `${formatTime(healthView.dream.lastRun.at, t('none'))} · ${triggerLabel(
+                            t,
+                            healthView.dream.lastRun.trigger,
+                          )} · ${healthView.dream.lastRun.ok ? t('yes') : t('no')} · ${formatDuration(
+                            t,
+                            healthView.dream.lastRun.durationMs,
+                          )}`,
+                  },
+                ]
+
+          return h(
+            'div',
+            { style: styles.page },
+            h('h1', { style: styles.pageTitle }, t('dreamPageTitle')),
+            h('p', { style: styles.pageLead }, t('dreamPageIntro')),
+
+            actionError === null ? null : h(ErrorBox, { t, error: actionError }),
+
+            health.error !== undefined
+              ? h(ErrorBox, { t, error: health.error, onRetry: health.reload })
+              : health.loading || healthView === undefined
+                ? h(Loading, { t })
+                : h(
+                    Section,
+                    { title: t('healthTitle'), hint: t('healthHint') },
+                    h('div', { style: styles.grid }, h(KeyValues, { entries: healthEntries })),
+                  ),
+
+            h(
+              Section,
+              {
+                title: t('dreamHistoryTitle'),
+                hint: t('dreamHistoryHint'),
+                actions: h(Button, {
+                  label: runBusy ? t('dreamRunning') : t('dreamRunNow'),
+                  variant: 'primary',
+                  disabled: runBusy,
+                  onClick: runDream,
+                }),
+              },
+              history.error !== undefined
+                ? h(ErrorBox, { t, error: history.error, onRetry: history.reload })
+                : history.loading
+                  ? h(Loading, { t })
+                  : h(DataTable, {
+                      columns,
+                      rows: history.data === undefined ? [] : history.data.items,
+                      rowKey: (row) => String(row.id),
+                      emptyLabel: t('noDreamRuns'),
+                    }),
+            ),
+
+            h(Toast, { text: toast }),
+          )
+        }
+
+        module.exports = { DreamPage, formatBytes }
+      })(module, module.exports, localRequire)
+      return module.exports
+    })()
+
     // client/locale/{en,zh}.json
     modules.locale = {
       en: {
@@ -1817,7 +3090,7 @@ window.__ModuleLoader__.load({
         "vaultNotInitialized": "Not initialized",
         "vaultProtector": "Protector",
         "vaultDegradation": "Degraded",
-        "vaultUnlockTodo": "Unlocking the vault from this page arrives in a later update. Until then the vault stays locked for this session; use the vault tools to unlock it.",
+        "vaultUnlockTodo": "Unlock and manage entries from the Vault tab of the Memory panel. The settings page only reports the current vault state.",
         "dataDir": "Data directory",
         "version": "Version",
         "saveSettings": "Save settings",
@@ -1909,7 +3182,147 @@ window.__ModuleLoader__.load({
         "none": "—",
         "refresh": "Refresh",
         "remoteUnavailable": "The memory Remote namespace is unavailable. Reload the page and try again.",
-        "remoteFailed": "The memory Remote call failed."
+        "remoteFailed": "The memory Remote call failed.",
+        "tabsLabel": "Memory sections",
+        "tabMemories": "Memories",
+        "tabTiers": "Tiers",
+        "tabVault": "Vault",
+        "tabDream": "Dream & health",
+        "tiersTitle": "Tier board",
+        "tiersIntro": "L1 memories are injected automatically, L2 is the working set and L3 is the cold pool. Manual moves are audited; pinned memories are exempt from automatic transitions.",
+        "tierL1": "L1 · Injected",
+        "tierL2": "L2 · Working set",
+        "tierL3": "L3 · Cold pool",
+        "tierEmpty": "No memories in this tier.",
+        "perTierLabel": "Rows per tier",
+        "tierArchived": "Archived",
+        "tierPinnedCount": "Pinned",
+        "promote": "Promote",
+        "demote": "Demote",
+        "pin": "Pin",
+        "unpin": "Unpin",
+        "tierBoundaryTop": "Already the warmest tier.",
+        "tierBoundaryBottom": "Already the coldest tier.",
+        "tierPromoted": "Memory promoted.",
+        "tierDemoted": "Memory demoted.",
+        "tierPinned": "Memory pinned.",
+        "tierUnpinned": "Memory unpinned.",
+        "lastHitLabel": "Last hit",
+        "recentChangesTitle": "Recent tier changes",
+        "recentChangesHint": "Manual moves and dream decisions, newest first.",
+        "noRecentChanges": "No tier changes recorded yet.",
+        "colTime": "Time",
+        "colChange": "Change",
+        "colReason": "Reason",
+        "tierReasonPromote": "Promoted",
+        "tierReasonDemote": "Demoted manually",
+        "tierReasonL1Idle": "L1 idle",
+        "tierReasonL2Idle": "L2 idle",
+        "tierReasonRevive": "Revived from L3",
+        "tierReasonForget": "Forgotten",
+        "tierReasonPin": "Pinned",
+        "tierReasonUnpin": "Unpinned",
+        "runDreamNow": "Run dream now",
+        "dreamRunning": "Dream running…",
+        "dreamRunDone": "Dream finished.",
+        "dreamRunBusy": "A dream run is already in progress.",
+        "dreamRunFailed": "The dream run did not complete; see the history.",
+        "vaultDisabledHint": "The vault is disabled in the plugin configuration. Enable vault.enabled to manage secrets.",
+        "vaultIntro": "The vault encrypts credentials at rest. Unlock it for this session to add, rotate or delete entries; the plaintext secret is never displayed here.",
+        "vaultEntryCount": "Entries",
+        "vaultSecretsNote": "Secrets are never displayed here or returned to this page; only labels, allowlists and audit metadata are shown.",
+        "vaultCreateTitle": "Create the vault",
+        "vaultCreateHint": "The vault is not initialized yet. Choose a passphrase to create it; the passphrase is required on another machine and after the key file is lost.",
+        "vaultCreateAction": "Create vault",
+        "vaultCreating": "Creating…",
+        "vaultPassphrase": "Passphrase",
+        "vaultPassphraseConfirm": "Confirm passphrase",
+        "vaultPassphraseRequired": "Enter the vault passphrase.",
+        "vaultPassphraseMismatch": "The two passphrases do not match.",
+        "vaultUnlockTitle": "Unlock the vault",
+        "vaultUnlockHint": "The vault is locked. Unlock it to read, add or rotate entries.",
+        "vaultUnlock": "Unlock",
+        "vaultUnlocking": "Unlocking…",
+        "vaultLock": "Lock",
+        "vaultLocking": "Locking…",
+        "vaultUnlockedNotice": "Vault unlocked.",
+        "vaultLockedNotice": "Vault locked.",
+        "vaultCreatedNotice": "Vault created and unlocked.",
+        "vaultEntriesTitle": "Entries",
+        "vaultEntriesHint": "Labels and metadata only — the secret itself never leaves the Host.",
+        "vaultEmpty": "No vault entries stored yet.",
+        "vaultColLabel": "Label",
+        "vaultColAllowlist": "Allowlist",
+        "vaultColUses": "Uses",
+        "vaultColCreated": "Created",
+        "vaultColUpdated": "Updated",
+        "vaultColLastUsed": "Last used",
+        "vaultColActions": "Actions",
+        "vaultAuto": "Auto-captured",
+        "vaultAllowlistEmpty": "No host allowed",
+        "vaultAddTitle": "Add an entry",
+        "vaultAddHint": "The secret is encrypted before it is stored and is not shown again.",
+        "vaultLabel": "Label",
+        "vaultSecret": "Secret",
+        "vaultSecretHint": "Cleared after submit",
+        "vaultAdd": "Add entry",
+        "vaultAdding": "Adding…",
+        "vaultRotate": "Rotate",
+        "vaultRemove": "Remove entry",
+        "vaultRotating": "Rotating…",
+        "vaultEntryAdded": "Entry added.",
+        "vaultEntryRotated": "Entry re-encrypted.",
+        "vaultEntryRemoved": "Entry removed.",
+        "vaultAuditTitle": "Approval and use log",
+        "vaultAuditHint": "Vault add, rotate, delete, reveal and use events, newest first; details carry no secret.",
+        "vaultNoAudit": "No vault activity recorded yet.",
+        "vaultColAction": "Action",
+        "vaultColDetail": "Detail",
+        "vaultErrorWrongPassphrase": "The passphrase is wrong. Try again.",
+        "vaultErrorDeviceMismatch": "This key file belongs to another device or its protector is unavailable.",
+        "vaultErrorDisabled": "The vault is disabled.",
+        "vaultErrorNotInitialized": "The vault is not initialized, or its key file is missing.",
+        "vaultErrorProtectorFailed": "The vault key could not be protected or read.",
+        "vaultErrorLocked": "Unlock the vault first.",
+        "vaultErrorNotFound": "That vault entry does not exist.",
+        "dreamPageTitle": "Dream and health",
+        "dreamPageIntro": "Store, vault and provider health plus the stored dream-run history. Manual runs use the same maintenance path as the schedule.",
+        "healthTitle": "Health",
+        "healthHint": "Read-only store and provider summary",
+        "healthDbBytes": "Database size",
+        "healthWalBytes": "WAL size",
+        "healthMemories": "Memories",
+        "healthByTier": "By tier",
+        "healthByStatus": "By status",
+        "healthProjectIndex": "Project index entries",
+        "healthVault": "Vault",
+        "healthProviderEmbedding": "Embedding",
+        "healthProviderRerank": "Rerank",
+        "healthProviderExtraction": "Extraction",
+        "configured": "Configured",
+        "notConfigured": "Not configured",
+        "dreamLastRun": "Last run",
+        "dreamHistoryTitle": "Dream runs",
+        "dreamHistoryHint": "Newest runs first; stats and errors are truncated by the Host.",
+        "dreamRunNow": "Run dream now",
+        "dreamColTrigger": "Trigger",
+        "dreamColStarted": "Started",
+        "dreamColDuration": "Duration",
+        "dreamColStatus": "Result",
+        "dreamColStats": "Stats",
+        "dreamColErrors": "Errors",
+        "dreamErrorText": "The run reported an error.",
+        "dreamTriggerManual": "Manual",
+        "dreamTriggerDaily": "Daily",
+        "dreamTriggerIdle": "Idle",
+        "dreamStatTierChanges": "Tier changes",
+        "dreamStatForgotten": "Forgotten",
+        "dreamStatHitsPruned": "Hits pruned",
+        "dreamStatVacuumed": "Vacuumed",
+        "dreamStatNotVacuumed": "No vacuum",
+        "dreamStatSemantic": "Semantic merges/superseded/summarized",
+        "milliseconds": "ms",
+        "noDreamRuns": "No dream runs recorded yet."
       },
       zh: {
         "title": "记忆",
@@ -1955,7 +3368,7 @@ window.__ModuleLoader__.load({
         "vaultNotInitialized": "未初始化",
         "vaultProtector": "保护器",
         "vaultDegradation": "已降级",
-        "vaultUnlockTodo": "在本页解锁保险库将在后续更新中提供。在此之前本会话保持锁定；如需使用请通过保险库工具解锁。",
+        "vaultUnlockTodo": "请在记忆面板的「保险库」页解锁并管理条目。本设置页只显示当前状态。",
         "dataDir": "数据目录",
         "version": "版本",
         "saveSettings": "保存设置",
@@ -2047,7 +3460,147 @@ window.__ModuleLoader__.load({
         "none": "—",
         "refresh": "刷新",
         "remoteUnavailable": "记忆 Remote 命名空间不可用，请刷新页面后重试。",
-        "remoteFailed": "记忆 Remote 调用失败。"
+        "remoteFailed": "记忆 Remote 调用失败。",
+        "tabsLabel": "记忆分区",
+        "tabMemories": "记忆浏览",
+        "tabTiers": "分级看板",
+        "tabVault": "保险库",
+        "tabDream": "梦境与健康",
+        "tiersTitle": "分级看板",
+        "tiersIntro": "L1 记忆会自动注入，L2 是工作集，L3 是冷池。手动升降会写入审计；已固定的记忆不参与自动升降。",
+        "tierL1": "L1 · 自动注入",
+        "tierL2": "L2 · 工作集",
+        "tierL3": "L3 · 冷池",
+        "tierEmpty": "该层级暂无记忆。",
+        "perTierLabel": "每列条数",
+        "tierArchived": "已归档",
+        "tierPinnedCount": "已固定",
+        "promote": "升级",
+        "demote": "降级",
+        "pin": "固定",
+        "unpin": "取消固定",
+        "tierBoundaryTop": "已是最热层级。",
+        "tierBoundaryBottom": "已是最冷层级。",
+        "tierPromoted": "记忆已升级。",
+        "tierDemoted": "记忆已降级。",
+        "tierPinned": "记忆已固定。",
+        "tierUnpinned": "记忆已取消固定。",
+        "lastHitLabel": "最近命中",
+        "recentChangesTitle": "近期升降流水",
+        "recentChangesHint": "手动操作与梦境决策，最新在前。",
+        "noRecentChanges": "暂无升降记录。",
+        "colTime": "时间",
+        "colChange": "变化",
+        "colReason": "原因",
+        "tierReasonPromote": "自动升级",
+        "tierReasonDemote": "手动降级",
+        "tierReasonL1Idle": "L1 空闲",
+        "tierReasonL2Idle": "L2 空闲",
+        "tierReasonRevive": "从 L3 复活",
+        "tierReasonForget": "已遗忘",
+        "tierReasonPin": "已固定",
+        "tierReasonUnpin": "已取消固定",
+        "runDreamNow": "立即运行梦境",
+        "dreamRunning": "梦境运行中…",
+        "dreamRunDone": "梦境已完成。",
+        "dreamRunBusy": "已有梦境任务在运行。",
+        "dreamRunFailed": "梦境未完成，请查看历史记录。",
+        "vaultDisabledHint": "插件配置中已禁用保险库。启用 vault.enabled 后可管理密钥。",
+        "vaultIntro": "保险库在磁盘上加密保存凭据。本会话解锁后可新增、轮换或删除条目；密钥明文永远不会显示在这里。",
+        "vaultEntryCount": "条目数",
+        "vaultSecretsNote": "本页永远不显示密钥，也不会接收到密钥；只展示标签、白名单与审计元数据。",
+        "vaultCreateTitle": "创建保险库",
+        "vaultCreateHint": "保险库尚未初始化。设置口令即可创建；换机或密钥文件丢失后需要该口令恢复。",
+        "vaultCreateAction": "创建保险库",
+        "vaultCreating": "创建中…",
+        "vaultPassphrase": "口令",
+        "vaultPassphraseConfirm": "确认口令",
+        "vaultPassphraseRequired": "请输入保险库口令。",
+        "vaultPassphraseMismatch": "两次输入的口令不一致。",
+        "vaultUnlockTitle": "解锁保险库",
+        "vaultUnlockHint": "保险库已锁定。解锁后可查看、新增或轮换条目。",
+        "vaultUnlock": "解锁",
+        "vaultUnlocking": "解锁中…",
+        "vaultLock": "锁定",
+        "vaultLocking": "锁定中…",
+        "vaultUnlockedNotice": "保险库已解锁。",
+        "vaultLockedNotice": "保险库已锁定。",
+        "vaultCreatedNotice": "保险库已创建并解锁。",
+        "vaultEntriesTitle": "条目",
+        "vaultEntriesHint": "只显示标签与元数据——密钥本身不会离开 Host。",
+        "vaultEmpty": "尚未存储任何保险库条目。",
+        "vaultColLabel": "标签",
+        "vaultColAllowlist": "白名单",
+        "vaultColUses": "使用次数",
+        "vaultColCreated": "创建时间",
+        "vaultColUpdated": "更新时间",
+        "vaultColLastUsed": "最近使用",
+        "vaultColActions": "操作",
+        "vaultAuto": "自动捕获",
+        "vaultAllowlistEmpty": "未允许任何域名",
+        "vaultAddTitle": "新增条目",
+        "vaultAddHint": "密钥在入库前加密，之后不会再次显示。",
+        "vaultLabel": "标签",
+        "vaultSecret": "密钥",
+        "vaultSecretHint": "提交后清空",
+        "vaultAdd": "新增条目",
+        "vaultAdding": "新增中…",
+        "vaultRotate": "轮换",
+        "vaultRemove": "删除条目",
+        "vaultRotating": "轮换中…",
+        "vaultEntryAdded": "条目已新增。",
+        "vaultEntryRotated": "条目已重新加密。",
+        "vaultEntryRemoved": "条目已删除。",
+        "vaultAuditTitle": "审批与使用记录",
+        "vaultAuditHint": "保险库的新增、轮换、删除、揭示与使用事件，最新在前；详情不含密钥。",
+        "vaultNoAudit": "暂无保险库活动记录。",
+        "vaultColAction": "动作",
+        "vaultColDetail": "详情",
+        "vaultErrorWrongPassphrase": "口令错误，请重试。",
+        "vaultErrorDeviceMismatch": "该密钥文件属于其他设备，或其保护器不可用。",
+        "vaultErrorDisabled": "保险库已禁用。",
+        "vaultErrorNotInitialized": "保险库尚未初始化，或密钥文件缺失。",
+        "vaultErrorProtectorFailed": "保险库密钥无法被保护或读取。",
+        "vaultErrorLocked": "请先解锁保险库。",
+        "vaultErrorNotFound": "该保险库条目不存在。",
+        "dreamPageTitle": "梦境与健康",
+        "dreamPageIntro": "存储、保险库与模型配置的健康摘要，以及已保存的梦境运行历史。手动运行与定时任务走同一维护路径。",
+        "healthTitle": "健康",
+        "healthHint": "只读的存储与模型配置摘要",
+        "healthDbBytes": "数据库大小",
+        "healthWalBytes": "WAL 大小",
+        "healthMemories": "记忆总数",
+        "healthByTier": "层级分布",
+        "healthByStatus": "状态分布",
+        "healthProjectIndex": "项目索引条目",
+        "healthVault": "保险库",
+        "healthProviderEmbedding": "向量嵌入",
+        "healthProviderRerank": "重排序",
+        "healthProviderExtraction": "记忆抽取",
+        "configured": "已配置",
+        "notConfigured": "未配置",
+        "dreamLastRun": "上次运行",
+        "dreamHistoryTitle": "梦境运行记录",
+        "dreamHistoryHint": "最新在前；统计与错误信息由 Host 截断。",
+        "dreamRunNow": "立即运行梦境",
+        "dreamColTrigger": "触发方式",
+        "dreamColStarted": "开始时间",
+        "dreamColDuration": "耗时",
+        "dreamColStatus": "结果",
+        "dreamColStats": "统计",
+        "dreamColErrors": "错误",
+        "dreamErrorText": "运行报告了错误。",
+        "dreamTriggerManual": "手动",
+        "dreamTriggerDaily": "每日",
+        "dreamTriggerIdle": "空闲",
+        "dreamStatTierChanges": "升降数",
+        "dreamStatForgotten": "遗忘数",
+        "dreamStatHitsPruned": "清理命中",
+        "dreamStatVacuumed": "已 VACUUM",
+        "dreamStatNotVacuumed": "未 VACUUM",
+        "dreamStatSemantic": "语义 合并/取代/摘要",
+        "milliseconds": "毫秒",
+        "noDreamRuns": "暂无梦境运行记录。"
       },
     }
 

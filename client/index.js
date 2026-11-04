@@ -53,6 +53,29 @@ window.__ModuleLoader__.load({
       { method: 'deleteMemory', parameters: ['input'] },
       { method: 'searchMemories', parameters: ['input'] },
       { method: 'stats', parameters: [] },
+      { method: 'tierBoard', parameters: ['input'] },
+      { method: 'promote', parameters: ['input'] },
+      { method: 'demote', parameters: ['input'] },
+      { method: 'pin', parameters: ['input'] },
+      { method: 'vaultStatus', parameters: [] },
+      { method: 'vaultUnlock', parameters: ['input'] },
+      { method: 'vaultLock', parameters: [] },
+      { method: 'vaultList', parameters: [] },
+      { method: 'vaultAdd', parameters: ['input'] },
+      { method: 'vaultRotate', parameters: ['input'] },
+      { method: 'vaultRemove', parameters: ['input'] },
+      { method: 'vaultAudit', parameters: ['input'] },
+      { method: 'dreamRun', parameters: ['input'] },
+      { method: 'dreamHistory', parameters: ['input'] },
+      { method: 'health', parameters: [] },
+    ]
+
+    /** Tabs of the main memory panel, in display order. */
+    const TABS = [
+      { key: 'memories', labelKey: 'tabMemories' },
+      { key: 'tiers', labelKey: 'tabTiers' },
+      { key: 'vault', labelKey: 'tabVault' },
+      { key: 'dream', labelKey: 'tabDream' },
     ]
 
     /**
@@ -155,6 +178,51 @@ window.__ModuleLoader__.load({
       ctx.effect(() => ctx.locale.register(NS, pages.locale), 'dsh-memory-pro: locale')
       const t = ctx.locale.bind(NS)
 
+      /**
+       * The sidebar panel: a tab bar plus the selected page.
+       *
+       * The pages stay mount-on-switch, so switching tabs performs a fresh
+       * Remote read (a tier change or unlock made elsewhere is not hidden by a
+       * stale view). `embedded` tells the reused Memories page it is rendered
+       * inside this shell, which already applies the frame clearance.
+       */
+      function MemoryTabsPage(props) {
+        const [active, setActive] = React.useState('memories')
+        const activePage =
+          active === 'tiers'
+            ? pages.tiers.TiersPage
+            : active === 'vault'
+              ? pages.vault.VaultPage
+              : active === 'dream'
+                ? pages.dream.DreamPage
+                : pages.memories.MemoriesPage
+        const shellStyle = Object.assign({}, pages.shared.styles.mainPage, {
+          padding: 0,
+          paddingTop: 0,
+          gap: 0,
+        })
+        return h(
+          'div',
+          { style: shellStyle },
+          h(pages.shared.Tabs, {
+            t: props.t,
+            tabs: TABS,
+            active,
+            onChange: setActive,
+            idPrefix: PANEL_ID,
+          }),
+          h(
+            'div',
+            {
+              id: `${PANEL_ID}-panel-${active}`,
+              role: 'tabpanel',
+              'aria-labelledby': `${PANEL_ID}-tab-${active}`,
+            },
+            h(activePage, Object.assign({}, props, { embedded: true })),
+          ),
+        )
+      }
+
       // Start the namespace mount but do not block surface registration: a
       // failed mount still leaves Settings → Memory reachable with an inline
       // error, and each page awaits `ready` before its first Remote call.
@@ -190,7 +258,7 @@ window.__ModuleLoader__.load({
                 locale: NS,
                 inject: face,
               },
-              pages.memories.MemoriesPage,
+              MemoryTabsPage,
             ),
           ),
         'dsh-memory-pro: memory browser panel',

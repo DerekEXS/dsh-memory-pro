@@ -21,12 +21,14 @@
  * `getSettings` and applies them to the running plugin only after a reload.
  */
 import type { DatabaseSync } from 'node:sqlite'
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { PluginConfig } from './config.ts'
+import type { DreamStats } from './dream/mechanical.ts'
 import { recordAudit, type AuditEntry } from './store/audit.ts'
-import { resolveDataDir } from './store/db.ts'
+import { DB_FILE_NAME, resolveDataDir } from './store/db.ts'
 import { buildFtsMatch, searchFts } from './store/fts.ts'
 import { loadMemoriesByIds } from './store/hits.ts'
 import {
@@ -38,8 +40,21 @@ import {
   toMemoryRow,
   type MemoryRow,
 } from './store/memories.ts'
-import { countVaultEntries } from './store/vault.ts'
+import {
+  addVaultEntry,
+  countVaultEntries,
+  findByFingerprint,
+  getVaultEntry,
+  listVaultEntries,
+  touchVaultEntry,
+  updateVaultEntry,
+} from './store/vault.ts'
+import { pinMemory, unpinMemory } from './tiers.ts'
 import { nowMs } from './util/time.ts'
+import { redactSecrets } from './util/redact.ts'
+import { assertEntrySize, VaultError } from './vault/keyguard.ts'
+import { newVaultId, removeVaultEntry, vaultEntryAad } from './vault/use.ts'
+import { makePlaceholder } from './vault/placeholders.ts'
 
 /** Remote failure codes owned by this plugin, merged into the shared map. */
 declare module '@deepseek-ai/dsh-typert-protocol' {
@@ -48,6 +63,20 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'memory/not-found': { readonly id: string }
     /** A request field failed validation; `field` names it when known. */
     'memory/invalid-input': { readonly field?: string; readonly reason?: string }
+    /** The vault feature is disabled in the plugin configuration. */
+    'vault-disabled': {}
+    /** The vault is enabled but has not been unlocked in this process. */
+    'vault-locked': {}
+    /** The unlock passphrase does not match the vault key file. */
+    'vault-wrong-passphrase': {}
+    /** The vault key file is bound to another device or its protector is gone. */
+    'vault-device-mismatch': {}
+    /** The vault must be initialized (or its key file restored) before unlocking. */
+    'vault-not-initialized': {}
+    /** A key protector, key file write or unknown vault failure. */
+    'vault-protector-failed': {}
+    /** A requested vault entry id does not exist. */
+    'vault-not-found': {}
   }
 }
 
@@ -74,6 +103,161 @@ export interface VaultStatusView {
   }
 }
 
+/** One sealed vault blob, structurally equal to the store's ciphertext columns. */
+export interface VaultSealedBlob {
+  ciphertext: Buffer
+  nonce: Buffer
+  tag: Buffer
+}
+
+/**
+ * The vault session shared by the Remote, the tools and automatic capture
+ * (Task 17).
+ *
+ * The plugin passes the one runtime it already uses for `vault_*`, so unlocking
+ * from the settings page makes automatic capture and the tools work, and
+ * locking it takes every path back to locked. No method here returns key
+ * material or a passphrase.
+ */
+export interface VaultSession {
+  /** Public state, freshly read. */
+  status(): VaultStatusView
+  /** Whether the master key is currently held. */
+  isUnlocked(): boolean
+  /** Initialize a new vault (the explicit first-run or lost-keyfile path). */
+  initialize(passphrase: string): Promise<void>
+  /** Unlock an existing vault. */
+  unlock(passphrase: string): Promise<void>
+  /** Drop the in-memory key. */
+  lock(): void
+  /** Seal one secret under the vault master key. */
+  sealEntry(secret: string, aad: Buffer): VaultSealedBlob
+  /** Open one sealed secret under the vault master key. */
+  openEntry(blob: VaultSealedBlob, aad: Buffer): string
+  /** Optional keyed fingerprint used to deduplicate a re-added secret. */
+  fingerprint?(secret: string): string | null
+}
+
+/** Scheduler control the Remote exposes to the UI (Task 17). */
+export interface DreamSchedulerLike {
+  /** Run one manual dream; `null` means "refused or failed". */
+  runNow(): Promise<DreamStats | null>
+  /** Whether a run is currently in flight. */
+  isRunning(): boolean
+}
+
+/** One row of the tier board; never contains memory body text. */
+export interface TierBoardItem {
+  id: string
+  l0: string
+  tier: number
+  scope: string
+  kind: string
+  importance: number
+  lastHitAt: number | null
+  updatedAt: number
+  pinned: boolean
+}
+
+/** One recent tier transition read from the audit trail. */
+export interface TierBoardChange {
+  id: string
+  l0: string
+  from: number
+  to: number
+  reason: string
+  at: number
+}
+
+/** The three-column board returned by `tierBoard`. */
+export interface TierBoardView {
+  counts: { l1: number; l2: number; l3: number; archived: number }
+  columns: { l1: TierBoardItem[]; l2: TierBoardItem[]; l3: TierBoardItem[] }
+  recentChanges: TierBoardChange[]
+  pinnedCount: number
+}
+
+/** One vault entry as the UI sees it: metadata only, never a secret. */
+export interface VaultListItem {
+  id: string
+  name: string
+  auto: boolean
+  allowlist: string[]
+  createdAt: number
+  updatedAt: number
+  lastUsedAt: number | null
+  uses: number
+}
+
+/** One sanitized vault audit row shown by the UI. */
+export interface VaultAuditItem {
+  action: string
+  at: number
+  detail: unknown
+}
+
+/** In-band manual dream result; the UI renders busy/disabled/failure without a throw. */
+export interface DreamRunResult {
+  ok: boolean
+  runId?: number
+  stats?: DreamStats
+  busy?: true
+  error?: 'dream-disabled' | 'dream-unavailable' | 'dream-failed'
+}
+
+/** Bounded stats summary of one stored dream run. */
+export interface DreamRunStatsView {
+  tierChanges: number
+  forgotten: number
+  hitsPruned: number
+  vacuumed: boolean
+  warnings: string[]
+  semantic?: {
+    merges: number
+    superseded: number
+    summarized: number
+    llmCalls: number
+    projectIndexed: number
+    aborted: boolean
+    truncated: boolean
+    warnings: string[]
+    errors: string[]
+  }
+}
+
+/** One dream run row shown by the dream/history page. */
+export interface DreamRunView {
+  id: number
+  trigger: string
+  startedAt: number
+  finishedAt: number | null
+  durationMs: number | null
+  ok: boolean
+  stats: DreamRunStatsView | null
+  errors: string | null
+}
+
+/** Store, vault and provider health summary. */
+export interface MemoryHealthView {
+  dbBytes: number
+  walBytes: number
+  counts: {
+    memories: number
+    byTier: Record<number, number>
+    byStatus: Record<string, number>
+    projectIndex: number
+  }
+  vault: VaultStatusView & { entryCount: number }
+  dream: {
+    lastRun: { at: number; trigger: string; ok: boolean; durationMs: number | null } | null
+  }
+  providers: {
+    embedding: { configured: boolean }
+    rerank: { configured: boolean }
+    extraction: { configured: boolean }
+  }
+}
+
 /**
  * Dependencies of one Remote service instance. The plugin wires the live
  * versions; unit tests provide the database and a fixed vault state.
@@ -87,6 +271,14 @@ export interface RemoteDeps {
   vaultStatus(): VaultStatusView
   /** Append one audit entry; defaults to {@link recordAudit} on `db`. */
   audit?(entry: AuditEntry): void
+  /**
+   * Shared vault session (Task 17). Omitted only by a test double that wants
+   * the read-only settings projection; every mutating vault method then
+   * reports `vault-protector-failed`.
+   */
+  vaultSession?: VaultSession
+  /** Dream scheduler control (Task 17); omitted means manual runs are unavailable. */
+  scheduler?: DreamSchedulerLike
 }
 
 /** One list row; the detail view adds `l2`, provenance and hits. */
@@ -252,6 +444,48 @@ const MAX_LIST_LIMIT = 100
 /** Cap of `getMemory` recent hits. */
 const MAX_RECENT_HITS = 20
 
+/** Default rows per tier column of `tierBoard`. */
+const DEFAULT_TIER_PAGE = 20
+
+/** Smallest accepted per-tier page size of `tierBoard`. */
+const MIN_TIER_PAGE = 5
+
+/** Largest accepted per-tier page size of `tierBoard`. */
+const MAX_TIER_PAGE = 50
+
+/** Newest tier transitions shown by `tierBoard`. */
+const RECENT_TIER_CHANGES = 20
+
+/** Default rows of `dreamHistory` and `vaultAudit`. */
+const DEFAULT_HISTORY_LIMIT = 20
+
+/** Longest accepted vault entry label, in characters. */
+const MAX_VAULT_LABEL_CHARS = 200
+
+/** Longest accepted vault passphrase, in characters. */
+const MAX_PASSPHRASE_CHARS = 1024
+
+/** Longest single string kept inside one sanitized audit detail. */
+const MAX_AUDIT_TEXT_CHARS = 300
+
+/** Longest warning/error string returned from a stored dream report. */
+const MAX_RUN_TEXT_CHARS = 300
+
+/** Most warning strings returned from one stored dream report. */
+const MAX_RUN_WARNINGS = 5
+
+/** Tier transitions `tierBoard.recentChanges` reads from the audit trail. */
+const TIER_CHANGE_ACTIONS = [
+  'promote',
+  'demote',
+  'l1-idle',
+  'l2-idle',
+  'revive',
+  'forget',
+  'pin',
+  'unpin',
+] as const
+
 /** Remote methods exported on the `memory` namespace, in declaration order. */
 export const REMOTE_METHOD_NAMES = [
   'getSettings',
@@ -262,6 +496,21 @@ export const REMOTE_METHOD_NAMES = [
   'deleteMemory',
   'searchMemories',
   'stats',
+  'tierBoard',
+  'promote',
+  'demote',
+  'pin',
+  'vaultStatus',
+  'vaultUnlock',
+  'vaultLock',
+  'vaultList',
+  'vaultAdd',
+  'vaultRotate',
+  'vaultRemove',
+  'vaultAudit',
+  'dreamRun',
+  'dreamHistory',
+  'health',
 ] as const
 
 /** One mutable settings field: its dotted path and its value parser. */
@@ -367,6 +616,143 @@ function requiredText(value: unknown, field: string, maxChars: number): string {
 /** Require a memory id. */
 function requiredId(value: unknown): string {
   return requiredText(value, 'id', 128)
+}
+
+/** Clamp the per-tier page size of `tierBoard`. */
+function perTierPage(value: unknown): number {
+  if (value === undefined) return DEFAULT_TIER_PAGE
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw invalidInput('perTier', 'must be a finite number')
+  }
+  return Math.min(MAX_TIER_PAGE, Math.max(MIN_TIER_PAGE, Math.floor(value)))
+}
+
+/**
+ * Require a vault passphrase.
+ *
+ * The value is never trimmed: whitespace is part of a passphrase, and an empty
+ * string cannot unlock anything. The value is only used locally; it is never
+ * audited, logged or returned.
+ */
+function requiredPassphrase(value: unknown): string {
+  if (typeof value !== 'string') throw invalidInput('passphrase', 'must be a string')
+  if (value.length === 0) throw invalidInput('passphrase', 'must not be empty')
+  if (value.length > MAX_PASSPHRASE_CHARS) {
+    throw invalidInput('passphrase', `must be at most ${MAX_PASSPHRASE_CHARS} characters`)
+  }
+  return value
+}
+
+/** Build the audit-safe label of one vault entry. */
+function auditLabel(label: string): string {
+  const cleaned = redactSecrets(label.replace(/[\u0000-\u001f\u007f]/g, ' ')).trim()
+  return cleaned.length <= MAX_VAULT_LABEL_CHARS
+    ? cleaned
+    : `${cleaned.slice(0, MAX_VAULT_LABEL_CHARS - 3)}...`
+}
+
+/** Map one vault failure to the stable Remote code the UI renders. */
+function vaultFailure(error: unknown): RemoteError {
+  if (error instanceof RemoteError) return error
+  if (error instanceof VaultError) {
+    switch (error.code) {
+      case 'wrong-passphrase':
+        return new RemoteError('vault-wrong-passphrase', 'the vault passphrase is wrong', {})
+      case 'device-mismatch':
+        return new RemoteError(
+          'vault-device-mismatch',
+          'the vault key file is bound to another device or its key protector is unavailable',
+          {},
+        )
+      case 'not-initialized':
+        return new RemoteError(
+          'vault-not-initialized',
+          'the vault has not been initialized yet',
+          {},
+        )
+      case 'locked':
+        return new RemoteError('vault-locked', 'the vault is locked', {})
+      default:
+        return new RemoteError(
+          'vault-protector-failed',
+          'the vault key could not be protected or read',
+          {},
+        )
+    }
+  }
+  return new RemoteError('vault-protector-failed', 'the vault operation failed', {})
+}
+
+/** Bound one stored warning/error string. */
+function runText(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const cleaned = redactSecrets(value.replace(/[\u0000-\u001f\u007f]/g, ' ')).trim()
+  if (cleaned === '') return null
+  return cleaned.length <= MAX_RUN_TEXT_CHARS
+    ? cleaned
+    : `${cleaned.slice(0, MAX_RUN_TEXT_CHARS - 3)}...`
+}
+
+/** Bound a list of stored warnings/errors. */
+function runTextList(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const texts: string[] = []
+  for (const entry of value) {
+    const text = runText(entry)
+    if (text !== null) texts.push(text)
+    if (texts.length >= MAX_RUN_WARNINGS) break
+  }
+  return texts
+}
+
+/** Redact one audit detail value, bounded in depth, width and string length. */
+function sanitizeDetail(value: unknown, depth = 0): unknown {
+  if (value === null || typeof value === 'boolean') return value
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value === 'string') {
+    const cleaned = redactSecrets(value.replace(/[\u0000-\u001f\u007f]/g, ' '))
+    return cleaned.length <= MAX_AUDIT_TEXT_CHARS
+      ? cleaned
+      : `${cleaned.slice(0, MAX_AUDIT_TEXT_CHARS - 3)}...`
+  }
+  if (depth >= 3) return null
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((entry) => sanitizeDetail(entry, depth + 1))
+  }
+  if (typeof value === 'object') {
+    const result: Record<string, unknown> = {}
+    let kept = 0
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (kept >= 20) break
+      result[key.slice(0, 64)] = sanitizeDetail(entry, depth + 1)
+      kept += 1
+    }
+    return result
+  }
+  return null
+}
+
+/** Parse one JSON column, tolerating a hand-edited value. */
+function jsonRecordOf(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== 'string' || value.trim() === '') return null
+  try {
+    const parsed: unknown = JSON.parse(value)
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+/** A finite number from a stored value, or a fallback. */
+function finiteNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+/** A nullable finite number from a stored value. */
+function nullableNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
 /** Clamp a requested page size; a non-number is a caller error. */
@@ -779,8 +1165,11 @@ export class MemoryRemote extends TypertRemoteService {
     if (tags !== undefined && tags.length > 0) {
       // Match any requested tag. `IN` over json_each keeps every tag
       // parameterized; a LIKE pattern would need JSON escaping for `%`/`_`.
+      // The guarded `json_each` input makes a hand-edited or corrupted column
+      // sort as "no tags" instead of raising "malformed JSON" and failing the
+      // whole page (relying on AND short-circuit order would be fragile).
       conditions.push(
-        `EXISTS (SELECT 1 FROM json_each(m.tags) AS tag WHERE tag.value IN (${tags
+        `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.tags) THEN m.tags ELSE '[]' END) AS tag WHERE tag.value IN (${tags
           .map(() => '?')
           .join(', ')}))`,
       )
@@ -1141,6 +1530,693 @@ export class MemoryRemote extends TypertRemoteService {
       lastDream,
     }
   }
+
+  /**
+   * Run one statement block inside `BEGIN IMMEDIATE`, rolling back on failure.
+   *
+   * @param body Work to run; may throw to abort the transaction.
+   * @returns Whatever `body` returned.
+   */
+  private inTransaction<T>(body: () => T): T {
+    const db = this.deps.db
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const value = body()
+      db.exec('COMMIT')
+      return value
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // The original failure is the one to report.
+      }
+      throw error
+    }
+  }
+
+  /** Public vault state, falling back to the injected probe. */
+  private sessionStatus(): VaultStatusView {
+    if (this.deps.vaultSession !== undefined) return this.deps.vaultSession.status()
+    try {
+      return this.deps.vaultStatus()
+    } catch {
+      return { enabled: false, initialized: false, unlocked: false }
+    }
+  }
+
+  /** The unlocked session, or the stable failure the caller should report. */
+  private requireVault(): VaultSession {
+    const status = this.sessionStatus()
+    if (!status.enabled) {
+      throw new RemoteError('vault-disabled', 'the vault is disabled in the plugin configuration', {})
+    }
+    const session = this.deps.vaultSession
+    if (session === undefined) {
+      throw new RemoteError('vault-protector-failed', 'the vault session is unavailable', {})
+    }
+    if (!session.isUnlocked()) throw new RemoteError('vault-locked', 'the vault is locked', {})
+    return session
+  }
+
+  /** One tier column of the board. */
+  private tierColumn(tier: number, perTier: number): TierBoardItem[] {
+    const rows = this.deps.db
+      .prepare(
+        `SELECT id, l0, tier, scope, kind, importance, last_hit_at, updated_at, pinned
+           FROM memories
+          WHERE status = 'active' AND tier = ?
+          ORDER BY updated_at DESC, id ASC
+          LIMIT ?`,
+      )
+      .all(tier, perTier) as Array<Record<string, unknown>>
+    return rows.map((row) => ({
+      id: String(row.id ?? ''),
+      l0: String(row.l0 ?? ''),
+      tier: finiteNumber(row.tier, tier),
+      scope: String(row.scope ?? ''),
+      kind: String(row.kind ?? ''),
+      importance: finiteNumber(row.importance, 0),
+      lastHitAt: nullableNumber(row.last_hit_at),
+      updatedAt: finiteNumber(row.updated_at, 0),
+      pinned: finiteNumber(row.pinned, 0) === 1,
+    }))
+  }
+
+  /** Newest tier transitions recorded by the dream and manual paths. */
+  private tierChanges(): TierBoardChange[] {
+    const placeholders = TIER_CHANGE_ACTIONS.map(() => '?').join(', ')
+    const rows = this.deps.db
+      .prepare(
+        `SELECT a.at AS at, a.action AS action, a.memory_id AS memory_id,
+                a.detail AS detail, m.l0 AS l0, m.tier AS current_tier
+           FROM audit_log a
+           LEFT JOIN memories m ON m.id = a.memory_id
+          WHERE a.action IN (${placeholders})
+          ORDER BY a.id DESC
+          LIMIT ?`,
+      )
+      .all(...TIER_CHANGE_ACTIONS, RECENT_TIER_CHANGES) as Array<Record<string, unknown>>
+    return rows.map((row) => {
+      const detail = jsonRecordOf(row.detail) ?? {}
+      const currentTier = finiteNumber(row.current_tier, 0)
+      return {
+        id: String(row.memory_id ?? ''),
+        l0: String(row.l0 ?? ''),
+        from: finiteNumber(detail.from, currentTier),
+        to: finiteNumber(detail.to, currentTier),
+        reason: String(row.action ?? ''),
+        at: finiteNumber(row.at, 0),
+      }
+    })
+  }
+
+  /**
+   * Three-column tier board with counts and the recent transition trail.
+   *
+   * Columns hold active memories only (archived rows are counted, not listed);
+   * `perTier` is clamped to 5..50 so one column can never flood the page.
+   *
+   * @param input `{ perTier? }`.
+   * @param signal Caller cancellation.
+   * @returns Counts, columns and the newest audited tier transitions.
+   */
+  async tierBoard(input: unknown, signal?: AbortSignal): Promise<TierBoardView> {
+    throwIfAborted(signal)
+    const raw = input === undefined ? {} : recordOf(input, 'input')
+    const perTier = perTierPage(raw.perTier)
+    const counts = { l1: 0, l2: 0, l3: 0, archived: 0 }
+    for (const row of this.deps.db
+      .prepare('SELECT status, tier, COUNT(*) AS total FROM memories GROUP BY status, tier')
+      .all() as Array<Record<string, unknown>>) {
+      const total = finiteNumber(row.total, 0)
+      const status = String(row.status ?? '')
+      const tier = finiteNumber(row.tier, 0)
+      if (status === 'archived') counts.archived += total
+      else if (status === 'active') {
+        if (tier === 1) counts.l1 += total
+        else if (tier === 2) counts.l2 += total
+        else if (tier === 3) counts.l3 += total
+      }
+    }
+    const pinned = this.deps.db
+      .prepare('SELECT COUNT(*) AS total FROM memories WHERE pinned = 1')
+      .get() as { total?: unknown } | undefined
+    return {
+      counts,
+      columns: {
+        l1: this.tierColumn(1, perTier),
+        l2: this.tierColumn(2, perTier),
+        l3: this.tierColumn(3, perTier),
+      },
+      recentChanges: this.tierChanges(),
+      pinnedCount: finiteNumber(pinned?.total, 0),
+    }
+  }
+
+  /**
+   * Move one active, unpinned memory one tier up or down.
+   *
+   * @param id Memory id.
+   * @param delta `-1` promotes, `1` demotes.
+   * @returns The new tier, already committed with its audit row.
+   */
+  private moveTier(id: string, delta: -1 | 1): { ok: boolean; tier: number } {
+    return this.inTransaction(() => {
+      const row = getMemoryRow(this.deps.db, id)
+      if (row === undefined) throw notFound(id)
+      if (row.status !== 'active' || row.pinned) {
+        throw invalidInput('id', 'must be an active, unpinned memory')
+      }
+      const target = row.tier + delta
+      if (target < 1) throw invalidInput('tier', 'is already the top tier')
+      if (target > 3) throw invalidInput('tier', 'is already the coldest tier')
+      const result = this.deps.db
+        .prepare(
+          "UPDATE memories SET tier = ? WHERE id = ? AND status = 'active' AND pinned = 0",
+        )
+        .run(target, id)
+      if (Number(result.changes) === 0) {
+        throw invalidInput('id', 'must be an active, unpinned memory')
+      }
+      this.audit({
+        actor: 'ui',
+        action: delta < 0 ? 'promote' : 'demote',
+        memoryId: id,
+        detail: { from: row.tier, to: target, source: 'manual' },
+      })
+      return { ok: true, tier: target }
+    })
+  }
+
+  /**
+   * Promote one memory to a warmer tier (an active, unpinned row only).
+   *
+   * @param input `{ id }`.
+   * @param signal Caller cancellation.
+   * @returns `{ ok, tier }`; L1 cannot be promoted further.
+   */
+  async promote(input: unknown, signal?: AbortSignal): Promise<{ ok: boolean; tier: number }> {
+    throwIfAborted(signal)
+    const record = recordOf(input, 'input')
+    return this.moveTier(requiredId(record.id), -1)
+  }
+
+  /**
+   * Demote one memory to a colder tier (an active, unpinned row only).
+   *
+   * @param input `{ id }`.
+   * @param signal Caller cancellation.
+   * @returns `{ ok, tier }`; L3 cannot be demoted further.
+   */
+  async demote(input: unknown, signal?: AbortSignal): Promise<{ ok: boolean; tier: number }> {
+    throwIfAborted(signal)
+    const record = recordOf(input, 'input')
+    return this.moveTier(requiredId(record.id), 1)
+  }
+
+  /**
+   * Pin or unpin one memory (`tiers.pinMemory` semantics).
+   *
+   * A pin forces L1 and restores an archived row to `active`; an unpin clears
+   * only the flag, keeping the manual tier until the next dream evaluation.
+   *
+   * @param input `{ id, pinned }`.
+   * @param signal Caller cancellation.
+   * @returns `{ ok, pinned }`; an unknown id reports `memory/not-found`.
+   */
+  async pin(input: unknown, signal?: AbortSignal): Promise<{ ok: boolean; pinned: boolean }> {
+    throwIfAborted(signal)
+    const record = recordOf(input, 'input')
+    const id = requiredId(record.id)
+    if (typeof record.pinned !== 'boolean') {
+      throw invalidInput('pinned', 'must be a boolean')
+    }
+    const pinned = record.pinned
+    const applied = this.inTransaction(() =>
+      pinned ? pinMemory(this.deps.db, id, nowMs()) : unpinMemory(this.deps.db, id, nowMs()),
+    )
+    if (!applied) throw notFound(id)
+    return { ok: true, pinned }
+  }
+
+  /**
+   * Public vault state plus the entry count (no key material, no secret).
+   *
+   * @param signal Caller cancellation.
+   * @returns Enabled/initialized/unlocked flags, protector kind and entry count.
+   */
+  async vaultStatus(signal?: AbortSignal): Promise<VaultStatusView & { entryCount: number }> {
+    throwIfAborted(signal)
+    let entryCount = 0
+    try {
+      entryCount = countVaultEntries(this.deps.db)
+    } catch {
+      entryCount = 0
+    }
+    return { ...this.sessionStatus(), entryCount }
+  }
+
+  /**
+   * Unlock the vault, initializing an empty one on its first use.
+   *
+   * The passphrase is used only for the keyguard call: it is not trimmed, not
+   * logged and not returned. A vault that holds entries but lost its key file is
+   * refused as `vault-not-initialized` rather than silently re-initialized.
+   *
+   * @param input `{ passphrase }`.
+   * @param signal Caller cancellation.
+   * @returns `{ ok, initialized, protectorKind? }`.
+   */
+  async vaultUnlock(
+    input: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; initialized: boolean; protectorKind?: 'dpapi' | 'passphrase' | 'memory' }> {
+    throwIfAborted(signal)
+    const record = recordOf(input, 'input')
+    const passphrase = requiredPassphrase(record.passphrase)
+    const session = this.deps.vaultSession
+    const before = this.sessionStatus()
+    if (!before.enabled) {
+      throw new RemoteError('vault-disabled', 'the vault is disabled in the plugin configuration', {})
+    }
+    if (session === undefined) {
+      throw new RemoteError('vault-protector-failed', 'the vault session is unavailable', {})
+    }
+    const firstRun = before.initialized !== true
+    if (firstRun) {
+      let entries = 0
+      try {
+        entries = countVaultEntries(this.deps.db)
+      } catch {
+        entries = 0
+      }
+      if (entries > 0) {
+        // The key file is gone but the ciphertext rows are not: initializing
+        // would make every stored secret undecryptable.
+        const failure = new RemoteError(
+          'vault-not-initialized',
+          'the vault key file is missing but the vault still holds entries; restore the key file',
+          {},
+        )
+        this.audit({
+          actor: 'ui',
+          action: 'vault_unlock',
+          detail: { ok: false, error: failure.code },
+        })
+        throw failure
+      }
+    }
+    try {
+      if (firstRun) await session.initialize(passphrase)
+      else await session.unlock(passphrase)
+    } catch (error) {
+      const failure = vaultFailure(error)
+      this.audit({
+        actor: 'ui',
+        action: 'vault_unlock',
+        detail: { ok: false, error: failure.code },
+      })
+      throw failure
+    }
+    const after = this.sessionStatus()
+    this.audit({
+      actor: 'ui',
+      action: 'vault_unlock',
+      detail: { ok: true, initialized: after.initialized === true },
+    })
+    return {
+      ok: true,
+      initialized: after.initialized === true,
+      ...(after.protectorKind === undefined ? {} : { protectorKind: after.protectorKind }),
+    }
+  }
+
+  /**
+   * Drop the in-memory vault key.
+   *
+   * @param signal Caller cancellation.
+   * @returns `{ ok: true }` whether or not the vault was unlocked.
+   */
+  async vaultLock(signal?: AbortSignal): Promise<{ ok: boolean }> {
+    throwIfAborted(signal)
+    const session = this.deps.vaultSession
+    if (session !== undefined) {
+      try {
+        session.lock()
+      } catch (error) {
+        throw vaultFailure(error)
+      }
+      this.audit({ actor: 'ui', action: 'vault_lock', detail: { ok: true } })
+    }
+    return { ok: true }
+  }
+
+  /**
+   * List entry metadata. Ciphertext, nonce, tag and fingerprint never leave.
+   *
+   * @param signal Caller cancellation.
+   * @returns Whether the vault is unlocked plus the metadata rows.
+   */
+  async vaultList(signal?: AbortSignal): Promise<{ unlocked: boolean; items: VaultListItem[] }> {
+    throwIfAborted(signal)
+    const status = this.sessionStatus()
+    const items = listVaultEntries(this.deps.db).map((row) => ({
+      id: row.id,
+      name: row.name,
+      auto: row.auto,
+      allowlist: [...row.allowlist],
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      lastUsedAt: row.lastUsedAt,
+      uses: row.uses,
+    }))
+    return { unlocked: status.unlocked === true, items }
+  }
+
+  /**
+   * Seal one new entry under the vault master key.
+   *
+   * @param input `{ label, secret }`.
+   * @param signal Caller cancellation.
+   * @returns `{ ok, id, placeholder }`; the secret is never echoed.
+   */
+  async vaultAdd(
+    input: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; id: string; placeholder: string }> {
+    throwIfAborted(signal)
+    const session = this.requireVault()
+    const record = recordOf(input, 'input')
+    const label = auditLabel(requiredText(record.label, 'label', MAX_VAULT_LABEL_CHARS))
+    if (typeof record.secret !== 'string' || record.secret.trim() === '') {
+      throw invalidInput('secret', 'must be a non-empty string')
+    }
+    const secret = record.secret
+    const maxBytes = this.deps.config.vault.maxEntryBytes ?? 65536
+    try {
+      assertEntrySize(secret, maxBytes)
+    } catch (error) {
+      throw invalidInput('secret', error instanceof Error ? error.message : 'is too large')
+    }
+    const at = nowMs()
+    const db = this.deps.db
+    let fingerprint: string | null = null
+    try {
+      fingerprint =
+        typeof session.fingerprint === 'function' ? session.fingerprint(secret) : null
+    } catch (error) {
+      throw vaultFailure(error)
+    }
+    if (fingerprint !== null) {
+      const existing = findByFingerprint(db, fingerprint)
+      if (existing !== null) {
+        touchVaultEntry(db, existing.id, at)
+        this.audit({
+          actor: 'ui',
+          action: 'vault_add',
+          memoryId: existing.id,
+          detail: { id: existing.id, label, deduplicated: true },
+        })
+        return { ok: true, id: existing.id, placeholder: makePlaceholder(existing.id) }
+      }
+    }
+    const id = newVaultId()
+    try {
+      const blob = session.sealEntry(secret, vaultEntryAad(id))
+      addVaultEntry(db, {
+        id,
+        name: label,
+        ciphertext: blob.ciphertext,
+        nonce: blob.nonce,
+        tag: blob.tag,
+        allowlist: [],
+        auto: false,
+        fingerprint,
+        meta: { source: 'ui' },
+        createdAt: at,
+        updatedAt: at,
+      })
+    } catch (error) {
+      throw vaultFailure(error)
+    }
+    this.audit({
+      actor: 'ui',
+      action: 'vault_add',
+      memoryId: id,
+      detail: { id, label, deduplicated: false },
+    })
+    return { ok: true, id, placeholder: makePlaceholder(id) }
+  }
+
+  /**
+   * Re-encrypt one entry with a fresh nonce; the secret and id stay the same.
+   *
+   * @param input `{ id }`.
+   * @param signal Caller cancellation.
+   * @returns `{ ok, id }`.
+   */
+  async vaultRotate(input: unknown, signal?: AbortSignal): Promise<{ ok: boolean; id: string }> {
+    throwIfAborted(signal)
+    const session = this.requireVault()
+    const record = recordOf(input, 'input')
+    const id = requiredId(record.id)
+    const row = getVaultEntry(this.deps.db, id)
+    if (row === null) {
+      throw new RemoteError('vault-not-found', `vault entry ${id} does not exist`, {})
+    }
+    try {
+      const secret = session.openEntry(
+        { ciphertext: row.ciphertext, nonce: row.nonce, tag: row.tag },
+        vaultEntryAad(id),
+      )
+      const blob = session.sealEntry(secret, vaultEntryAad(id))
+      updateVaultEntry(this.deps.db, id, {
+        ciphertext: blob.ciphertext,
+        nonce: blob.nonce,
+        tag: blob.tag,
+        updatedAt: nowMs(),
+      })
+    } catch (error) {
+      throw vaultFailure(error)
+    }
+    this.audit({ actor: 'ui', action: 'vault_rotate', memoryId: id, detail: { id } })
+    return { ok: true, id }
+  }
+
+  /**
+   * Delete one entry as the user (the model-callable path is approval-gated).
+   *
+   * @param input `{ id }`.
+   * @param signal Caller cancellation.
+   * @returns `{ ok, id, deleted }`; an already-gone id reports `deleted: false`.
+   */
+  async vaultRemove(
+    input: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; id: string; deleted: boolean }> {
+    throwIfAborted(signal)
+    const record = recordOf(input, 'input')
+    const id = requiredId(record.id)
+    const result = removeVaultEntry({ db: this.deps.db }, id)
+    return { ok: true, id: result.id, deleted: result.deleted }
+  }
+
+  /**
+   * Recent `vault_*` audit rows with redacted, bounded details.
+   *
+   * @param input `{ limit? }`.
+   * @param signal Caller cancellation.
+   * @returns The newest rows, each with action, time and sanitized detail.
+   */
+  async vaultAudit(
+    input: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ items: VaultAuditItem[] }> {
+    throwIfAborted(signal)
+    const raw = input === undefined ? {} : recordOf(input, 'input')
+    const limit = pageLimit(raw.limit, DEFAULT_HISTORY_LIMIT)
+    const rows = this.deps.db
+      .prepare(
+        `SELECT at, action, detail FROM audit_log
+          WHERE action GLOB 'vault_*'
+          ORDER BY id DESC LIMIT ?`,
+      )
+      .all(limit) as Array<Record<string, unknown>>
+    const items = rows.map((row) => {
+      const parsed = jsonRecordOf(row.detail)
+      return {
+        action: String(row.action ?? ''),
+        at: finiteNumber(row.at, 0),
+        detail: parsed === null ? sanitizeDetail(row.detail ?? null) : sanitizeDetail(parsed),
+      }
+    })
+    return { items }
+  }
+
+  /**
+   * Run the mechanical/semantic dream now from the UI.
+   *
+   * Failures are reported in-band (`busy`, `error`) because a busy scheduler or
+   * a disabled schedule is a normal UI state, not an exceptional one.
+   *
+   * @param input `{ trigger? }`; the trigger labels the audit row.
+   * @param signal Caller cancellation.
+   * @returns `{ ok, runId?, stats? }` or a busy/error result.
+   */
+  async dreamRun(input: unknown, signal?: AbortSignal): Promise<DreamRunResult> {
+    throwIfAborted(signal)
+    const raw = input === undefined ? {} : recordOf(input, 'input')
+    const trigger = dreamTrigger(raw.trigger)
+    if (this.deps.config.dream.enabled === false) {
+      return { ok: false, error: 'dream-disabled' }
+    }
+    const scheduler = this.deps.scheduler
+    if (scheduler === undefined) return { ok: false, error: 'dream-unavailable' }
+    if (scheduler.isRunning()) return { ok: false, busy: true }
+    let stats: DreamStats | null
+    try {
+      stats = await scheduler.runNow()
+    } catch {
+      stats = null
+    }
+    if (stats === null) {
+      this.audit({ actor: 'ui', action: 'dream.run', detail: { trigger, ok: false } })
+      return { ok: false, error: 'dream-failed' }
+    }
+    const runRow = this.deps.db
+      .prepare('SELECT id FROM dream_runs WHERE started_at = ? ORDER BY id DESC LIMIT 1')
+      .get(stats.ranAt) as { id?: unknown } | undefined
+    const runId = typeof runRow?.id === 'number' ? runRow.id : undefined
+    this.audit({
+      actor: 'ui',
+      action: 'dream.run',
+      detail: {
+        trigger,
+        ok: true,
+        tierChanges: stats.tierChanges,
+        forgotten: stats.forgotten,
+        hitsPruned: stats.hitsPruned,
+      },
+    })
+    return {
+      ok: true,
+      ...(runId === undefined ? {} : { runId }),
+      stats: boundedDreamStats(stats),
+    }
+  }
+
+  /**
+   * The newest stored dream runs with a bounded stats summary.
+   *
+   * @param input `{ limit? }`.
+   * @param signal Caller cancellation.
+   * @returns Newest runs first.
+   */
+  async dreamHistory(input: unknown, signal?: AbortSignal): Promise<{ items: DreamRunView[] }> {
+    throwIfAborted(signal)
+    const raw = input === undefined ? {} : recordOf(input, 'input')
+    const limit = pageLimit(raw.limit, DEFAULT_HISTORY_LIMIT)
+    const rows = this.deps.db
+      .prepare(
+        `SELECT id, started_at, finished_at, trigger, stats, errors
+           FROM dream_runs
+          ORDER BY id DESC
+          LIMIT ?`,
+      )
+      .all(limit) as Array<Record<string, unknown>>
+    return { items: rows.map((row) => dreamRunViewOf(row)) }
+  }
+
+  /**
+   * Store, vault and provider health summary for the dream/health page.
+   *
+   * @param signal Caller cancellation.
+   * @returns Sizes, counts, vault state, last run and provider configuration.
+   */
+  async health(signal?: AbortSignal): Promise<MemoryHealthView> {
+    throwIfAborted(signal)
+    const db = this.deps.db
+    const config = this.deps.config
+    const count = (sql: string): number => {
+      const row = db.prepare(sql).get() as { total?: unknown } | undefined
+      return finiteNumber(row?.total, 0)
+    }
+    const byTier: Record<number, number> = { 1: 0, 2: 0, 3: 0 }
+    for (const row of db.prepare('SELECT tier, COUNT(*) AS total FROM memories GROUP BY tier').all() as Array<Record<string, unknown>>) {
+      byTier[finiteNumber(row.tier, 0)] = finiteNumber(row.total, 0)
+    }
+    const byStatus: Record<string, number> = { active: 0, archived: 0 }
+    for (const row of db.prepare('SELECT status, COUNT(*) AS total FROM memories GROUP BY status').all() as Array<Record<string, unknown>>) {
+      byStatus[String(row.status ?? '')] = finiteNumber(row.total, 0)
+    }
+    const pageCount = db.prepare('PRAGMA page_count').get() as { page_count?: unknown } | undefined
+    const pageSize = db.prepare('PRAGMA page_size').get() as { page_size?: unknown } | undefined
+    const dbBytes = finiteNumber(pageCount?.page_count, 0) * finiteNumber(pageSize?.page_size, 0)
+    let walBytes = 0
+    try {
+      walBytes = statSync(join(resolveDataDir(config.dataDir), `${DB_FILE_NAME}-wal`)).size
+    } catch {
+      walBytes = 0
+    }
+    let entryCount = 0
+    try {
+      entryCount = countVaultEntries(db)
+    } catch {
+      entryCount = 0
+    }
+    const dreamRow = db
+      .prepare(
+        'SELECT started_at, finished_at, trigger, errors FROM dream_runs ORDER BY id DESC LIMIT 1',
+      )
+      .get() as Record<string, unknown> | undefined
+    let lastRun: MemoryHealthView['dream']['lastRun'] = null
+    if (dreamRow !== undefined) {
+      const startedAt = nullableNumber(dreamRow.started_at)
+      const finishedAt = nullableNumber(dreamRow.finished_at)
+      const errors = dreamRow.errors
+      const ok = finishedAt !== null && (errors === null || errors === undefined)
+      lastRun = {
+        at: startedAt ?? 0,
+        trigger: String(dreamRow.trigger ?? ''),
+        ok,
+        durationMs:
+          startedAt !== null && finishedAt !== null ? Math.max(0, finishedAt - startedAt) : null,
+      }
+    }
+    return {
+      dbBytes,
+      walBytes,
+      counts: {
+        memories: count('SELECT COUNT(*) AS total FROM memories'),
+        byTier,
+        byStatus,
+        projectIndex: count("SELECT COUNT(*) AS total FROM memories WHERE kind = 'project_index'"),
+      },
+      vault: { ...this.sessionStatus(), entryCount },
+      dream: { lastRun },
+      providers: {
+        embedding: {
+          configured:
+            config.embedding.enabled === true &&
+            config.embedding.baseURL.trim() !== '' &&
+            config.embedding.model.trim() !== '',
+        },
+        rerank: {
+          configured:
+            config.rerank.enabled === true &&
+            config.rerank.baseURL.trim() !== '' &&
+            (config.rerank.protocol === 'tei' || config.rerank.model.trim() !== ''),
+        },
+        extraction: {
+          configured:
+            config.extraction.enabled === true &&
+            (config.extraction.model.trim() === 'session' ||
+              (config.extraction.provider.trim() !== '' &&
+                config.extraction.model.trim() !== '')),
+        },
+      },
+    }
+  }
 }
 
 // Attach the Remote markers once, before any instance is constructed.
@@ -1189,4 +2265,98 @@ function optionalTier(value: unknown): number | undefined {
 function requireQuery(value: unknown): string {
   if (typeof value !== 'string') throw invalidInput('query', 'must be a string')
   return value
+}
+
+/** Validate the dream trigger label the UI may pass. */
+function dreamTrigger(value: unknown): 'manual' | 'daily' | 'idle' {
+  if (value === undefined) return 'manual'
+  if (value === 'manual' || value === 'daily' || value === 'idle') return value
+  throw invalidInput('trigger', 'must be manual, daily or idle')
+}
+
+/**
+ * Bounded, redacted copy of a fresh dream report.
+ *
+ * The report is model/tool output that may quote provider diagnostics; the UI
+ * only needs its counts, but the wire should still carry no unbounded or
+ * secret-shaped warning text.
+ */
+function boundedDreamStats(stats: DreamStats): DreamStats {
+  const bounded: DreamStats = {
+    ...stats,
+    warnings: stats.warnings.map((warning) => runText(warning) ?? '').filter((line) => line !== ''),
+  }
+  const semantic = stats.semantic
+  if (semantic !== undefined) {
+    bounded.semantic = {
+      ...semantic,
+      warnings: semantic.warnings
+        .map((warning) => runText(warning) ?? '')
+        .filter((line) => line !== ''),
+      errors: semantic.errors.map((error) => runText(error) ?? '').filter((line) => line !== ''),
+    }
+  }
+  return bounded
+}
+
+/** Bounded stats summary of one stored dream report. */
+function dreamStatsViewOf(value: unknown): DreamRunStatsView | null {  const record = jsonRecordOf(value)
+  if (record === null) return null
+  const view: DreamRunStatsView = {
+    tierChanges: finiteNumber(record.tierChanges, 0),
+    forgotten: finiteNumber(record.forgotten, 0),
+    hitsPruned: finiteNumber(record.hitsPruned, 0),
+    vacuumed: record.vacuumed === true,
+    warnings: runTextList(record.warnings),
+  }
+  const semanticValue = record.semantic
+  if (
+    semanticValue !== null &&
+    typeof semanticValue === 'object' &&
+    !Array.isArray(semanticValue)
+  ) {
+    const semantic = semanticValue as Record<string, unknown>
+    view.semantic = {
+      merges: finiteNumber(semantic.merges, 0),
+      superseded: finiteNumber(semantic.superseded, 0),
+      summarized: finiteNumber(semantic.summarized, 0),
+      llmCalls: finiteNumber(semantic.llmCalls, 0),
+      projectIndexed: finiteNumber(semantic.projectIndexed, 0),
+      aborted: semantic.aborted === true,
+      truncated: semantic.truncated === true,
+      warnings: runTextList(semantic.warnings),
+      errors: runTextList(semantic.errors),
+    }
+  }
+  return view
+}
+
+/** Bounded error text of one stored dream run, or `null` when it succeeded. */
+function dreamErrorText(value: unknown): string | null {
+  if (value === null || value === undefined) return null
+  if (typeof value !== 'string') return runText(String(value)) ?? 'error'
+  const record = jsonRecordOf(value)
+  if (record !== null) {
+    if (typeof record.message === 'string') return runText(record.message) ?? 'error'
+    return runText(JSON.stringify(record)) ?? 'error'
+  }
+  return runText(value) ?? 'error'
+}
+
+/** Project one stored `dream_runs` row into its public view. */
+function dreamRunViewOf(row: Record<string, unknown>): DreamRunView {
+  const startedAt = nullableNumber(row.started_at)
+  const finishedAt = nullableNumber(row.finished_at)
+  const errors = dreamErrorText(row.errors)
+  return {
+    id: finiteNumber(row.id, 0),
+    trigger: String(row.trigger ?? ''),
+    startedAt: startedAt ?? 0,
+    finishedAt,
+    durationMs:
+      startedAt !== null && finishedAt !== null ? Math.max(0, finishedAt - startedAt) : null,
+    ok: finishedAt !== null && errors === null,
+    stats: dreamStatsViewOf(row.stats),
+    errors,
+  }
 }

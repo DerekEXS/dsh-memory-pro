@@ -460,7 +460,7 @@ function MemoriesPage(props) {
 
   return h(
     'div',
-    { style: styles.mainPage },
+    { style: props.embedded === true ? styles.page : styles.mainPage },
     h('h1', { style: styles.pageTitle }, t('memoriesTitle')),
     h('p', { style: styles.pageLead }, t('listIntro')),
 
