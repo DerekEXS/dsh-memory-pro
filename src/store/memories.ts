@@ -59,6 +59,11 @@ export interface MergePatch {
   l0: string
   /** New structured overview. */
   l1: string
+  /**
+   * New full text. When absent (or blank) the stored `l2` is kept: a merge that
+   * has no better source must not erase the full text it already had.
+   */
+  l2?: string
   /** Complete replacement tag set. */
   tags: readonly string[]
   /** New usefulness score in [0, 1]. */
@@ -410,7 +415,9 @@ function mergeProvenance(
  * Apply a merge to one memory: new text, tags, importance and provenance.
  *
  * `search_text` is rebuilt in the same statement, so the `memories_au` trigger
- * keeps the FTS index in sync and no stale text is searchable. The caller owns
+ * keeps the FTS index in sync and no stale text is searchable. A supplied `l2`
+ * replaces the stored full text; an absent one keeps it (`COALESCE`), so a
+ * merge never drops the source text without a replacement. The caller owns
  * the surrounding transaction; an unknown id reports `false` instead of
  * throwing so a decision made a moment earlier can degrade to `CREATE`.
  *
@@ -431,6 +438,7 @@ export function applyMerge(db: DatabaseSync, id: string, patch: MergePatch): boo
     throw new Error('memory tags must be a list of non-empty strings')
   }
   const tags = patch.tags.map((tag) => tag.trim())
+  const fullText = typeof patch.l2 === 'string' && patch.l2.trim() !== '' ? patch.l2.trim() : null
   const importance =
     typeof patch.importance === 'number' && Number.isFinite(patch.importance) ? patch.importance : 0.5
   const updatedAt =
@@ -445,13 +453,14 @@ export function applyMerge(db: DatabaseSync, id: string, patch: MergePatch): boo
   const result = db
     .prepare(
       `UPDATE memories
-          SET l0 = ?, l1 = ?, tags = ?, importance = ?, provenance = ?,
-              search_text = ?, updated_at = ?
+          SET l0 = ?, l1 = ?, l2 = COALESCE(?, l2), tags = ?, importance = ?,
+              provenance = ?, search_text = ?, updated_at = ?
         WHERE id = ?`,
     )
     .run(
       patch.l0.trim(),
       patch.l1.trim(),
+      fullText,
       JSON.stringify(tags),
       importance,
       provenance,
@@ -486,13 +495,13 @@ export function archiveMemory(db: DatabaseSync, id: string, at: number): boolean
  * Record one typed edge between two memories.
  *
  * Links are append-only: `SUPERSEDE` writes `from_id = new memory`,
- * `to_id = archived memory`, `rel = 'supersedes'`, which is what the timeline
+ * `to_id = archived memory`, `rel = 'supersede'`, which is what the timeline
  * view reads. The caller owns the surrounding transaction.
  *
  * @param db Open database.
  * @param fromId Source memory id.
  * @param toId Target memory id.
- * @param rel Relation name, e.g. `supersedes`.
+ * @param rel Relation name, e.g. `supersede`.
  * @param at Event time written to `created_at`.
  * @throws {Error} on an empty id or relation name.
  */

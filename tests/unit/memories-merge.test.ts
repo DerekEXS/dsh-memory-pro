@@ -110,6 +110,30 @@ test('applyMerge rewrites the text, rebuilds search text and unions provenance',
   })
 })
 
+test('applyMerge keeps the stored full text unless the merge supplies one', () => {
+  withDb((db) => {
+    const id = saveMemory(db, {
+      scope: 'user',
+      kind: 'preference',
+      l0: 'Uses npm',
+      l1: 'The user uses npm for package management.',
+      l2: 'Old full text about npm.',
+    })
+    const base = {
+      l0: 'Prefers pnpm',
+      l1: 'The user prefers pnpm for package management.',
+      tags: ['pnpm'],
+      importance: 0.7,
+    }
+
+    applyMerge(db, id, { ...base, updatedAt: 1 })
+    assert.equal(getMemory(db, id)?.l2, 'Old full text about npm.', 'absent l2 keeps the stored one')
+
+    applyMerge(db, id, { ...base, l2: 'New full text about pnpm.', updatedAt: 2 })
+    assert.equal(getMemory(db, id)?.l2, 'New full text about pnpm.', 'a supplied l2 replaces it')
+  })
+})
+
 test('applyMerge keeps the stored session and grounding of earlier evidence', () => {
   withDb((db) => {
     const id = seed(db)
@@ -185,12 +209,12 @@ test('addMemoryLink stores one typed edge', () => {
     const from = seed(db)
     const to = seed(db)
 
-    addMemoryLink(db, from, to, 'supersedes', 1234)
+    addMemoryLink(db, from, to, 'supersede', 1234)
 
     const row = db
       .prepare('SELECT from_id, to_id, rel, created_at FROM memory_links')
       .get() as Record<string, unknown> | undefined
-    assert.deepEqual({ ...row }, { from_id: from, to_id: to, rel: 'supersedes', created_at: 1234 })
-    assert.throws(() => addMemoryLink(db, '', to, 'supersedes', 1), /from/)
+    assert.deepEqual({ ...row }, { from_id: from, to_id: to, rel: 'supersede', created_at: 1234 })
+    assert.throws(() => addMemoryLink(db, '', to, 'supersede', 1), /from/)
   })
 })

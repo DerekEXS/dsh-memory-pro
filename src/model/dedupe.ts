@@ -13,7 +13,10 @@
  *
  * The model call is untrusted and optional: any transport or parser failure
  * degrades to {@link fallbackDecision}, which never throws. That keeps a model
- * outage from ever costing a conversation its memory writes.
+ * outage from failing a conversation turn, but it is not free: the fallback can
+ * decide `SKIP`, so a high-similarity candidate is not stored on that path. The
+ * caller can observe the degradation through `onFallback` and report it without
+ * ever seeing the model output.
  */
 import {
   MAX_L0_CHARS,
@@ -409,15 +412,20 @@ function buildDedupUserText(
  * The model is skipped entirely when nothing is similar (the answer is
  * `CREATE` by definition), and every failure — transport, malformed response,
  * unknown target — degrades to {@link fallbackDecision}. This function never
- * rejects.
+ * rejects. `onFallback` is called (once per candidate) only for a degraded
+ * fallback; it receives no argument on purpose, so the caller cannot log the
+ * model output that failed to parse.
  *
- * @param deps Generator, similar memories and the new candidate.
+ * @param deps Generator, similar memories, the new candidate and an optional
+ *   degradation callback.
  * @returns The decision to apply.
  */
 export async function decideDedup(deps: {
   generate: LlmJsonGenerator
   similar: CandidateRef[]
   candidate: { l0: string; l1: string; kind: string }
+  /** Called when the model path degraded and the similarity fallback decided. */
+  onFallback?: (error?: unknown) => void
 }): Promise<DedupDecision> {
   const similar = Array.isArray(deps.similar) ? deps.similar : []
   if (similar.length === 0) return fallbackDecision([], DEDUP_FALLBACK_THRESHOLD)
@@ -431,6 +439,11 @@ export async function decideDedup(deps: {
       similar.map((ref) => ref.id),
     )
   } catch {
+    try {
+      deps.onFallback?.()
+    } catch {
+      // An observer must never turn a degradation into a failure.
+    }
     return fallbackDecision(similar, DEDUP_FALLBACK_THRESHOLD)
   }
 }

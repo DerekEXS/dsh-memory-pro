@@ -13,6 +13,7 @@ import {
   type MemoryScope,
   type SaveMemoryInput,
 } from './store/memories.ts'
+import { redactSecrets } from './util/redact.ts'
 
 const SAVE_PARAMETERS = {
   type: 'object',
@@ -411,6 +412,28 @@ function collectCounts(
   return { total, byTier, byScope, dbBytes }
 }
 
+/**
+ * Redact a manually saved memory before it is stored.
+ *
+ * The extraction pipeline scans the conversation before the model sees it, but
+ * `memory_save` is called directly by the agent with text that may quote a
+ * credential from anywhere. The stored `l0`/`l1`/`l2` therefore pass the same
+ * scanner: a secret becomes `[REDACTED:<pattern>]` instead of living in the
+ * database (and in every later prompt or export).
+ *
+ * @param input Validated save arguments.
+ * @returns The same fields with every detected secret replaced.
+ */
+function redactSaveInput(input: SaveMemoryInput): SaveMemoryInput {
+  const redacted: SaveMemoryInput = {
+    ...input,
+    l0: redactSecrets(input.l0),
+    l1: redactSecrets(input.l1),
+  }
+  if (typeof input.l2 === 'string') redacted.l2 = redactSecrets(input.l2)
+  return redacted
+}
+
 function parseSaveArgs(args: unknown): SaveMemoryInput {
   const record = requireRecord(args)
   const scope = requireString(record, 'scope')
@@ -517,7 +540,7 @@ export function createMemoryTools(
         render: (_args, value) => text(`Saved memory ${(value as { id: string }).id}`),
       },
       async execute(args: unknown): Promise<unknown> {
-        return { id: saveMemory(db, parseSaveArgs(args)) }
+        return { id: saveMemory(db, redactSaveInput(parseSaveArgs(args))) }
       },
     },
     {

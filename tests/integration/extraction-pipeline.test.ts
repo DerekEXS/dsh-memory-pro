@@ -9,7 +9,7 @@ import { Config } from '../../src/config.ts'
 import { apply } from '../../src/index.ts'
 import { encodeVector } from '../../src/retrieval/vectors.ts'
 import { openDb } from '../../src/store/db.ts'
-import { saveMemory, setMemoryVector } from '../../src/store/memories.ts'
+import { saveMemory, archiveMemory, setMemoryVector } from '../../src/store/memories.ts'
 import type { AutoCaptureHook } from '../../src/util/redact.ts'
 
 /** Signature the fake embedder reports; seeded vectors must carry it. */
@@ -146,12 +146,16 @@ function message(id: string, role: string, text: string): unknown {
 }
 
 /** A structurally valid live agent with a fake session log. */
-function fakeAgent(options: { sessionId: string; messages: unknown[] }): unknown {
+function fakeAgent(options: {
+  sessionId: string
+  messages: unknown[]
+  header?: Record<string, unknown>
+}): unknown {
   return {
     id: 'agent-1',
     session: {
       id: options.sessionId,
-      header: {},
+      header: options.header ?? {},
       deriveMessages: () => options.messages,
     },
   }
@@ -229,7 +233,7 @@ function seedMemory(
 }
 
 /** Configuration with a fake, reachable embedding provider. */
-function embeddingConfig(dataDir: string) {
+function embeddingConfig(dataDir: string, extraction: Record<string, unknown> = {}) {
   return Config({
     dataDir,
     embedding: {
@@ -241,7 +245,7 @@ function embeddingConfig(dataDir: string) {
       apiKeyRef: 'fake-key',
     },
     rerank: { enabled: false },
-    extraction: { debounceMs: 5 },
+    extraction: { debounceMs: 5, ...extraction },
   })
 }
 
@@ -337,6 +341,31 @@ function pnpmTurn(harness: Harness): void {
   )
 }
 
+/** The same turn, delivered by a delegated (project-scoped) session. */
+function projectTurn(harness: Harness): void {
+  stopTurn(
+    harness,
+    fakeAgent({
+      sessionId: 'session-project',
+      header: { delegationDepth: 1, cwd: 'E:/repo' },
+      messages: [
+        message('p1', 'user', 'We use pnpm here, not npm.'),
+        message('p2', 'assistant', 'Noted, pnpm it is.'),
+      ],
+    }),
+  )
+}
+
+/** Archive one seeded memory through a separate connection. */
+function archiveSeededMemory(dataDir: string, id: string): void {
+  const db = openDb(dataDir)
+  try {
+    archiveMemory(db, id, Date.now())
+  } finally {
+    db.close()
+  }
+}
+
 test('a secret in the conversation never reaches the model or the store', async () => {
   const dataDir = makeDataDir()
   const harness = makeHarness([
@@ -383,7 +412,13 @@ test('a secret in the conversation never reaches the model or the store', async 
     const audit = auditText(dataDir)
     assert.match(audit, /"action":"create"/)
     assert.doesNotMatch(audit, new RegExp(SECRET_MARKER), 'audit rows never carry the secret')
-    assert.deepEqual(harness.warnings, [])
+    assert.equal(harness.warnings.length, 1, 'the redaction fallback is reported once')
+    const logged = harness.warnings
+      .map((entry) => (Array.isArray(entry) ? entry.join(' ') : String(entry)))
+      .join('\n')
+    assert.match(logged, /capture degraded/i)
+    assert.match(logged, /1 secret/i)
+    assert.doesNotMatch(logged, new RegExp(SECRET_MARKER), 'the warning carries no value')
   } finally {
     harness.dispose()
   }
@@ -482,7 +517,364 @@ test('autoCapture disabled keeps the vault hook unused', async () => {
     assert.equal(captured, 0)
     assert.match(promptText(harness.requests[0]), /\[REDACTED:openai-key\]/)
     assert.doesNotMatch(promptText(harness.requests[0]), new RegExp(SECRET_MARKER))
+    assert.deepEqual(harness.warnings, [], 'an opt-out is not a degradation')
   } finally {
+    harness.dispose()
+  }
+})
+
+test('vault.enabled=false keeps the vault hook unused', async () => {
+  const dataDir = makeDataDir()
+  let captured = 0
+  const hook: AutoCaptureHook = {
+    async capture() {
+      captured += 1
+      return '{{vault:unused}}'
+    },
+  }
+  const harness = makeHarness([extractionResponse([])])
+  try {
+    apply(
+      harness.ctx,
+      Config({
+        dataDir,
+        embedding: { enabled: false },
+        rerank: { enabled: false },
+        extraction: { debounceMs: 5 },
+        vault: { enabled: false },
+      }),
+      { autoCaptureHook: hook },
+    )
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', `The key is ${SECRET}.`),
+          message('m2', 'assistant', 'Noted.'),
+        ],
+      }),
+    )
+
+    await waitFor(() => harness.requests.length === 1, 'one extraction request')
+    assert.equal(captured, 0, 'the disabled vault is never called')
+    assert.match(promptText(harness.requests[0]), /\[REDACTED:openai-key\]/)
+    assert.deepEqual(harness.warnings, [], 'an intentionally disabled vault is not a warning')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('a failing vault hook degrades to redaction with one value-free warning', async () => {
+  const dataDir = makeDataDir()
+  const hook: AutoCaptureHook = {
+    async capture(secret) {
+      throw new Error(`vault unavailable for ${secret.value}`)
+    },
+  }
+  const harness = makeHarness([extractionResponse([])])
+  try {
+    apply(harness.ctx, plainConfig(dataDir), { autoCaptureHook: hook })
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', `The key is ${SECRET}.`),
+          message('m2', 'assistant', 'Noted.'),
+        ],
+      }),
+    )
+
+    await waitFor(() => harness.requests.length === 1, 'one extraction request')
+    assert.match(promptText(harness.requests[0]), /\[REDACTED:openai-key\]/)
+    assert.doesNotMatch(promptText(harness.requests[0]), new RegExp(SECRET_MARKER))
+
+    assert.equal(harness.warnings.length, 1, 'one warning per batch')
+    const logged = harness.warnings
+      .map((entry) => (Array.isArray(entry) ? entry.join(' ') : String(entry)))
+      .join('\n')
+    assert.match(logged, /capture degraded/i)
+    assert.match(logged, /1 secret/i)
+    assert.doesNotMatch(logged, new RegExp(SECRET_MARKER), 'the warning carries no value')
+    assert.doesNotMatch(logged, /vault unavailable for/, 'the hook error text is not logged')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('a stale secret never reaches the dedupe prompt or the audit log', async () => {
+  const dataDir = makeDataDir()
+  const staleId = seedMemory(dataDir, {
+    scope: 'user',
+    kind: 'fact',
+    l0: 'Old deployment note',
+    l1: `The deployment used ${SECRET} as its key.`,
+    tags: [],
+  })
+  const dedup = dedupResponse({
+    action: 'SKIP',
+    targetId: staleId,
+    reason: `the stored note already says ${SECRET}`,
+  })
+  const harness = makeHarness([extractionResponse([pnpmCandidate()]), dedup])
+  const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    pnpmTurn(harness)
+
+    await waitFor(() => auditCount(dataDir, 'skip') === 1, 'one skip audit row')
+
+    assert.equal(harness.requests.length, 2)
+    const prompt = promptText(harness.requests[1])
+    assert.doesNotMatch(prompt, new RegExp(SECRET_MARKER), 'the stored row is redacted in the prompt')
+    assert.match(prompt, /\[REDACTED:openai-key\]/)
+
+    const audit = auditText(dataDir)
+    assert.doesNotMatch(audit, new RegExp(SECRET_MARKER), 'the model reason is redacted before audit')
+    assert.match(audit, /\[REDACTED:openai-key\]/)
+  } finally {
+    fetch.restore()
+    harness.dispose()
+  }
+})
+
+test('dedupTopK = 0 still stores the candidate embedding', async () => {
+  const dataDir = makeDataDir()
+  seedMemory(
+    dataDir,
+    {
+      scope: 'user',
+      kind: 'fact',
+      l0: 'An unrelated stored memory',
+      l1: 'This row must not be compared with the candidate.',
+    },
+    [1, 0, 0, 0],
+  )
+  const harness = makeHarness([extractionResponse([pnpmCandidate()])])
+  const fetch = installEmbeddingFetch(() => [0.6, 0.8, 0, 0])
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir, { dedupTopK: 0 }))
+    pnpmTurn(harness)
+
+    await waitFor(() => memoryCount(dataDir) === 2, 'the candidate is created')
+
+    assert.equal(harness.requests.length, 1, 'the dedupe model is not asked')
+    const created = queryAll(
+      dataDir,
+      'SELECT vector, embedding_signature FROM memories WHERE l0 = ?',
+      pnpmCandidate().l0,
+    )[0]
+    assert.ok(created, 'the candidate row exists')
+    assert.notEqual(created?.vector, null, 'the embedding is still written')
+    assert.equal(created?.embedding_signature, EMBEDDING_SIGNATURE)
+    assert.ok(
+      fetch.inputs.some((text) => text.includes('Prefers pnpm over npm')),
+      'the candidate was embedded',
+    )
+  } finally {
+    fetch.restore()
+    harness.dispose()
+  }
+})
+
+test('the vector prefilter ignores memories below the dedupe threshold', async () => {
+  const dataDir = makeDataDir()
+  seedMemory(
+    dataDir,
+    {
+      scope: 'user',
+      kind: 'preference',
+      l0: 'Uses yarn',
+      l1: 'The user uses yarn for package management.',
+    },
+    [0, 1, 0, 0],
+  )
+  const harness = makeHarness([extractionResponse([pnpmCandidate()])])
+  const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    pnpmTurn(harness)
+
+    await waitFor(() => memoryCount(dataDir) === 2, 'the candidate is created')
+
+    assert.equal(harness.requests.length, 1, 'a below-threshold memory never reaches the model')
+    const active = queryAll(dataDir, "SELECT l0 FROM memories WHERE status = 'active'")
+    assert.equal(active.length, 2)
+    assert.ok(active.some((row) => row.l0 === pnpmCandidate().l0))
+  } finally {
+    fetch.restore()
+    harness.dispose()
+  }
+})
+
+test('the vector prefilter only compares memories in the same scope', async () => {
+  const dataDir = makeDataDir()
+  seedMemory(
+    dataDir,
+    {
+      scope: 'user',
+      kind: 'fact',
+      l0: 'A user-scoped memory with the same vector',
+      l1: 'It must not be compared with a project candidate.',
+    },
+    [1, 0, 0, 0],
+  )
+  const harness = makeHarness([extractionResponse([pnpmCandidate()])])
+  const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    projectTurn(harness)
+
+    await waitFor(() => memoryCount(dataDir) === 2, 'the project candidate is created')
+
+    assert.equal(harness.requests.length, 1, 'a user memory never reaches a project dedupe')
+    const rows = queryAll(dataDir, 'SELECT scope, project_key, l0 FROM memories')
+    const created = rows.find((row) => row.l0 === pnpmCandidate().l0)
+    assert.equal(created?.scope, 'project')
+    assert.equal(created?.project_key, 'E:/repo')
+  } finally {
+    fetch.restore()
+    harness.dispose()
+  }
+})
+
+test('the vector prefilter ignores archived memories', async () => {
+  const dataDir = makeDataDir()
+  const archivedId = seedMemory(
+    dataDir,
+    {
+      scope: 'user',
+      kind: 'preference',
+      l0: 'Uses yarn',
+      l1: 'The user uses yarn for package management.',
+    },
+    [1, 0, 0, 0],
+  )
+  archiveSeededMemory(dataDir, archivedId)
+  const harness = makeHarness([extractionResponse([pnpmCandidate()])])
+  const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    pnpmTurn(harness)
+
+    await waitFor(() => memoryCount(dataDir) === 2, 'the candidate is created')
+
+    assert.equal(harness.requests.length, 1, 'an archived memory is never offered to dedupe')
+    const active = queryAll(dataDir, "SELECT l0 FROM memories WHERE status = 'active'")
+    assert.equal(active.length, 1)
+    assert.equal(active[0]?.l0, pnpmCandidate().l0)
+  } finally {
+    fetch.restore()
+    harness.dispose()
+  }
+})
+
+test('a project candidate is deduplicated against project memories', async () => {
+  const dataDir = makeDataDir()
+  const seededId = seedMemory(dataDir, {
+    scope: 'project',
+    projectKey: 'E:/repo',
+    kind: 'preference',
+    l0: 'Uses npm',
+    l1: 'The project uses npm for package management.',
+    tags: ['npm'],
+  }, [1, 0, 0, 0])
+  const dedup = dedupResponse({
+    action: 'MERGE',
+    targetId: seededId,
+    mergedL0: 'Prefers pnpm',
+    mergedL1: 'The project prefers pnpm for package management.',
+    reason: 'same project preference',
+  })
+  const harness = makeHarness([extractionResponse([pnpmCandidate()]), dedup])
+  const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    projectTurn(harness)
+
+    await waitFor(() => auditCount(dataDir, 'merge') === 1, 'one project merge')
+
+    assert.equal(memoryCount(dataDir), 1, 'the project memory is merged, not duplicated')
+    assert.equal(harness.requests.length, 2)
+    assert.match(promptText(harness.requests[1]), new RegExp(seededId))
+    const row = queryAll(dataDir, 'SELECT project_key, l0 FROM memories')[0]
+    assert.equal(row?.project_key, 'E:/repo')
+    assert.equal(row?.l0, 'Prefers pnpm')
+  } finally {
+    fetch.restore()
+    harness.dispose()
+  }
+})
+
+test('a dedupe model failure falls back and reports one value-free warning', async () => {
+  const dataDir = makeDataDir()
+  seedMemory(
+    dataDir,
+    {
+      scope: 'user',
+      kind: 'preference',
+      l0: 'Uses npm',
+      l1: 'The user uses npm for package management.',
+    },
+    [1, 0, 0, 0],
+  )
+  const harness = makeHarness([
+    extractionResponse([pnpmCandidate()]),
+    () => {
+      throw new Error('dedupe provider down')
+    },
+  ])
+  const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    pnpmTurn(harness)
+
+    await waitFor(() => auditCount(dataDir, 'skip') === 1, 'the fallback decision is applied')
+
+    assert.equal(memoryCount(dataDir), 1, 'the fallback skipped the duplicate')
+    assert.equal(harness.requests.length, 2, 'the model was asked and failed')
+    const logged = harness.warnings
+      .map((entry) => (Array.isArray(entry) ? entry.join(' ') : String(entry)))
+      .join('\n')
+    assert.match(logged, /dedupe model degraded/i)
+    assert.match(logged, /1 candidate/i)
+    assert.doesNotMatch(logged, /dedupe provider down/, 'model/transport output is not logged')
+  } finally {
+    fetch.restore()
+    harness.dispose()
+  }
+})
+
+test('a merge stores the candidate full text when one is provided', async () => {
+  const dataDir = makeDataDir()
+  const seededId = seedMemory(dataDir, {
+    scope: 'user',
+    kind: 'preference',
+    l0: 'Uses npm',
+    l1: 'The user uses npm for package management.',
+    l2: 'Old full text about npm.',
+  }, [1, 0, 0, 0])
+  const candidate = { ...pnpmCandidate(), l2: 'New full text about pnpm.' }
+  const dedup = dedupResponse({
+    action: 'MERGE',
+    targetId: seededId,
+    mergedL0: 'Prefers pnpm',
+    mergedL1: 'The user prefers pnpm for package management.',
+    reason: 'same preference',
+  })
+  const harness = makeHarness([extractionResponse([candidate]), dedup])
+  const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    pnpmTurn(harness)
+
+    await waitFor(() => auditCount(dataDir, 'merge') === 1, 'one merge')
+
+    const row = queryAll(dataDir, 'SELECT l2 FROM memories')[0]
+    assert.equal(row?.l2, 'New full text about pnpm.')
+  } finally {
+    fetch.restore()
     harness.dispose()
   }
 })
@@ -625,7 +1017,7 @@ test('a superseded memory is archived and linked to its replacement', async () =
     assert.equal(links.length, 1)
     assert.equal(links[0]?.from_id, replacement?.id)
     assert.equal(links[0]?.to_id, seededId)
-    assert.equal(links[0]?.rel, 'supersedes')
+    assert.equal(links[0]?.rel, 'supersede')
 
     const audit = queryAll(dataDir, 'SELECT * FROM audit_log')[0]
     assert.equal(audit?.action, 'supersede')

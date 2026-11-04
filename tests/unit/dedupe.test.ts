@@ -244,3 +244,36 @@ test('decideDedup falls back when the model targets an unknown memory', async ()
   assert.equal(decision.action, 'SKIP')
   assert.equal(decision.targetId, 'mem-1')
 })
+
+test('decideDedup reports a degraded fallback without leaking the model output', async () => {
+  const generator = createFakeGenerator([new Error('provider down')])
+  const reported: unknown[] = []
+
+  const decision = await decideDedup({
+    generate: generator,
+    similar: [similarMemory('mem-1', 0.91)],
+    candidate: { kind: 'fact', l0: 'New fact', l1: 'A new fact.' },
+    onFallback: (error) => {
+      reported.push(error)
+    },
+  })
+
+  assert.equal(decision.action, 'SKIP')
+  assert.equal(reported.length, 1, 'the fallback is reported once')
+  assert.equal(reported[0], undefined, 'the model output is never forwarded')
+})
+
+test('decideDedup does not report the ordinary no-similar shortcut', async () => {
+  let reported = 0
+
+  await decideDedup({
+    generate: createFakeGenerator([]),
+    similar: [],
+    candidate: { kind: 'fact', l0: 'New fact', l1: 'A new fact.' },
+    onFallback: () => {
+      reported += 1
+    },
+  })
+
+  assert.equal(reported, 0)
+})

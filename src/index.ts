@@ -41,7 +41,7 @@ import {
   type SaveMemoryInput,
 } from './store/memories.ts'
 import { registerMemoryTools } from './tools.ts'
-import { replaceSecrets, scanSecrets, type AutoCaptureHook } from './util/redact.ts'
+import { redactSecrets, replaceSecrets, scanSecrets, type AutoCaptureHook } from './util/redact.ts'
 import { nowMs } from './util/time.ts'
 
 /** Plugin name shown by the Harness. */
@@ -275,26 +275,30 @@ function resolveExtractionRoute(
 }
 
 /**
- * Log one extraction failure without ever throwing.
+ * Log one extraction degradation without ever throwing.
  *
  * Extraction runs beside the conversation: an unconfigured model, a provider
  * error, a malformed response or a closed database must cost a log line and
  * nothing else. The logger itself is treated as optional so a minimal host (or
  * a test context) cannot turn a degradation into an exception.
  *
- * Only the error message is logged. An {@link ExtractionError} message is a
- * stable code plus a short reason; its `detail` field may quote the model output
- * and is deliberately never read here.
+ * The whole line is scanned before it is logged. Only the error message is used
+ * (never an {@link ExtractionError} `detail`, which may quote the model output),
+ * and even that message can echo a value on a transport failure, so it goes
+ * through {@link redactSecrets} like every other sink.
  *
  * @param ctx Plugin context, whose `logger` may be absent.
  * @param message Credential-free description of what failed.
- * @param error Underlying failure; only its message is logged.
+ * @param error Underlying failure; only its message is logged. Omit it for a
+ *   degradation the caller already describes in `message`.
  */
-function warnExtraction(ctx: Context, message: string, error: unknown): void {
-  const reason = error instanceof Error ? error.message : String(error)
+function warnExtraction(ctx: Context, message: string, error?: unknown): void {
+  const detail =
+    error === undefined ? '' : `: ${error instanceof Error ? error.message : String(error)}`
+  const line = redactSecrets(`${message}${detail}`)
   try {
     const logger = (ctx as unknown as { logger?: { warn?: (text: string) => void } }).logger
-    logger?.warn?.(`${message}: ${reason}`)
+    logger?.warn?.(line)
   } catch {
     // Logging must never become the failure it reports.
   }
@@ -498,12 +502,14 @@ function createMemoryRow(
  * Keep only the similar memories at or above the configured prefilter threshold.
  *
  * A hit whose row disappeared between the vector scan and this load is dropped;
- * the remaining refs are what the model may target.
+ * the remaining refs are what the model may target. Their text is redacted on
+ * the way out: a row can predate this pipeline (or come from `memory_save`), so
+ * the dedupe prompt must never be the place a stored secret reaches a model.
  *
  * @param db Open database.
  * @param hits Vector hits, best first.
  * @param threshold Cosine similarity below which a hit is ignored.
- * @returns Similar memories with their stored text and score.
+ * @returns Similar memories with their redacted text and score.
  */
 function similarRefsOf(
   db: DatabaseSync,
@@ -521,7 +527,12 @@ function similarRefsOf(
   for (const hit of accepted) {
     const row = byId.get(hit.id)
     if (row === undefined) continue
-    refs.push({ id: row.id, l0: row.l0, l1: row.l1, score: hit.score })
+    refs.push({
+      id: row.id,
+      l0: redactSecrets(row.l0),
+      l1: redactSecrets(row.l1),
+      score: hit.score,
+    })
   }
   return refs
 }
@@ -562,7 +573,9 @@ function mergedTagsOf(
  * Build the audit detail object of one write decision.
  *
  * Only ids and the model's reason travel here: the candidate text and the
- * conversation never do, so the table cannot accumulate secrets.
+ * conversation never do, so the table cannot accumulate secrets. The reason is
+ * model output, though, and it can restate a credential it read from a stored
+ * memory, so it is redacted before it is written.
  *
  * @param decision Applied decision.
  * @param targetId Target memory, when the action had one.
@@ -571,7 +584,7 @@ function mergedTagsOf(
 function auditDetail(decision: DedupDecision, targetId?: string): Record<string, unknown> {
   const detail: Record<string, unknown> = { source: 'extraction' }
   if (targetId !== undefined) detail.targetId = targetId
-  if (decision.reason !== undefined) detail.reason = decision.reason
+  if (decision.reason !== undefined) detail.reason = redactSecrets(decision.reason)
   return detail
 }
 
@@ -664,6 +677,9 @@ function applyPreparedWrite(
     const applied = applyMerge(db, target.id, {
       l0: decision.mergedL0 ?? candidate.l0,
       l1: decision.mergedL1 ?? candidate.l1,
+      // A candidate that carries full text is better evidence than the row's
+      // old one; without it the stored text survives the merge.
+      ...(candidate.l2 === undefined ? {} : { l2: candidate.l2 }),
       tags: mergedTagsOf(target.tags, decision.tags, candidate.tags),
       importance: Math.max(target.importance, candidate.importance),
       provenanceAppend: {
@@ -703,7 +719,7 @@ function applyPreparedWrite(
   // the timeline can show what replaced what.
   archiveMemory(db, target.id, now)
   const createdId = createMemoryRow(db, write, payload, scope, projectKey, signature)
-  addMemoryLink(db, createdId, target.id, 'supersedes', now)
+  addMemoryLink(db, createdId, target.id, 'supersede', now)
   recordAudit(db, {
     actor: AUDIT_ACTOR,
     action: 'supersede',
@@ -762,7 +778,8 @@ function applyPreparedWrites(
  * dedupe model classifies it, and only then does one transaction write the
  * whole batch. Similarity and model failures degrade instead of failing: a
  * candidate with no embedding is created, and a dedupe failure falls back to
- * the similarity decision.
+ * the similarity decision. Both degradations are reported once per batch as a
+ * value-free count, never with the model output or the transport error.
  *
  * @param deps Database, turn, candidates, tuning and resolved dependencies.
  * @throws {Error} when a batch write fails; the transaction is rolled back first.
@@ -782,27 +799,32 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
 
   const prepared: PreparedWrite[] = []
   let similarityFailure: unknown
+  let dedupeFallbacks = 0
   for (const candidate of admitted) {
     let vector: Float32Array | undefined
     let similar: CandidateRef[] = []
-    if (similarity !== null && topK > 0) {
+    if (similarity !== null) {
       try {
         const values = await similarity.embedder.embedOne(
           `${candidate.l0}\n${candidate.l1}`,
           { inputType: 'document' },
         )
         vector = new Float32Array(values)
-        const result = similarity.vectorIndex.search(
-          db,
-          vector,
-          {
-            status: 'active',
-            scopes: [scope],
-            ...(projectKey === undefined ? {} : { projectKey }),
-          },
-          topK,
-        )
-        similar = similarRefsOf(db, result.hits, extraction.dedupThreshold)
+        // `dedupTopK = 0` is a way to turn the similarity check off, not a way
+        // to skip the embedding: the vector is what makes the row retrievable.
+        if (topK > 0) {
+          const result = similarity.vectorIndex.search(
+            db,
+            vector,
+            {
+              status: 'active',
+              scopes: [scope],
+              ...(projectKey === undefined ? {} : { projectKey }),
+            },
+            topK,
+          )
+          similar = similarRefsOf(db, result.hits, extraction.dedupThreshold)
+        }
       } catch (error) {
         // One bad embedding call must not cost the candidate: it is stored
         // without a vector and without a similarity check.
@@ -816,6 +838,9 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
       generate,
       similar,
       candidate: { kind: candidate.kind, l0: candidate.l0, l1: candidate.l1 },
+      onFallback: () => {
+        dedupeFallbacks += 1
+      },
     })
     const target =
       decided.action === 'CREATE' || decided.targetId === undefined
@@ -838,6 +863,18 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
     )
   }
 
+  if (dedupeFallbacks > 0) {
+    // The fallback can decide SKIP, so a model outage silently drops a
+    // high-similarity candidate. Counting it here is the only observability:
+    // the model output and the transport error are never logged.
+    warnExtraction(
+      ctx,
+      `memory dedupe model degraded; ${dedupeFallbacks} candidate${
+        dedupeFallbacks === 1 ? '' : 's'
+      } fell back to the similarity threshold`,
+    )
+  }
+
   applyPreparedWrites(
     db,
     prepared,
@@ -852,9 +889,9 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
  * Optional dependencies of one plugin instance, supplied by later milestones.
  *
  * The vault milestone (T15) hands over a real {@link AutoCaptureHook}; until then
- * the plugin redacts every hit. The hook is only used when
- * `vault.autoCapture` is enabled, and a failing hook still degrades to
- * redaction.
+ * the plugin redacts every hit. The hook is only used when `vault.enabled` and
+ * `vault.autoCapture` are both on, and a failing hook still degrades to
+ * redaction (with one value-free warning per turn).
  */
 export interface ApplyDeps {
   /** Vault capture used to store detected secrets before extraction sees them. */
@@ -916,9 +953,10 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     const generate = createLlmGenerator(ctx, extraction)
     const extractor = createExtractor({ generate, config: extraction })
     // T15 supplies the real vault hook through `apply`; until then every hit is
-    // redacted. The configuration switch disables capture without disabling
-    // redaction.
-    const autoCaptureHook = config.vault.autoCapture ? deps.autoCaptureHook : undefined
+    // redacted. Capture needs both switches: `vault.enabled` turns the vault
+    // feature off, `autoCapture` opts out of hooking extraction only.
+    const captureEnabled = config.vault.enabled && config.vault.autoCapture
+    const autoCaptureHook = captureEnabled ? deps.autoCaptureHook : undefined
     const similarityFor = (): SimilarityRuntime | null => {
       if (!isEmbeddingConfigured(config)) return null
       const shared = retrieval()
@@ -934,7 +972,19 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           payload.text,
           scanSecrets(payload.text),
           autoCaptureHook,
+          JSON.stringify({ sessionId: payload.sessionId, messageIds: payload.messageIds }),
         )
+        // A capture the caller asked for but did not get (no hook yet, or a
+        // vault failure) is reported once per turn. Only the count travels: the
+        // hook's error may quote the value it was handed.
+        if (captureEnabled && sanitized.degraded > 0) {
+          warnExtraction(
+            ctx,
+            `memory vault capture degraded; ${sanitized.degraded} secret${
+              sanitized.degraded === 1 ? '' : 's'
+            } were redacted instead of vaulted`,
+          )
+        }
         const candidates = await extractor.extract({
           text: sanitized.text,
           sessionId: payload.sessionId,

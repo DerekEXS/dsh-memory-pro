@@ -124,6 +124,39 @@ test('apply registers all memory tools against a real database', async () => {
   }
 })
 
+test('memory_save redacts secrets before storing a manual memory', async () => {
+  const harness = makeHarness()
+  apply(harness.ctx, Config({ dataDir: makeDataDir() }))
+  try {
+    const save = harness.registered.get('memory_save')!
+    const get = harness.registered.get('memory_get')!
+    const secret = 'sk-proj-MANUAL_SECRET_MARKER_0123456789'
+
+    const saved = (await save.execute(
+      {
+        scope: 'user',
+        kind: 'fact',
+        l0: `The deploy key is ${secret}`,
+        l1: `The credential was used as ${secret}.`,
+        l2: `Full log line: key=${secret}`,
+      },
+      {},
+    )) as { id: string }
+
+    const found = (await get.execute({ id: saved.id }, {})) as {
+      found: boolean
+      memory: { l0: string; l1: string; l2: string | null }
+    }
+    assert.equal(found.found, true)
+    assert.match(found.memory.l0, /\[REDACTED:openai-key\]/)
+    assert.match(found.memory.l1, /\[REDACTED:openai-key\]/)
+    assert.match(String(found.memory.l2), /\[REDACTED:openai-key\]/)
+    assert.doesNotMatch(JSON.stringify(found.memory), /MANUAL_SECRET_MARKER/)
+  } finally {
+    harness.dispose()
+  }
+})
+
 test('tool render always returns text even when JSON cannot serialize the value', () => {
   const harness = makeHarness()
   apply(harness.ctx, Config({ dataDir: makeDataDir() }))
