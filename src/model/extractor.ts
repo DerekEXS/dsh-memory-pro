@@ -1,0 +1,420 @@
+/**
+ * LLM extraction of memory candidates from one conversation fragment
+ * (design §8.1, M3).
+ *
+ * The module owns exactly one job: turn a JSON response from a model into a
+ * validated, bounded list of {@link Candidate}s. Transport, routing, prompting
+ * and persistence live elsewhere, so the same parser serves the session-model
+ * fallback (`ctx.llm`) and a dedicated provider adapter.
+ *
+ * Two design decisions are deliberate:
+ *
+ * 1. **Malformed output is an error, not an empty list.** A response that is
+ *    not JSON, or does not carry the documented shape, throws
+ *    {@link ExtractionError}. Returning `[]` would make a broken prompt look
+ *    like "nothing worth remembering" and hide the failure from the operator;
+ *    the caller logs the error and the turn stays untouched.
+ * 2. **Every field is bounded before it reaches storage.** The model can emit
+ *    arbitrarily long summaries, scores outside `[0, 1]` and duplicate tags;
+ *    `l0`/`l1`/`l2`, the score clamp, tag deduplication and the candidate cap
+ *    are applied here so downstream code (dedupe, admission, injection) can
+ *    trust the shape it receives.
+ */
+import { estimateTokens } from '../util/token.ts'
+import { buildExtractionSystemPrompt } from './prompts.ts'
+
+/** The six memory kinds extraction may produce (design §6). */
+export const EXTRACTED_MEMORY_KINDS = [
+  'fact',
+  'preference',
+  'decision',
+  'event',
+  'lesson',
+  'pattern',
+] as const
+
+/** One memory kind an extraction response may carry. */
+export type MemoryKind = (typeof EXTRACTED_MEMORY_KINDS)[number]
+
+/** One validated memory candidate. */
+export interface Candidate {
+  /** Memory kind; always one of the six extracted kinds. */
+  kind: MemoryKind
+  /** One-line summary (≤ {@link MAX_L0_CHARS} characters). */
+  l0: string
+  /** Structured overview (≤ {@link MAX_L1_CHARS} characters). */
+  l1: string
+  /** Optional full detail (≤ {@link MAX_L2_CHARS} characters). */
+  l2?: string
+  /** Usefulness in `[0, 1]`. */
+  importance: number
+  /** Certainty in `[0, 1]`. */
+  confidence: number
+  /** At most {@link MAX_TAGS} short, deduplicated keywords. */
+  tags: string[]
+  /** Short verbatim quote from the transcript that supports the memory. */
+  grounding?: string
+}
+
+/** Input of one extraction. */
+export interface ExtractInput {
+  /** Conversation fragment assembled by the caller. */
+  text: string
+  /** Session the fragment came from; carried into provenance by the caller. */
+  sessionId?: string
+  /** Message ids of the fragment, used for the minimum-turn gate and provenance. */
+  messageIds?: string[]
+}
+
+/**
+ * One-shot JSON producer.
+ *
+ * Implementations must resolve with the raw model text; parsing and validation
+ * belong to {@link parseCandidates}. A signal, when supplied, should cancel the
+ * underlying model call.
+ */
+export interface LlmJsonGenerator {
+  generate(request: {
+    system: string
+    user: string
+    signal?: AbortSignal
+  }): Promise<string>
+}
+
+/** Dependencies of {@link createExtractor}. */
+export interface ExtractorDeps {
+  /** Model caller; normally the `ctx.llm` fallback of `src/index.ts`. */
+  generate: LlmJsonGenerator
+  /** Extraction tuning resolved from the plugin configuration. */
+  config: {
+    /** `false` disables extraction without unregistering the pipeline. */
+    enabled: boolean
+    /** Minimum message count of a fragment that may reach the model. */
+    minNewMessages: number
+    /** Approximate token budget of the user text. */
+    maxInputTokens: number
+    /** Maximum candidates kept from one response. */
+    maxCandidates: number
+  }
+}
+
+/** Failure classes of {@link parseCandidates}. */
+export type ExtractionErrorCode = 'invalid-json' | 'invalid-shape'
+
+/**
+ * A model response the extractor cannot use.
+ *
+ * The code makes the failure class machine-readable (log filtering, UI health
+ * page) while the message is written to be readable on its own; neither ever
+ * contains credentials, because the extractor only sees already-redacted text.
+ */
+export class ExtractionError extends Error {
+  /** Failure class of this response. */
+  readonly code: ExtractionErrorCode
+
+  /**
+   * @param code Failure class.
+   * @param message Human-readable description.
+   * @param options Optional underlying cause.
+   */
+  constructor(
+    code: ExtractionErrorCode,
+    message: string,
+    options: { cause?: unknown } = {},
+  ) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause })
+    this.name = 'ExtractionError'
+    this.code = code
+  }
+}
+
+/** Character cap of `l0` in the system prompt and in the parser. */
+export const MAX_L0_CHARS = 200
+
+/** Character cap of `l1` in the system prompt and in the parser. */
+export const MAX_L1_CHARS = 800
+
+/** Character cap of `l2`; a safety bound, not a target. */
+export const MAX_L2_CHARS = 4000
+
+/** Maximum number of tags kept per candidate. */
+export const MAX_TAGS = 6
+
+/** Character cap of one tag. */
+export const MAX_TAG_CHARS = 40
+
+/** Character cap of `grounding`. */
+export const MAX_GROUNDING_CHARS = 200
+
+/** Score used when the model omits or mis-types a number. */
+const DEFAULT_SCORE = 0.5
+
+/** Message returned for a response that carries no JSON object at all. */
+const NO_JSON_MESSAGE = 'extraction response contained no JSON object'
+
+/** Describe an arbitrary thrown value for one error message. */
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** Whether a JSON value is a plain object (not an array or null). */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Hard-truncate a text to `max` UTF-16 code units. */
+function truncate(text: string, max: number): string {
+  return text.length <= max ? text : text.slice(0, max)
+}
+
+/** Clamp a model-supplied score into `[0, 1]`, defaulting unusable values. */
+function clampScore(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_SCORE
+  return Math.min(1, Math.max(0, value))
+}
+
+/** Extract the first `{` … last `}` JSON object from noisy model output. */
+function jsonObjectOf(raw: string): unknown {
+  const text = typeof raw === 'string' ? raw : ''
+  const start = text.indexOf('{')
+  const end = text.lastIndexOf('}')
+  if (start < 0 || end < start) throw new ExtractionError('invalid-json', NO_JSON_MESSAGE)
+  const candidate = text.slice(start, end + 1)
+  try {
+    return JSON.parse(candidate) as unknown
+  } catch (error) {
+    throw new ExtractionError(
+      'invalid-json',
+      `extraction response was not valid JSON: ${describe(error)}`,
+      { cause: error },
+    )
+  }
+}
+
+/**
+ * Read the model's `kind` field.
+ *
+ * @param value Raw field.
+ * @param index Position of the candidate, for the error message.
+ * @returns The validated kind.
+ */
+function kindOf(value: unknown, index: number): MemoryKind {
+  if (typeof value === 'string' && (EXTRACTED_MEMORY_KINDS as readonly string[]).includes(value)) {
+    return value as MemoryKind
+  }
+  throw new ExtractionError(
+    'invalid-shape',
+    `memories[${index}].kind must be one of ${EXTRACTED_MEMORY_KINDS.join(', ')}`,
+  )
+}
+
+/**
+ * Read and trim one required text field.
+ *
+ * @param value Raw field.
+ * @param name Field name used in the error message.
+ * @param index Position of the candidate.
+ * @returns The trimmed text.
+ */
+function requiredTextOf(value: unknown, name: string, index: number): string {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new ExtractionError(
+      'invalid-shape',
+      `memories[${index}].${name} must be a non-empty string`,
+    )
+  }
+  return value.trim()
+}
+
+/** Normalize the optional tag list: strings only, trimmed, deduped, bounded. */
+function tagsOf(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const tags: string[] = []
+  const seen = new Set<string>()
+  for (const entry of value) {
+    if (typeof entry !== 'string') continue
+    const tag = entry.trim()
+    if (tag === '') continue
+    const key = tag.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    tags.push(truncate(tag, MAX_TAG_CHARS))
+    if (tags.length >= MAX_TAGS) break
+  }
+  return tags
+}
+
+/**
+ * Validate and normalize one `memories[]` entry.
+ *
+ * Identity fields (`kind`, `l0`, `l1`) are strict: a response that cannot name
+ * what it remembered is not usable. Optional fields are tolerant: a missing
+ * score falls back to the neutral value, a wrongly typed tag is dropped, and
+ * empty optional text is treated as absent.
+ *
+ * @param value Raw entry.
+ * @param index Position of the entry, for the error message.
+ * @returns The normalized candidate.
+ */
+function candidateOf(value: unknown, index: number): Candidate {
+  if (!isRecord(value)) {
+    throw new ExtractionError('invalid-shape', `memories[${index}] must be an object`)
+  }
+  const candidate: Candidate = {
+    kind: kindOf(value.kind, index),
+    l0: truncate(requiredTextOf(value.l0, 'l0', index), MAX_L0_CHARS),
+    l1: truncate(requiredTextOf(value.l1, 'l1', index), MAX_L1_CHARS),
+    importance: clampScore(value.importance),
+    confidence: clampScore(value.confidence),
+    tags: tagsOf(value.tags),
+  }
+
+  const l2 = typeof value.l2 === 'string' ? value.l2.trim() : ''
+  if (l2 !== '') candidate.l2 = truncate(l2, MAX_L2_CHARS)
+
+  const grounding = typeof value.grounding === 'string' ? value.grounding.trim() : ''
+  if (grounding !== '') candidate.grounding = truncate(grounding, MAX_GROUNDING_CHARS)
+
+  return candidate
+}
+
+/**
+ * Resolve the candidate cap; a non-finite value means "no cap".
+ *
+ * @param maxCandidates Caller-supplied cap.
+ * @returns A non-negative integer or `Infinity`.
+ */
+function candidateLimitOf(maxCandidates: number | undefined): number {
+  if (typeof maxCandidates !== 'number' || !Number.isFinite(maxCandidates)) {
+    return Number.POSITIVE_INFINITY
+  }
+  return Math.max(0, Math.floor(maxCandidates))
+}
+
+/**
+ * Parse and normalize a raw extraction response.
+ *
+ * Markdown fences and surrounding prose are tolerated by slicing the first `{`
+ * to the last `}`, which is what models actually return when they add an
+ * explanation. Everything after that is strict: an absent `memories` array, an
+ * unknown kind, or a missing summary throws {@link ExtractionError} rather than
+ * silently dropping content.
+ *
+ * @param raw Raw model text.
+ * @param maxCandidates Maximum candidates to keep; omitted means no cap.
+ * @returns Validated candidates in response order, deduplicated by `l0`.
+ * @throws {ExtractionError} `invalid-json` or `invalid-shape`.
+ */
+export function parseCandidates(raw: string, maxCandidates?: number): Candidate[] {
+  const limit = candidateLimitOf(maxCandidates)
+  if (limit === 0) return []
+
+  const payload = jsonObjectOf(raw)
+  if (!isRecord(payload) || !Array.isArray(payload.memories)) {
+    throw new ExtractionError(
+      'invalid-shape',
+      'extraction response must be a JSON object with a "memories" array',
+    )
+  }
+
+  const candidates: Candidate[] = []
+  const seen = new Set<string>()
+  for (let index = 0; index < payload.memories.length; index += 1) {
+    const candidate = candidateOf(payload.memories[index], index)
+    // `l0` is the identity of a candidate here: the LLM often repeats the same
+    // statement in two kinds, and storing both would only create dedupe work.
+    const key = candidate.l0.trim().toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    candidates.push(candidate)
+    if (candidates.length >= limit) break
+  }
+  return candidates
+}
+
+/**
+ * Keep the newest part of a text that fits an approximate token budget.
+ *
+ * Binary search over the start offset: {@link estimateTokens} never grows when
+ * characters are removed from the front, so the fit is monotone. The returned
+ * suffix never exceeds the budget and is a contiguous tail of the input, so the
+ * model still sees the end of the conversation (the part carrying conclusions
+ * and corrections) rather than its beginning.
+ *
+ * @param text Conversation fragment.
+ * @param maxInputTokens Approximate budget; non-positive or non-finite disables it.
+ * @returns The fragment itself when it fits, otherwise a tail suffix.
+ */
+function boundUserText(text: string, maxInputTokens: number): string {
+  if (
+    typeof maxInputTokens !== 'number' ||
+    !Number.isFinite(maxInputTokens) ||
+    maxInputTokens <= 0
+  ) {
+    return text
+  }
+  if (estimateTokens(text) <= maxInputTokens) return text
+
+  let low = 0
+  let high = text.length
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2)
+    if (estimateTokens(text.slice(middle)) <= maxInputTokens) high = middle
+    else low = middle + 1
+  }
+  // Never start on the low half of a surrogate pair: a lone surrogate would be
+  // a broken character in the prompt and in the model's reply.
+  const code = text.charCodeAt(low)
+  const start = low > 0 && code >= 0xdc00 && code <= 0xdfff ? low + 1 : low
+  return text.slice(start)
+}
+
+/**
+ * Build the extractor.
+ *
+ * Construction performs no I/O and resolves no provider; the generator is only
+ * called by {@link Extractor.extract}.
+ *
+ * @param deps Generator and resolved extraction tuning.
+ * @returns The extractor facade.
+ */
+export function createExtractor(deps: ExtractorDeps): {
+  extract(input: ExtractInput, opts?: { signal?: AbortSignal }): Promise<Candidate[]>
+} {
+  const minNewMessages =
+    typeof deps.config.minNewMessages === 'number' && Number.isFinite(deps.config.minNewMessages)
+      ? Math.max(0, Math.floor(deps.config.minNewMessages))
+      : 0
+
+  async function extract(
+    input: ExtractInput,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<Candidate[]> {
+    if (deps.config.enabled === false) return []
+    // A configured cap of zero is an explicit opt-out: there is nothing a model
+    // call could contribute.
+    if (candidateLimitOf(deps.config.maxCandidates) === 0) return []
+    const text = typeof input?.text === 'string' ? input.text.trim() : ''
+    if (text === '') return []
+
+    // The caller (the turn collector) already gates on message count; this is a
+    // second, cheap guard for direct callers that supply the ids they used.
+    const messageIds = Array.isArray(input.messageIds)
+      ? input.messageIds.filter((id): id is string => typeof id === 'string' && id !== '')
+      : []
+    if (minNewMessages > 0 && messageIds.length > 0 && messageIds.length < minNewMessages) {
+      return []
+    }
+
+    const request: { system: string; user: string; signal?: AbortSignal } = {
+      system: buildExtractionSystemPrompt(deps.config.maxCandidates),
+      user: boundUserText(text, deps.config.maxInputTokens),
+    }
+    if (opts.signal !== undefined) request.signal = opts.signal
+
+    const response = await deps.generate.generate(request)
+    return parseCandidates(response, deps.config.maxCandidates)
+  }
+
+  return { extract }
+}

@@ -114,6 +114,13 @@ export const Config = z.object({
       maxInputTokens: z.natural().default(6000),
       minNewMessages: z.natural().default(2),
       dedupThreshold: z.percent().default(0.7),
+      /**
+       * Quiet period that merges the turn-stopping events of one session into a
+       * single extraction call. `0` extracts immediately after each turn.
+       */
+      debounceMs: z.natural().default(3000),
+      /** Hard cap on candidates one extraction response may produce. */
+      maxCandidates: z.natural().default(5),
     })
     .description('Memory extraction model and deduplication thresholds.')
     .default({}),

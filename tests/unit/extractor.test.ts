@@ -1,0 +1,309 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  ExtractionError,
+  createExtractor,
+  parseCandidates,
+  type ExtractorDeps,
+} from '../../src/model/extractor.ts'
+import {
+  EXTRACTION_SYSTEM_PROMPT,
+  buildExtractionSystemPrompt,
+  buildExtractionUserText,
+} from '../../src/model/prompts.ts'
+import { createFakeGenerator } from '../fixtures/fake-llm.ts'
+
+/** Two valid memories plus one entry that exercises every normalisation rule. */
+const VALID_JSON = JSON.stringify({
+  memories: [
+    {
+      kind: 'preference',
+      l0: 'Prefers pnpm',
+      l1: 'Uses pnpm for every workspace command.',
+      l2: 'The user said: always use pnpm, never npm.',
+      importance: 1.4,
+      confidence: -0.2,
+      tags: ['pnpm', 'pnpm', 'tooling'],
+      grounding: 'always use pnpm',
+    },
+    {
+      kind: 'fact',
+      l0: 'Repository uses TypeScript',
+      l1: 'Every module is TypeScript compiled by tsc.',
+      importance: 0.8,
+      confidence: 0.75,
+    },
+  ],
+})
+
+/** Assert that a parse attempt throws one exact {@link ExtractionError} code. */
+function expectCode(fn: () => unknown, code: 'invalid-json' | 'invalid-shape'): void {
+  assert.throws(fn, (error: unknown) => {
+    assert.ok(error instanceof ExtractionError, `expected ExtractionError, got ${String(error)}`)
+    assert.equal(error.code, code)
+    assert.ok(error.message.length > 0, 'the error must be readable')
+    return true
+  })
+}
+
+/** One memory object with only the required fields. */
+function memory(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { kind: 'fact', l0: 'A durable fact', l1: 'Some structured detail.', ...overrides }
+}
+
+test('parseCandidates normalises a valid response', () => {
+  const candidates = parseCandidates(VALID_JSON)
+
+  assert.equal(candidates.length, 2)
+  const [preference, fact] = candidates
+  assert.equal(preference.kind, 'preference')
+  assert.equal(preference.l0, 'Prefers pnpm')
+  assert.equal(preference.l1, 'Uses pnpm for every workspace command.')
+  assert.equal(preference.l2, 'The user said: always use pnpm, never npm.')
+  assert.equal(preference.importance, 1, 'importance clamps to 1')
+  assert.equal(preference.confidence, 0, 'confidence clamps to 0')
+  assert.deepEqual(preference.tags, ['pnpm', 'tooling'], 'tags are deduplicated')
+  assert.equal(preference.grounding, 'always use pnpm')
+
+  assert.equal(fact.kind, 'fact')
+  assert.deepEqual(fact.tags, [], 'missing tags become an empty list')
+  assert.equal(fact.l2, undefined, 'missing l2 stays absent')
+  assert.equal(fact.grounding, undefined, 'missing grounding stays absent')
+})
+
+test('parseCandidates defaults missing scores to 0.5', () => {
+  const candidates = parseCandidates(JSON.stringify({ memories: [memory()] }))
+
+  assert.equal(candidates.length, 1)
+  assert.equal(candidates[0].importance, 0.5)
+  assert.equal(candidates[0].confidence, 0.5)
+})
+
+test('parseCandidates truncates long fields, tag count and each tag', () => {
+  const longTag = 't'.repeat(80)
+  const candidates = parseCandidates(
+    JSON.stringify({
+      memories: [
+        memory({
+          l0: 'l'.repeat(250),
+          l1: 'm'.repeat(900),
+          l2: 'n'.repeat(5000),
+          tags: [longTag, 'b', 'c', 'd', 'e', 'f', 'g', 'h'],
+          grounding: 'g'.repeat(400),
+        }),
+      ],
+    }),
+  )
+
+  assert.equal(candidates[0].l0.length, 200)
+  assert.equal(candidates[0].l1.length, 800)
+  assert.equal(candidates[0].l2?.length, 4000)
+  assert.equal(candidates[0].tags.length, 6, 'at most six tags survive')
+  assert.equal(candidates[0].tags[0].length, 40, 'each tag is bounded')
+  assert.equal(candidates[0].grounding?.length, 200)
+})
+
+test('parseCandidates deduplicates candidates by normalised l0', () => {
+  const candidates = parseCandidates(
+    JSON.stringify({
+      memories: [
+        memory({ l0: '  Same Summary  ' }),
+        memory({ l0: 'same summary', kind: 'event' }),
+        memory({ l0: 'Different summary', kind: 'event' }),
+      ],
+    }),
+  )
+
+  assert.equal(candidates.length, 2)
+  assert.equal(candidates[0].l0, 'Same Summary')
+  assert.equal(candidates[0].kind, 'fact', 'the first occurrence wins')
+  assert.equal(candidates[1].l0, 'Different summary')
+})
+
+test('parseCandidates caps the result at maxCandidates', () => {
+  const raw = JSON.stringify({
+    memories: [
+      memory({ l0: 'one' }),
+      memory({ l0: 'two' }),
+      memory({ l0: 'three' }),
+      memory({ l0: 'four' }),
+    ],
+  })
+
+  assert.equal(parseCandidates(raw, 2).length, 2)
+  assert.deepEqual(
+    parseCandidates(raw, 2).map((candidate) => candidate.l0),
+    ['one', 'two'],
+  )
+  assert.deepEqual(parseCandidates(raw, 0), [])
+  assert.deepEqual(parseCandidates('{"memories":[]}'), [], 'an empty list is valid')
+})
+
+test('parseCandidates tolerates markdown fences and surrounding prose', () => {
+  const raw = [
+    'Sure, here are the memories:',
+    '```json',
+    JSON.stringify({ memories: [memory({ l0: 'Fenced memory' })] }),
+    '```',
+    'Let me know if you need anything else.',
+  ].join('\n')
+
+  const candidates = parseCandidates(raw)
+  assert.equal(candidates.length, 1)
+  assert.equal(candidates[0].l0, 'Fenced memory')
+})
+
+test('parseCandidates throws invalid-json for malformed JSON', () => {
+  expectCode(() => parseCandidates('{"memories": ['), 'invalid-json')
+  expectCode(() => parseCandidates('the model refused to answer'), 'invalid-json')
+})
+
+test('parseCandidates throws invalid-shape for a wrong structure', () => {
+  expectCode(() => parseCandidates('{"memories": {"kind": "fact"}}'), 'invalid-shape')
+  expectCode(() => parseCandidates('{"results": []}'), 'invalid-shape')
+  expectCode(() => parseCandidates(JSON.stringify({ memories: [memory({ kind: 'bogus' })] })), 'invalid-shape')
+  expectCode(() => parseCandidates(JSON.stringify({ memories: [memory({ l0: '   ' })] })), 'invalid-shape')
+  expectCode(() => parseCandidates(JSON.stringify({ memories: [{ kind: 'fact', l0: 'x' }] })), 'invalid-shape')
+})
+
+test('buildExtractionSystemPrompt injects the candidate cap', () => {
+  assert.match(EXTRACTION_SYSTEM_PROMPT, /\{\{maxCandidates\}\}/)
+  const prompt = buildExtractionSystemPrompt(3)
+  assert.doesNotMatch(prompt, /\{\{maxCandidates\}\}/)
+  assert.match(prompt, /at most 3 memories/i)
+  assert.match(prompt, /JSON/)
+})
+
+test('buildExtractionUserText labels turns and truncates to maxChars', () => {
+  const turns = [
+    { role: 'user' as const, text: 'hello' },
+    { role: 'assistant' as const, text: 'hi' },
+  ]
+
+  assert.equal(buildExtractionUserText({ turns, maxChars: 1000 }), '[user] hello\n\n[assistant] hi')
+  assert.equal(
+    buildExtractionUserText({
+      turns: [{ role: 'user' as const, text: '   ' }, ...turns],
+      maxChars: 1000,
+    }),
+    '[user] hello\n\n[assistant] hi',
+    'blank turns are dropped',
+  )
+
+  const truncated = buildExtractionUserText({ turns, maxChars: 20 })
+  assert.ok(truncated.length <= 20)
+  assert.equal(truncated, '[assistant] hi', 'the newest turn is kept')
+})
+
+test('extract returns no candidates when extraction is disabled', async () => {
+  const generator = createFakeGenerator([VALID_JSON])
+  const extractor = createExtractor({
+    generate: generator,
+    config: { enabled: false, minNewMessages: 2, maxInputTokens: 6000, maxCandidates: 5 },
+  })
+
+  assert.deepEqual(await extractor.extract({ text: '[user] hello' }), [])
+  assert.equal(generator.callCount, 0, 'a disabled extractor must not call the model')
+})
+
+test('extract returns no candidates for blank text', async () => {
+  const generator = createFakeGenerator([VALID_JSON])
+  const extractor = createExtractor(baseDeps(generator))
+
+  assert.deepEqual(await extractor.extract({ text: '   \n  ' }), [])
+  assert.equal(generator.callCount, 0)
+})
+
+test('extract skips the model when the candidate cap is zero', async () => {
+  const generator = createFakeGenerator([VALID_JSON])
+  const extractor = createExtractor({
+    generate: generator,
+    config: { enabled: true, minNewMessages: 0, maxInputTokens: 6000, maxCandidates: 0 },
+  })
+
+  assert.deepEqual(await extractor.extract({ text: '[user] hello' }), [])
+  assert.equal(generator.callCount, 0, 'a zero cap means no candidate may be produced')
+})
+
+test('extract calls the generator then parses its JSON', async () => {
+  const generator = createFakeGenerator([VALID_JSON])
+  const extractor = createExtractor({
+    generate: generator,
+    config: { enabled: true, minNewMessages: 2, maxInputTokens: 6000, maxCandidates: 5 },
+  })
+
+  const candidates = await extractor.extract({
+    text: '[user] hello\n\n[assistant] hi',
+    sessionId: 'session-1',
+    messageIds: ['m1', 'm2'],
+  })
+
+  assert.equal(candidates.length, 2)
+  assert.equal(generator.callCount, 1)
+  assert.match(generator.lastRequest!.system, /memory extractor/i)
+  assert.match(generator.lastRequest!.system, /at most 5 memories/i)
+  assert.equal(generator.lastRequest!.user, '[user] hello\n\n[assistant] hi')
+})
+
+test('extract enforces minNewMessages against supplied message ids', async () => {
+  const generator = createFakeGenerator([VALID_JSON])
+  const extractor = createExtractor({
+    generate: generator,
+    config: { enabled: true, minNewMessages: 3, maxInputTokens: 6000, maxCandidates: 5 },
+  })
+
+  assert.deepEqual(await extractor.extract({ text: 'short turn', messageIds: ['m1'] }), [])
+  assert.equal(generator.callCount, 0, 'too few messages never reaches the model')
+
+  const candidates = await extractor.extract({ text: 'long turn', messageIds: ['m1', 'm2', 'm3'] })
+  assert.equal(candidates.length, 2)
+  assert.equal(generator.callCount, 1)
+})
+
+test('extract propagates an invalid model response as ExtractionError', async () => {
+  const generator = createFakeGenerator(['I cannot help with that.'])
+  const extractor = createExtractor(baseDeps(generator))
+
+  await assert.rejects(
+    extractor.extract({ text: '[user] hello' }),
+    (error: unknown) => error instanceof ExtractionError && error.code === 'invalid-json',
+  )
+})
+
+test('extract bounds the request to maxInputTokens', async () => {
+  const generator = createFakeGenerator([
+    JSON.stringify({ memories: [memory({ l0: 'bounded' })] }),
+  ])
+  const extractor = createExtractor({
+    generate: generator,
+    config: { enabled: true, minNewMessages: 0, maxInputTokens: 10, maxCandidates: 5 },
+  })
+  // 200 CJK characters are roughly 200 estimated tokens: far over the budget.
+  const text = '记'.repeat(200)
+
+  const candidates = await extractor.extract({ text })
+
+  assert.equal(candidates.length, 1)
+  assert.ok(generator.lastRequest!.user.length <= 10, 'only a token-sized suffix survives')
+  assert.ok(text.endsWith(generator.lastRequest!.user), 'the newest text is kept')
+})
+
+test('extract forwards the caller signal to the generator', async () => {
+  const controller = new AbortController()
+  const generator = createFakeGenerator([
+    JSON.stringify({ memories: [memory()] }),
+  ])
+  const extractor = createExtractor(baseDeps(generator))
+
+  await extractor.extract({ text: '[user] hello' }, { signal: controller.signal })
+
+  assert.equal(generator.lastRequest!.signal, controller.signal)
+})
+
+/** Extractor dependencies with the default test configuration. */
+function baseDeps(generator: ReturnType<typeof createFakeGenerator>): ExtractorDeps {
+  return {
+    generate: generator,
+    config: { enabled: true, minNewMessages: 2, maxInputTokens: 6000, maxCandidates: 5 },
+  }
+}

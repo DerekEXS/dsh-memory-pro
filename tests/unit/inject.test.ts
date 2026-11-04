@@ -742,7 +742,9 @@ function makeHarness(): FakeHarness {
       return undefined
     },
     on(event: string, listener: FakeHarness['listeners'][number]) {
-      assert.equal(event, 'agent/pre-step')
+      // Extraction also registers `agent/turn-stopping`; this harness only
+      // exercises the pre-step waterfall, so other listeners are ignored.
+      if (event !== 'agent/pre-step') return () => {}
       listeners.push(listener)
       return () => {
         const index = listeners.indexOf(listener)

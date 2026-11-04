@@ -66,7 +66,7 @@ import { estimateTokens } from './util/token.ts'
 import { nowMs } from './util/time.ts'
 
 /** Marker kind written into the injected message source (merge-extensible). */
-const MEMORY_CONTEXT_KIND = 'memory-context'
+export const MEMORY_CONTEXT_KIND = 'memory-context'
 
 /** Source of every injected block: a memory is model-facing instructions data. */
 const MEMORY_CONTEXT_SOURCE = {
