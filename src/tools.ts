@@ -249,6 +249,11 @@ const SEARCH_OUTPUT: JsonSchemaNode = {
         l3HasRelevantSignal: { type: 'boolean' },
         l3MaxVectorScore: { type: 'number' },
         revivedFromL3: { type: 'array', items: { type: 'string' } },
+        cold: {
+          type: 'string',
+          enum: ['lancedb', 'bruteforce', 'fallback', 'off'],
+          description: 'Cold L3 vector-mirror path used by this search.',
+        },
       },
       required: [
         'tier',
@@ -261,6 +266,7 @@ const SEARCH_OUTPUT: JsonSchemaNode = {
         'l3HasRelevantSignal',
         'l3MaxVectorScore',
         'revivedFromL3',
+        'cold',
       ],
       additionalProperties: false,
     },
@@ -1970,6 +1976,7 @@ export function createMemoryTools(
               l3HasRelevantSignal: false,
               l3MaxVectorScore: 0,
               revivedFromL3: [],
+              cold: 'off',
             },
           }
         }

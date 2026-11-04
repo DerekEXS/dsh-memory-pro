@@ -35,6 +35,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite'
 import type { TierConfig } from '../tiers.ts'
+import type { ColdVectorIndex } from '../retrieval/cold-index.ts'
 import {
   DEFAULT_LOCK_STALE_MS,
   LockBusyError,
@@ -42,7 +43,7 @@ import {
   type AcquireFileLockOptions,
 } from '../util/lock.ts'
 import { nowMs } from '../util/time.ts'
-import { runMechanical, type DreamMechConfig, type DreamStats } from './mechanical.ts'
+import { runMechanical, type DreamMechConfig, type DreamStats, type MechanicalConfig } from './mechanical.ts'
 import type { SemanticStats } from './semantic.ts'
 
 /** Why a dream run was started. */
@@ -385,6 +386,16 @@ export interface DreamRunnerDeps {
   /** Mechanical phase override (tests and the future semantic pipeline). */
   mechanical?: typeof runMechanical
   /**
+   * Optional cold vector mirror (Task 19/M8) refreshed by the mechanical phase;
+   * omitted when `retrieval.cold.enabled` is off. Its failures are warnings on
+   * the run, never a failed dream.
+   */
+  coldIndex?: ColdVectorIndex
+  /** Current embedding signature for the cold mirror, read at run time. */
+  coldSignature?: () => string | null
+  /** Most L3 rows one cold sync mirrors. */
+  coldLimit?: number
+  /**
    * Semantic (LLM) phase, run after the mechanical phase inside the same lock,
    * heartbeat and `dream_runs` row (T12). The signal is cancelled when the
    * heartbeat sees the lock reclaimed by another process, so a run that lost
@@ -568,11 +579,15 @@ export function createDreamRunner(
       runId = Number(inserted.lastInsertRowid)
 
       const mechanical = deps.mechanical ?? runMechanical
-      const mechanicalStats = await mechanical(deps.db, {
+      const mechanicalConfig: MechanicalConfig = {
         tiers: deps.tiers,
         dream: deps.dream,
         now: startedAt,
-      })
+        ...(deps.coldIndex === undefined ? {} : { coldIndex: deps.coldIndex }),
+        ...(deps.coldSignature === undefined ? {} : { coldSignature: deps.coldSignature }),
+        ...(deps.coldLimit === undefined ? {} : { coldLimit: deps.coldLimit }),
+      }
+      const mechanicalStats = await mechanical(deps.db, mechanicalConfig)
       // The semantic phase shares the lock, the heartbeat and this row. Its
       // failure is a warning, not a failed dream: the mechanical work already
       // committed and the report must still be written.

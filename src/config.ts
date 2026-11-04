@@ -100,6 +100,36 @@ export const Config = z.object({
       candidateLimit: z.natural().default(50),
       /** Results a search returns when the caller gives no limit. */
       topK: z.natural().default(20),
+      /**
+       * Optional L3 vector mirror (M8). SQLite stays authoritative; the mirror
+       * only accelerates the cold pool and falls back to the brute-force scan
+       * when it is missing, stale or disabled.
+       */
+      cold: z
+        .object({
+          /** Mirror the L3 pool at all; off by default. */
+          enabled: z.boolean().default(false),
+          /**
+           * `auto` uses `@lancedb/lancedb` when it imports and the brute-force
+           * mirror otherwise; `lancedb` asks for it explicitly; `bruteforce`
+           * keeps the dependency-free in-memory index.
+           */
+          backend: z
+            .union(['auto', 'lancedb', 'bruteforce'].map((backend) => z.const(backend)))
+            .default('auto'),
+          /** LanceDB table name of the mirror. */
+          table: z.string().default('memories'),
+          /** Most L3 rows one dream sync mirrors. */
+          maxEntries: z.natural().default(50000),
+          /**
+           * Documented scale hint only: above this many L3 vectors a real
+           * installation of LanceDB is worth measuring. It is not enforced as a
+           * hard switch — enabling the mirror is the caller's decision.
+           */
+          dimThreshold: z.natural().default(20000),
+        })
+        .description('Optional LanceDB cold-pool vector mirror (off by default).')
+        .default({}),
     })
     .description('Retrieval decay, MMR and candidate tuning.')
     .default({}),

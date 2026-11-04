@@ -34,6 +34,7 @@ import {
   type ExportSeams,
   type ImportResult,
 } from './export.ts'
+import type { ColdIndexHealth, ColdVectorIndex } from './retrieval/cold-index.ts'
 import { recordAudit, type AuditEntry } from './store/audit.ts'
 import { DB_FILE_NAME, resolveDataDir } from './store/db.ts'
 import { buildFtsMatch, searchFts } from './store/fts.ts'
@@ -306,6 +307,12 @@ export interface MemoryHealthView {
   }
   alerts: MemoryHealthAlert[]
   recentHits: MemoryHealthHit[]
+  /**
+   * State of the optional L3 cold vector mirror (Task 19/M8). `unavailable` is
+   * the normal state of a disabled/absent mirror, not a failure that blocks
+   * retrieval; the L3 pool then uses the SQLite brute-force scan.
+   */
+  cold: ColdIndexHealth
 }
 
 /**
@@ -338,6 +345,11 @@ export interface RemoteDeps {
   scheduler?: DreamSchedulerLike
   /** Test-only scrypt cost override for encrypted backup export/import. */
   scrypt?: Pick<ScryptParams, 'N' | 'r' | 'p'>
+  /**
+   * Optional L3 cold vector mirror (Task 19/M8). Omitted when the mirror is
+   * disabled or unavailable; `health` then reports `kind: 'unavailable'`.
+   */
+  coldIndex?: ColdVectorIndex
 }
 
 /** Counts carried by one UI backup export. */
@@ -896,6 +908,35 @@ function finiteNumber(value: unknown, fallback: number): number {
 /** A nullable finite number from a stored value. */
 function nullableNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+/**
+ * Read the optional cold mirror's health without letting it fail a health read.
+ *
+ * The mirror is an optional acceleration: an absent or broken one must never
+ * stop the dream/health page from rendering. An absent index is reported as
+ * `unavailable` (the normal disabled state) and a throwing {@link health} call
+ * as a stale mirror of the adapter's kind.
+ *
+ * @param index Configured cold index, when the plugin wired one.
+ * @returns A health snapshot safe to serialize.
+ */
+async function coldHealthOf(index: ColdVectorIndex | undefined): Promise<ColdIndexHealth> {
+  if (index === undefined) {
+    return { kind: 'unavailable', entries: 0, ok: false, signature: null, stale: false }
+  }
+  try {
+    return await index.health()
+  } catch (error) {
+    return {
+      kind: index.kind,
+      entries: 0,
+      ok: false,
+      signature: null,
+      stale: true,
+      error: error instanceof Error ? error.message : String(error),
+    }
+  }
 }
 
 /** Clamp a requested page size; a non-number is a caller error. */
@@ -2646,6 +2687,7 @@ export class MemoryRemote extends TypertRemoteService {
           LIMIT ?`,
       )
       .all(HEALTH_RECENT_HITS) as Array<Record<string, unknown>>
+    const cold = await coldHealthOf(this.deps.coldIndex)
     return {
       dbBytes,
       walBytes,
@@ -2665,6 +2707,7 @@ export class MemoryRemote extends TypertRemoteService {
         at: finiteNumber(row.at, 0),
         kind: String(row.kind ?? ''),
       })),
+      cold,
     }
   }
 }

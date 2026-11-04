@@ -18,7 +18,11 @@
  * 6. `VACUUM` at most once per `dream.vacuumEveryDays`, tracked in the `meta`
  *    table so the schedule survives restarts. A failed vacuum (another writer
  *    holds the file) is a warning, not a failure: the rest of the run has
- *    already committed and the vacuum is retried next time.
+ *    already committed and the vacuum is retried next time;
+ * 7. mirror the L3 pool into the optional cold vector index (M8) when one is
+ *    wired. The mirror is a cache of `{id, vector, signature}` beside the
+ *    authoritative SQLite rows; a sync or staleness problem is a warning, not a
+ *    failed run, and the L3 pool keeps working without it.
  *
  * The semantic phase (dedupe, supersede, rewriting — T12) is layered on top of
  * this by the caller; this module never calls a model and never needs a network.
@@ -28,6 +32,11 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { applyTierChanges, evaluateTiers, type TierConfig } from '../tiers.ts'
 import { nowMs } from '../util/time.ts'
+import {
+  syncColdIndex,
+  type ColdIndexHealth,
+  type ColdVectorIndex,
+} from '../retrieval/cold-index.ts'
 import type { SemanticStats } from './semantic.ts'
 
 /** Mechanical knobs resolved from the `dream` configuration group. */
@@ -53,6 +62,19 @@ export interface DreamStats {
   /** Non-fatal findings, chiefly query-plan self-check warnings. */
   warnings: string[]
   /**
+   * Cold-mirror state after the run (Task 19/M8), when one was wired. The
+   * mirror is optional and its sync may fail; that is a warning above, never a
+   * failed run.
+   */
+  cold?: {
+    /** Adapter that mirrors the L3 pool. */
+    kind: 'lancedb' | 'bruteforce' | 'unavailable'
+    /** Entries the mirror holds after the sync. */
+    entries: number
+    /** Whether the mirror must not answer for the L3 pool. */
+    stale: boolean
+  }
+  /**
    * Report of the semantic (LLM) phase that runs after this one, when the
    * runner was given one (T12). Absent when the phase is disabled, not wired,
    * or failed as a whole; a failure is reported in {@link warnings}.
@@ -68,6 +90,19 @@ export interface MechanicalConfig {
   dream: DreamMechConfig
   /** Event time override; defaults to now. */
   now?: number
+  /**
+   * Optional cold vector mirror (Task 19/M8). Wired only when
+   * `retrieval.cold.enabled`; after the tier batch the run mirrors the L3 pool
+   * into it. A failure is a warning and never fails the run.
+   */
+  coldIndex?: ColdVectorIndex
+  /**
+   * Current embedding signature, read lazily at run time so the dream task does
+   * not build an embedder at plugin load. `null` accepts every stored vector.
+   */
+  coldSignature?: () => string | null
+  /** Most L3 rows one sync mirrors; `retrieval.cold.maxEntries`. */
+  coldLimit?: number
 }
 
 /** Milliseconds in one day; the database stores epoch milliseconds. */
@@ -113,6 +148,16 @@ const PLAN_CHECKS: readonly { label: string; sql: string; params: readonly SQLOu
  */
 function daysOf(value: number | undefined, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
+/**
+ * Describe an arbitrary thrown value without assuming it is an `Error`.
+ *
+ * @param error Thrown value.
+ * @returns Its message, or its string form.
+ */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 /**
@@ -209,6 +254,37 @@ export async function runMechanical(db: DatabaseSync, cfg: MechanicalConfig): Pr
     throw error
   }
 
+  // The cold vector mirror (M8) is refreshed after the tier batch, so the
+  // batch's final L3 membership is what gets mirrored. It is optional by
+  // design: a missing native module, a foreign embedding signature or a broken
+  // table is one warning on an otherwise successful run, never a failed dream.
+  let cold: DreamStats['cold']
+  if (cfg.coldIndex !== undefined) {
+    const index = cfg.coldIndex
+    try {
+      const result = await syncColdIndex(db, index, {
+        signature: cfg.coldSignature?.() ?? null,
+        now,
+        ...(cfg.coldLimit === undefined ? {} : { limit: cfg.coldLimit }),
+      })
+      for (const warning of result.warnings) warnings.push(warning)
+      let health: ColdIndexHealth | undefined
+      try {
+        health = await index.health()
+      } catch {
+        health = undefined
+      }
+      cold = {
+        kind: index.kind,
+        entries: health?.entries ?? result.synced,
+        stale: result.stale || health?.stale === true,
+      }
+    } catch (error) {
+      warnings.push(`cold index sync failed: ${messageOf(error)}`)
+      cold = { kind: index.kind, entries: 0, stale: true }
+    }
+  }
+
   checkQueryPlans(db, warnings)
 
   // VACUUM is the one maintenance step that needs exclusive access to the file;
@@ -232,5 +308,6 @@ export async function runMechanical(db: DatabaseSync, cfg: MechanicalConfig): Pr
     hitsPruned: Number(pruned.changes),
     vacuumed,
     warnings,
+    ...(cold === undefined ? {} : { cold }),
   }
 }

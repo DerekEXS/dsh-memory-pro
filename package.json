@@ -68,6 +68,9 @@
     "@types/node": "^24",
     "typescript": "^5.7"
   },
+  "optionalDependencies": {
+    "@lancedb/lancedb": "^0.15.0"
+  },
   "engines": {
     "node": ">=22.5"
   }

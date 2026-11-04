@@ -35,6 +35,13 @@ import {
 } from './project/index.ts'
 import { scanProject } from './project/scan.ts'
 import {
+  createBruteforceColdIndex,
+  createColdIndex,
+  createLazyColdIndex,
+  isLanceDbInstalled,
+  type ColdVectorIndex,
+} from './retrieval/cold-index.ts'
+import {
   createPipeline,
   type PipelineConfig,
   type SearchInput,
@@ -191,12 +198,15 @@ interface RetrievalRuntime {
  * @param db Open memory database.
  * @param config Validated plugin configuration.
  * @param ctx Plugin context used to resolve credentials lazily.
+ * @param coldIndex Optional L3 vector mirror (Task 19/M8); omitted when the
+ *   feature is disabled.
  * @returns The pipeline, embedder and vector index every reader shares.
  */
 function createRetrievalRuntime(
   db: DatabaseSync,
   config: PluginConfig,
   ctx: Context,
+  coldIndex?: ColdVectorIndex,
 ): RetrievalRuntime {
   const getApiKey = createKeyResolver(ctx)
   const embedder = config.embedding.enabled
@@ -218,6 +228,7 @@ function createRetrievalRuntime(
       reranker,
       searchFts,
       signature: embedder?.signature,
+      ...(coldIndex === undefined ? {} : { coldIndex }),
     },
     pipelineConfigOf(config),
   )
@@ -1174,6 +1185,45 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   const db = openDb(dataDir)
   const lockPath = join(dataDir, 'memory.lock')
 
+  // Optional L3 vector mirror (Task 19/M8). `retrieval.cold.enabled` is off by
+  // default, so a bare install never imports the native dependency and never
+  // writes a mirror. When it is on, the adapter is created behind a synchronous
+  // facade because `@lancedb/lancedb` can only be imported asynchronously; an
+  // absent/failed package degrades to the brute-force mirror with one warning
+  // and never blocks plugin load. SQLite stays the only authority: the mirror
+  // is a `{id, vector, signature}` cache that can be rebuilt at any time.
+  const coldConfig = config.retrieval.cold
+  let coldIndex: ColdVectorIndex | undefined
+  if (coldConfig.enabled === true) {
+    const backend: 'auto' | 'lancedb' | 'bruteforce' =
+      coldConfig.backend === 'lancedb' || coldConfig.backend === 'bruteforce'
+        ? coldConfig.backend
+        : 'auto'
+    const initialKind: 'lancedb' | 'bruteforce' =
+      backend !== 'bruteforce' && isLanceDbInstalled() ? 'lancedb' : 'bruteforce'
+    const load = createColdIndex(backend, {
+      dir: join(dataDir, 'cold-index'),
+      table: coldConfig.table,
+      // The signature is decided per sync (from the live embedder), so the
+      // adapter itself is not pinned to a signature it cannot know yet.
+      signature: null,
+      ...(config.embedding.dimensions > 0 ? { dim: config.embedding.dimensions } : {}),
+      logger: {
+        warn(message: string) {
+          warnExtraction(ctx, message)
+        },
+      },
+    }).catch((error: unknown) => {
+      warnExtraction(
+        ctx,
+        'cold vector index could not be created; using the brute-force cold index',
+        error,
+      )
+      return createBruteforceColdIndex()
+    })
+    coldIndex = createLazyColdIndex(initialKind, () => load)
+  }
+
   // Encrypted vault (design §11, T15). The keyguard instance is created on first
   // use: loading the plugin never reads `vault-key.json` or spawns a protector,
   // and the vault starts locked (R16a). T16's unlock UI calls into this runtime;
@@ -1432,7 +1482,8 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   }
 
   let runtime: RetrievalRuntime | null = null
-  const retrieval = (): RetrievalRuntime => (runtime ??= createRetrievalRuntime(db, config, ctx))
+  const retrieval = (): RetrievalRuntime =>
+    (runtime ??= createRetrievalRuntime(db, config, ctx, coldIndex))
   const search = async (input: SearchInput): Promise<SearchOutput> => {
     const output = await retrieval().pipeline.search(input)
     // An L3 answer revives its memories immediately (design §7.1/R10): the
@@ -1474,6 +1525,20 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     runtime = null
     db.close()
   }, 'dsh-memory-pro: close memory database')
+
+  // The cold mirror can hold a native handle (LanceDB); release it on unload.
+  // `close()` is asynchronous but unloading is not: the call is dispatched and
+  // its rejection swallowed, because a closed optional mirror must never make
+  // the unload path fail.
+  if (coldIndex !== undefined) {
+    const mirror = coldIndex
+    ctx.effect(
+      () => () => {
+        void mirror.close().catch(() => undefined)
+      },
+      'dsh-memory-pro: close the cold vector index',
+    )
+  }
 
   // R17e: plugin unload zeroizes the vault master key. The internally created
   // keyguard is locked directly — never instantiated just to be locked — and an
@@ -1573,6 +1638,22 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     now: nowMs,
     logger: dreamLogger,
     ...(semanticPhase === undefined ? {} : { semantic: semanticPhase }),
+    // The L3 mirror is refreshed by the mechanical phase after the tier batch.
+    // The signature is read at run time because the embedder is created lazily;
+    // a missing embedder means every stored vector is accepted (null).
+    ...(coldIndex === undefined
+      ? {}
+      : {
+          coldIndex,
+          coldSignature: (): string | null => {
+            try {
+              return retrieval().embedder?.signature ?? null
+            } catch {
+              return null
+            }
+          },
+          coldLimit: coldConfig.maxEntries,
+        }),
   })
   const dreamTimer = deps.schedulerTimer ?? hostTimerOf(ctx)
   const dreamScheduler = createDreamScheduler({
@@ -1607,6 +1688,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           runNow: () => dreamScheduler.runNow(),
           isRunning: () => dreamScheduler.isRunning(),
         },
+        ...(coldIndex === undefined ? {} : { coldIndex }),
       })
       // The service registration belongs to this plugin fiber; Cordis removes it
       // when the fiber unloads. The effect states (and owns) that lifetime.
