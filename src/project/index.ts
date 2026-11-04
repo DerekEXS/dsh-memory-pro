@@ -20,10 +20,11 @@
  * Rows are pointers the agent must not lose to maintenance, so they are written
  * `pinned = 1` (and refreshed back to it): the mechanical dream phase never
  * demotes or forgets a pinned memory (R14b). A truncated scan (`maxFiles`) only
- * saw part of the tree, so it never archives the rows it did not see: unseen is
- * not the same as deleted. A path with more than one row keeps the newest and
- * archives the rest, and a row whose provenance cannot be decoded is reported
- * instead of guessed at.
+ * saw part of the tree, and an incomplete scan (an unreadable root, directory or
+ * file) could not see all of it either, so neither one archives the rows it did
+ * not see: unseen is not the same as deleted. A path with more than one row
+ * keeps the newest and archives the rest, and a row whose provenance cannot be
+ * decoded is reported instead of guessed at.
  *
  * Repository text is untrusted, so `l0`/`l1`/`l2` pass through the secret
  * scanner before storage (R14d): a `credentials.json` or `secrets.yaml` inside
@@ -114,6 +115,8 @@ export interface ProjectSyncStats {
   skipped: ScanResult['skipped']
   /** Whether the scan capped the files before syncing. */
   truncated: boolean
+  /** Whether the scan could not see the whole tree (unreadable path or file). */
+  incomplete: boolean
   /** Non-fatal findings: skipped unreadable rows, archived duplicates, suppressed removals. */
   warnings: string[]
 }
@@ -130,6 +133,14 @@ export interface SyncProjectIndexInput {
   skipped: ScanResult['skipped']
   /** Whether the scan truncated the file list. */
   truncated: boolean
+  /**
+   * Whether the scan was incomplete: an unreadable root/directory/file means
+   * the walk did not see the whole tree. Missing rows are then not evidence of
+   * deletion, so archival is suppressed exactly like a truncated scan.
+   */
+  incomplete?: boolean
+  /** Candidates the scan could not inspect; reported in the sync warnings. */
+  unreadable?: number
   /** Event time written to `updated_at`; defaults to now. */
   now?: number
   /** Actions per transaction; defaults to {@link DEFAULT_BATCH_SIZE}. */
@@ -520,6 +531,7 @@ export async function syncProjectIndex(
     unchanged: 0,
     skipped: { ...input.skipped },
     truncated: input.truncated === true,
+    incomplete: input.incomplete === true,
     warnings: [],
   }
 
@@ -583,6 +595,22 @@ export async function syncProjectIndex(
         `${unseen.length} project index row(s) kept because the scan was truncated at project.maxFiles`,
       )
     }
+  } else if (stats.incomplete) {
+    // An incomplete walk could not see part of the tree (a permission error, a
+    // deleted directory mid-walk, an unreadable file). Unseen is not deleted:
+    // archive only on a complete scan, and report why the rows survived.
+    const unreadable = Math.max(0, Math.floor(input.unreadable ?? 0))
+    if (unseen.length > 0) {
+      stats.warnings.push(
+        `${unseen.length} project index row(s) kept because the scan was incomplete${
+          unreadable > 0 ? ` (${unreadable} unreadable path(s))` : ''
+        }`,
+      )
+    } else if (unreadable > 0) {
+      stats.warnings.push(
+        `project scan was incomplete (${unreadable} unreadable path(s)); removed files are archived on the next complete scan`,
+      )
+    }
   } else {
     for (const row of unseen) actions.push({ type: 'archive', id: row.id })
   }
@@ -643,6 +671,8 @@ export async function refreshProjects(
         files: scan.files,
         skipped: scan.skipped,
         truncated: scan.truncated,
+        incomplete: scan.incomplete,
+        unreadable: scan.unreadable,
         now,
         ...(opts.config.batchSize === undefined ? {} : { batchSize: opts.config.batchSize }),
       })

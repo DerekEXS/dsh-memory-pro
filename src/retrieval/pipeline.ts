@@ -56,7 +56,7 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import type { Embedder } from '../model/embedding.ts'
 import type { Reranker } from '../model/rerank.ts'
-import { loadMemoriesByIds, recordHit } from '../store/hits.ts'
+import { loadMemoriesByIds, recordHits } from '../store/hits.ts'
 import { searchFts } from '../store/fts.ts'
 import type { MemoryRow } from '../store/memories.ts'
 import { nowMs } from '../util/time.ts'
@@ -284,6 +284,15 @@ const COLD_SEARCH_EMPTY = 'cold-search-empty'
 
 /** Candidates requested from the cold mirror before fusion and MMR. */
 const COLD_CANDIDATE_LIMIT = 200
+
+/**
+ * Diagnostic reason used when the computed answer could not record its hits.
+ *
+ * The answer is still returned: the hit history is bookkeeping, and losing a
+ * search result because the counter write failed would be strictly worse. The
+ * reason is fixed and value-free (a database error text never travels).
+ */
+const HIT_RECORD_FAILED = 'hit-recording-failed'
 
 /** Default mirror health-probe cache lifetime (see `PipelineDeps.coldHealthTtlMs`). */
 const DEFAULT_COLD_HEALTH_TTL_MS = 5000
@@ -1082,7 +1091,7 @@ export function createPipeline(
         (l2 === undefined || l2.items.length === 0 || !l2.hasRelevantSignal))
     const l3 = needsL3 ? await runPool(3, input, limit) : undefined
 
-    const degraded = (l2?.degraded ?? false) || (l3?.degraded ?? false)
+    let degraded = (l2?.degraded ?? false) || (l3?.degraded ?? false)
     const reasons: string[] = []
     for (const result of [l2, l3]) {
       if (result === undefined) continue
@@ -1108,8 +1117,14 @@ export function createPipeline(
     }
 
     const hitNow = clock()
-    for (const item of items) {
-      recordHit(deps.db, item.id, 'tool', { now: hitNow, dedupeWindowMs })
+    try {
+      // One transaction for the whole result page: a hit that cannot be
+      // recorded must never cost the caller an answer that was already
+      // computed, so the failure degrades the result instead.
+      recordHits(deps.db, items, 'tool', { now: hitNow, dedupeWindowMs })
+    } catch {
+      degraded = true
+      if (!reasons.includes(HIT_RECORD_FAILED)) reasons.push(HIT_RECORD_FAILED)
     }
 
     // `l2 ?? l3`: when L2 was searched its signal is the R8 evidence, even if

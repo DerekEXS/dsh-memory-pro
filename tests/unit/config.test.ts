@@ -69,7 +69,7 @@ test('Config resolves the design defaults for every group', () => {
     enabled: false,
     backend: 'auto',
     table: 'memories',
-    maxEntries: 50000,
+    maxEntries: 20000,
   })
   assert.equal(config.project.enabled, true)
   assert.equal(config.project.maxFiles, 500)

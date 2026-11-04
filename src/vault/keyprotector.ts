@@ -249,30 +249,34 @@ export interface DpapiProtectorOptions {
 /**
  * Map a helper-process failure onto a protector error without echoing any output.
  *
- * A missing executable, a missing `ProtectedData` type and a timed-out helper
- * all mean "this device cannot use DPAPI" and become `unavailable`; anything
- * else means the helper ran and failed.
+ * A missing executable, a missing `ProtectedData` type or an exit code 3 mean
+ * "this device cannot use DPAPI" and become `unavailable`. A timeout or a
+ * killed helper is different: the device may be overloaded or the child may
+ * have been reclaimed, which is transient, so it maps to the retryable
+ * `protect-failed`/`unprotect-failed` code and must not permanently downgrade a
+ * vault to the passphrase protector.
  *
  * @param error `execFile` error (or the runner's proxy error).
  * @param failure Code to use when the failure is not environmental.
  */
 function dpapiFailure(error: HelperFailure, failure: DpapiFailureCode): VaultProtectorError {
-  const timedOut = error.killed === true || error.code === 'ETIMEDOUT'
   if (
     error.code === 'ENOENT' ||
     error.code === 'EACCES' ||
-    error.code === DPAPI_UNAVAILABLE_EXIT ||
-    timedOut
+    error.code === DPAPI_UNAVAILABLE_EXIT
   ) {
     return new VaultProtectorError(
       'unavailable',
       'DPAPI is unavailable: no PowerShell helper could load ProtectedData',
     )
   }
+  const timedOut = error.killed === true || error.code === 'ETIMEDOUT'
   // Never include the child's stderr or stdout: either may quote the input.
   return new VaultProtectorError(
     failure,
-    `DPAPI ${failure === 'protect-failed' ? 'protect' : 'unprotect'} failed`,
+    timedOut
+      ? `DPAPI ${failure === 'protect-failed' ? 'protect' : 'unprotect'} timed out; retry`
+      : `DPAPI ${failure === 'protect-failed' ? 'protect' : 'unprotect'} failed`,
   )
 }
 

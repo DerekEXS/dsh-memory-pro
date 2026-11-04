@@ -22,16 +22,22 @@
  *    is tight the documentation lines are trimmed first, and at most then the
  *    entry list from its tail — an entry and the `[INDEX]` header always
  *    survive when any budget fits the envelope.
- * 3. **Bounded.** One document contributes at most {@link MAX_DOC_CHARS}
- *    characters, at most `maxEntries` entries are listed (the caller passes
- *    `injection.projectIndexMaxEntries`), and the complete rendered block is
- *    trimmed to `maxTokens` estimated tokens. A budget that cannot fit even the
- *    wrapper header yields no block at all rather than a truncated envelope.
+ * 3. **Bounded and rooted.** A configuration name that escapes the project root
+ *    (`..`, an absolute path, `~`, a drive or UNC form) is ignored, a symlink or
+ *    non-regular file is never followed, the resolved file must stay under the
+ *    resolved root, only a byte prefix is read, and one document contributes at
+ *    most {@link MAX_DOC_CHARS} characters. Credentials found in the text are
+ *    redacted before rendering. At most `maxEntries` entries are listed (the
+ *    caller passes `injection.projectIndexMaxEntries`), and the complete
+ *    rendered block is trimmed to `maxTokens` estimated tokens. A budget that
+ *    cannot fit even the wrapper header yields no block at all rather than a
+ *    truncated envelope.
  */
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { open, lstat, realpath } from 'node:fs/promises'
+import { isAbsolute, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { estimateTokens } from '../util/token.ts'
+import { redactSecrets } from '../util/redact.ts'
 
 /** One rendered project block. */
 export interface ProjectBlock {
@@ -57,6 +63,12 @@ export interface RenderProjectBlockOptions {
   maxEntries?: number
   /** Token budget of the whole rendered block. */
   maxTokens: number
+  /**
+   * Largest documentation file (in bytes) whose head is read. The caller passes
+   * `project.maxFileBytes`; omitted falls back to {@link MAX_DOC_BYTES}. Only a
+   * prefix is ever read, so a huge or planted file cannot be loaded whole.
+   */
+  maxDocBytes?: number
 }
 
 /** Wrapper open tag; the static usage section explains how to treat it. */
@@ -70,6 +82,9 @@ const TRUNCATION_MARKER = '... [project context truncated]'
 
 /** Characters quoted from one documentation file. */
 const MAX_DOC_CHARS = 4000
+
+/** Default byte prefix read from one documentation file (64 KiB). */
+const MAX_DOC_BYTES = 64 * 1024
 
 /** Default entry cap, mirroring `injection.projectIndexMaxEntries` (default 50). */
 const DEFAULT_MAX_ENTRIES = 50
@@ -112,6 +127,15 @@ function entryCap(value: number | undefined): number {
   return Math.floor(value)
 }
 
+/** Resolve the byte cap of one documentation read. */
+function docBytes(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return MAX_DOC_BYTES
+  // Only the configured file bound or the 64 KiB default, whichever is smaller:
+  // the head is at most MAX_DOC_CHARS characters, so reading more bytes than
+  // that cannot add content and only costs memory.
+  return Math.min(Math.floor(value), MAX_DOC_BYTES)
+}
+
 /** Resolve the token budget of the block. */
 function tokenBudget(value: number): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
@@ -145,15 +169,88 @@ function render(sections: BlockSections, truncated: boolean): string {
   return output.join('\n')
 }
 
-/** Read the head of one documentation file, or `undefined` when unusable. */
-async function documentHead(root: string, name: string): Promise<string | undefined> {
-  let text: string
+/**
+ * Whether one configured documentation name is a plain relative path.
+ *
+ * A name comes from the Loader configuration, but it is still validated: a
+ * `..` segment, an absolute path, a `~` prefix or a Windows drive/UNC form
+ * would otherwise let the block read a file outside the indexed project.
+ *
+ * @param name Configured document name.
+ * @returns `true` when the name may be joined under the project root.
+ */
+function safeDocName(name: string): boolean {
+  if (name === '' || name.includes('\u0000')) return false
+  if (name.startsWith('~') || isAbsolute(name)) return false
+  // Windows drive-relative (`C:secret.md`) and UNC (`\\host\share`) forms are
+  // not `isAbsolute` on every platform, so they are rejected explicitly.
+  if (/^[A-Za-z]:/.test(name) || /^[\\/]{2}/.test(name)) return false
+  return !name.split(/[\\/]+/).includes('..')
+}
+
+/** Whether `target` is `root` or one of its descendants (case-folded on Windows). */
+function isInside(root: string, target: string): boolean {
+  const caseFold = (value: string): string =>
+    process.platform === 'win32' ? value.toLowerCase() : value
+  const base = caseFold(root)
+  const candidate = caseFold(target)
+  return candidate === base || candidate.startsWith(base.endsWith('/') ? base : `${base}/`)
+}
+
+/** Read a bounded prefix of one regular file. */
+async function readPrefix(path: string, maxBytes: number): Promise<string | undefined> {
+  let handle
   try {
-    text = await readFile(join(root, name), 'utf8')
+    handle = await open(path, 'r')
+    const buffer = Buffer.alloc(maxBytes)
+    const { bytesRead } = await handle.read(buffer, 0, maxBytes, 0)
+    return buffer.subarray(0, bytesRead).toString('utf8')
+  } catch {
+    return undefined
+  } finally {
+    await handle?.close().catch(() => undefined)
+  }
+}
+
+/**
+ * Read the head of one documentation file, or `undefined` when unusable.
+ *
+ * Repository documentation is untrusted input, and the injected block is a
+ * prompt: the file is only accepted when it is a regular file (not a symlink,
+ * not a device), its resolved location stays under the resolved project root,
+ * at most {@link MAX_DOC_BYTES} (or `maxDocBytes`) are read, and every
+ * detected credential is redacted before the text is rendered. A name that
+ * escapes the root — `..`, an absolute path, `~`, a drive or UNC form — is
+ * ignored as if the file did not exist.
+ *
+ * @param root Project root as configured.
+ * @param name Configured document name.
+ * @param maxBytes Largest byte prefix to read.
+ * @returns The redacted head, or `undefined` when the file cannot be quoted.
+ */
+async function documentHead(
+  root: string,
+  name: string,
+  maxBytes: number,
+): Promise<string | undefined> {
+  if (!safeDocName(name)) return undefined
+  const candidate = join(root, ...name.split(/[\\/]+/))
+  let realRoot: string
+  let realFile: string
+  try {
+    const info = await lstat(candidate)
+    if (!info.isFile()) return undefined
+    realRoot = await realpath(root)
+    realFile = await realpath(candidate)
   } catch {
     return undefined
   }
-  const head = truncate(text, MAX_DOC_CHARS)
+  if (!isInside(realRoot.replaceAll('\\', '/'), realFile.replaceAll('\\', '/'))) return undefined
+  const prefix = await readPrefix(realFile, maxBytes)
+  if (prefix === undefined) return undefined
+  // Redact before truncating so a credential that straddles the visible head
+  // is replaced rather than cut into an unrecognizable fragment.
+  const head = truncate(redactSecrets(prefix), MAX_DOC_CHARS)
   return head.trim() === '' ? undefined : head
 }
 
@@ -210,9 +307,10 @@ export async function renderProjectBlock(
     String(opts.root).replaceAll('\\', '/'),
   )} key=${neutralize(opts.projectKey)}`
   const docLines: string[] = []
+  const maxDocBytes = docBytes(opts.maxDocBytes)
   for (const name of opts.docNames) {
     if (typeof name !== 'string' || name.trim() === '') continue
-    const head = await documentHead(opts.root, name)
+    const head = await documentHead(opts.root, name.trim(), maxDocBytes)
     if (head === undefined) continue
     docLines.push(neutralize(`[DOC ${name}]`))
     for (const line of head.split(/\r?\n/)) docLines.push(neutralize(line))

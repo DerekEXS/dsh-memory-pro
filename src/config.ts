@@ -125,8 +125,10 @@ export const Config = z.object({
            * Most L3 rows one dream sync mirrors. This is a real bound: a larger
            * L3 pool marks the mirror stale (the SQLite scan takes over) because
            * an incomplete mirror could lose a match. `0` disables the sync.
+           * 20000 keeps a 1024-dimensional pool's decoded vectors around 80 MB
+           * instead of the 200 MB the old 50000 default implied.
            */
-          maxEntries: z.natural().default(50000),
+          maxEntries: z.natural().default(20000),
         })
         .description('Optional LanceDB cold-pool vector mirror (off by default).')
         .default({}),

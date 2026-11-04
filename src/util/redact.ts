@@ -197,9 +197,10 @@ interface ProtectedSpan {
  * Spans occupied by `{{vault:<id>}}` placeholders.
  *
  * A stored placeholder is already the safe form of a secret: replacing it again
- * would corrupt the reference (R16e), so the entropy rule skips every candidate
- * that overlaps one of these spans. The placeholder syntax is matched with the
- * exact documented id alphabet.
+ * would corrupt the reference (R16e), so every rule skipped by
+ * {@link scanSecrets} and by the entropy heuristic ignores a candidate that
+ * overlaps one of these spans. The placeholder syntax is matched with the exact
+ * documented id alphabet.
  *
  * @param text Text being scanned.
  * @returns Disjoint placeholder spans in text order.
@@ -332,6 +333,12 @@ function unterminatedPemHits(text: string, found: readonly SecretHit[]): SecretH
 export function scanSecrets(text: string): SecretHit[] {
   if (typeof text !== 'string' || text === '') return []
 
+  // R16e: a `{{vault:<id>}}` placeholder is already the safe form of a secret.
+  // No rule may match inside one, not just the entropy heuristic (whose ids can
+  // look like a prefixed credential), so the spans are hoisted out of the rule
+  // loop and every candidate that overlaps one is dropped.
+  const protectedSpans = placeholderSpans(text)
+
   const found: PrioritizedHit[] = []
   for (let priority = 0; priority < SECRET_PATTERNS.length; priority += 1) {
     const rule = SECRET_PATTERNS[priority]
@@ -345,10 +352,13 @@ export function scanSecrets(text: string): SecretHit[] {
         continue
       }
       if (rule.accept !== undefined && !rule.accept(match[0])) continue
+      const start = match.index
+      const end = start + match[0].length
+      if (protectedSpans.some((span) => start < span.end && span.start < end)) continue
       found.push({
         pattern: rule.name,
-        start: match.index,
-        end: match.index + match[0].length,
+        start,
+        end,
         value: match[0],
         priority,
       })

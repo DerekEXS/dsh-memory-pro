@@ -626,6 +626,36 @@ test('the scheduler runs an idle dream once per activity period', async () => {
   scheduler.stop()
 })
 
+test('idleMinutes 0 disables the idle trigger instead of firing immediately', async () => {
+  const clock = new FakeClock(NOW)
+  const triggers: string[] = []
+  const scheduler = createDreamScheduler({
+    run: async (trigger) => {
+      triggers.push(trigger)
+      return makeStats()
+    },
+    dailyAt: '23:00',
+    idleMinutes: 0,
+    enabled: true,
+    timer: clock.timer,
+    now: () => clock.now,
+  })
+
+  scheduler.start()
+  // No idle timer is armed (only the daily one), so time passing runs nothing.
+  await clock.advance(2 * HOUR)
+  assert.deepEqual(triggers, [], 'a zero idle window never runs a dream')
+
+  // Activity must not re-arm an immediate run either.
+  for (let index = 0; index < 3; index += 1) {
+    scheduler.notifyActivity()
+    await clock.advance(1_000)
+  }
+  assert.deepEqual(triggers, [], 'every activity would have fired with the old delay=0 bug')
+  assert.equal(await scheduler.checkIdle(), false, 'checkIdle also treats 0 as disabled')
+  scheduler.stop()
+})
+
 test('checkIdle reports whether the idle window elapsed', async () => {
   const clock = new FakeClock(NOW)
   const triggers: string[] = []

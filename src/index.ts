@@ -27,6 +27,7 @@ import {
 import { createReranker } from './model/rerank.ts'
 import { renderProjectBlock, type ProjectBlock } from './project/block.ts'
 import {
+  PROJECT_INDEX_KIND,
   readProjectRoots,
   refreshProjects,
   registerProjectRoot,
@@ -67,6 +68,7 @@ import {
 import { countVaultEntries } from './store/vault.ts'
 import { registerMemoryTools, type VaultToolsOptions } from './tools.ts'
 import { createMemoryRemote, type VaultSession, type VaultStatusView } from './remote.ts'
+import { applySettingsOverrides, readSettingsOverrides } from './remote.ts'
 import { applyRevivals } from './tiers.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets, replaceSecrets, scanSecrets, type AutoCaptureHook } from './util/redact.ts'
@@ -848,11 +850,15 @@ function auditDetail(decision: DedupDecision, targetId?: string): Record<string,
  * action left: skipping would lose the candidate and merging into a missing row
  * would throw.
  *
+ * A `project_index` row is never a merge or supersede target: it is a pointer
+ * to a file that the project refresh owns, and rewriting it from extracted
+ * conversation text would silently replace the project knowledge index.
+ *
  * @param decision Resolved decision.
  * @param target Loaded target row, when one was found.
  * @returns The decision to apply and its usable target.
  */
-function usableDecision(
+export function usableDecision(
   decision: DedupDecision,
   target: MemoryRow | undefined,
 ): { decision: DedupDecision; target: MemoryRow | undefined } {
@@ -860,6 +866,12 @@ function usableDecision(
   if (target === undefined || target.status !== 'active') {
     return {
       decision: { action: 'CREATE', reason: 'the target memory is no longer available' },
+      target: undefined,
+    }
+  }
+  if (target.kind === PROJECT_INDEX_KIND) {
+    return {
+      decision: { action: 'CREATE', reason: 'a project index row is not a merge target' },
       target: undefined,
     }
   }
@@ -920,6 +932,20 @@ function applyPreparedWrite(
       action: 'create',
       memoryId: id,
       detail: { source: 'extraction', reason: 'the target memory is no longer available' },
+      at: now,
+    })
+    return
+  }
+
+  if (target.kind === PROJECT_INDEX_KIND) {
+    // Defensive twin of `usableDecision`: a merge/supersede must never rewrite
+    // or archive a project pointer, so the candidate becomes a new row instead.
+    const id = createMemoryRow(db, write, payload, scope, projectKey, signature)
+    recordAudit(db, {
+      actor: AUDIT_ACTOR,
+      action: 'create',
+      memoryId: id,
+      detail: { source: 'extraction', reason: 'a project index row is not a merge target' },
       at: now,
     })
     return
@@ -1185,6 +1211,25 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   const db = openDb(dataDir)
   const lockPath = join(dataDir, 'memory.lock')
 
+  // Settings saved from the Web settings page are persisted in
+  // `meta.settings_overrides` and the page promises they take effect after a
+  // reload. This is that reload point: the whole config is re-validated through
+  // the shared schema before any component is wired, so an override that
+  // `setSettings` accepted is really in force and a hand-edited document that
+  // no longer validates is ignored instead of disabling the plugin.
+  const effective = applySettingsOverrides(config, readSettingsOverrides(db))
+  config = effective.config
+  if (effective.ignored.length > 0) {
+    warnExtraction(
+      ctx,
+      `memory settings: ${effective.ignored.length} persisted override${
+        effective.ignored.length === 1 ? '' : 's'
+      } could not be applied and ${
+        effective.ignored.length === 1 ? 'was' : 'were'
+      } ignored`,
+    )
+  }
+
   // Optional L3 vector mirror (Task 19/M8). `retrieval.cold.enabled` is off by
   // default, so a bare install never imports the native dependency and never
   // writes a mirror. Only LanceDB is served by retrieval: the pipeline keeps the
@@ -1418,6 +1463,9 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         docNames: projectConfig.docNames,
         maxEntries: config.injection.projectIndexMaxEntries,
         maxTokens: projectConfig.projectMaxTokens,
+        // Documentation is read through the same byte bound as a scanned file:
+        // the block quotes at most this prefix of one document.
+        maxDocBytes: projectConfig.maxFileBytes,
       })
     } catch (error) {
       warnExtraction(ctx, 'project context rendering failed', error)
@@ -1686,23 +1734,33 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   // the UI and automatic capture share the same unlocked runtime.
   const serviceHost = ctx as unknown as { reflect?: { provide?: unknown } }
   if (typeof serviceHost.reflect?.provide === 'function') {
-    ctx.effect(() => {
-      createMemoryRemote(ctx, {
-        db,
-        config,
-        vaultStatus,
-        vaultSession,
-        vaultRuntime,
-        scheduler: {
-          runNow: () => dreamScheduler.runNow(),
-          isRunning: () => dreamScheduler.isRunning(),
-        },
-        ...(coldIndex === undefined ? {} : { coldIndex }),
-      })
-      // The service registration belongs to this plugin fiber; Cordis removes it
-      // when the fiber unloads. The effect states (and owns) that lifetime.
-      return () => {}
-    }, 'dsh-memory-pro: memory remote')
+    try {
+      ctx.effect(() => {
+        createMemoryRemote(ctx, {
+          db,
+          config,
+          vaultStatus,
+          vaultSession,
+          vaultRuntime,
+          scheduler: {
+            runNow: () => dreamScheduler.runNow(),
+            isRunning: () => dreamScheduler.isRunning(),
+          },
+          ...(coldIndex === undefined ? {} : { coldIndex }),
+        })
+        // The service registration belongs to this plugin fiber; Cordis removes
+        // it when the fiber unloads. The effect states (and owns) that lifetime.
+        return () => {}
+      }, 'dsh-memory-pro: memory remote')
+    } catch {
+      // A host that cannot mount the service (duplicate key, older registry)
+      // must cost the settings page, not the tools, injection, extraction and
+      // dream pipeline. The message is fixed and value-free.
+      warnExtraction(
+        ctx,
+        'memory remote is unavailable: the host could not register the memory service; the memory tools keep working',
+      )
+    }
   }
 
   // Any agent step is activity: it postpones the idle trigger. This is a
@@ -1723,9 +1781,13 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   // commands service is optional: a non-interactive host simply gets no command.
   const commands = commandServiceOf(ctx)
   if (commands !== undefined) {
-    ctx.effect(
-      () =>
-        commands.register({
+    // A host may reject the registration (a duplicate `/memory`, a read-only
+    // command registry). That must cost the command, not the plugin: tools,
+    // injection, extraction and dream keep working with one value-free warning.
+    try {
+      ctx.effect(
+        () =>
+          commands.register({
           name: 'memory',
           description:
             'Show long-term memory statistics, run the dream maintenance task now with /memory dream, or refresh the project knowledge index with /memory project.',
@@ -1769,6 +1831,8 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
                   files: scanned.files,
                   skipped: scanned.skipped,
                   truncated: scanned.truncated,
+                  incomplete: scanned.incomplete,
+                  unreadable: scanned.unreadable,
                 })
                 projectLastRefresh.set(projectKey, nowMs())
                 return { kind: 'success', text: projectSummary(projectKey, stats) }
@@ -1803,8 +1867,14 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
             }
           },
         }),
-      'dsh-memory-pro: /memory command',
-    )
+        'dsh-memory-pro: /memory command',
+      )
+    } catch {
+      warnExtraction(
+        ctx,
+        'the /memory command could not be registered; the memory tools and automatic memory keep working',
+      )
+    }
   }
 
   // Extraction (M3): collect the last exchange of a finished turn, debounce it
@@ -1932,6 +2002,9 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   registerMemoryTools(ctx, db, {
     dataDir,
     search: { search },
+    // The includeVault export path asks the same approval service as the vault
+    // tools; the resolver is read at call time so a late mount is noticed.
+    approval: approvalService,
     providers: {
       embeddingConfigured: isEmbeddingConfigured(config),
       rerankConfigured: isRerankConfigured(config),

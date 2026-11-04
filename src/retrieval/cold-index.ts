@@ -152,7 +152,18 @@ export const COLD_META_TABLE = 'cold_index_meta'
 export const DEFAULT_COLD_SEARCH_LIMIT = 50
 
 /** Default cap on the rows one sync mirrors (`retrieval.cold.maxEntries`). */
-export const DEFAULT_COLD_SYNC_LIMIT = 50_000
+export const DEFAULT_COLD_SYNC_LIMIT = 20_000
+
+/**
+ * Rows read from SQLite per page during a sync.
+ *
+ * The sync used to materialize the complete L3 pool in one `.all()` result and
+ * then build a second array of decoded vectors, which is 3-4 copies of an
+ * `maxEntries * dim * 4` byte pool. Keyset pagination bounds the transient row
+ * objects to one page; the decoded entries are still required as the mirror's
+ * input.
+ */
+const SYNC_READ_PAGE_ROWS = 2_000
 
 /** Hard entry cap of the in-memory adapter; beyond it the mirror is stale. */
 export const BRUTEFORCE_COLD_MAX_ENTRIES = 200_000
@@ -745,24 +756,95 @@ export async function syncColdIndex(
   const previous = readColdIndexMeta(db)
 
   // One extra row tells truncation apart from a store that happens to hold
-  // exactly `limit` rows.
-  const rows = db
-    .prepare(
-      `SELECT id, vector, embedding_signature
-         FROM memories
-        WHERE tier = 3 AND vector IS NOT NULL AND status IN ('active', 'archived')
-        ORDER BY updated_at DESC, id DESC
-        LIMIT ?`,
-    )
-    .all(limit + 1) as Array<Record<string, SQLOutputValue>>
+  // exactly `limit` rows. The read is keyset-paginated (`updated_at`, `id`) so
+  // the complete L3 pool is never materialized as one result set; pages of
+  // decoded entries are still needed as the mirror's input.
+  const pageStatement = db.prepare(
+    `SELECT id, vector, embedding_signature, updated_at
+       FROM memories
+      WHERE tier = 3 AND vector IS NOT NULL AND status IN ('active', 'archived')
+        AND (updated_at, id) < (?, ?)
+      ORDER BY updated_at DESC, id DESC
+      LIMIT ?`,
+  )
+  const firstPageStatement = db.prepare(
+    `SELECT id, vector, embedding_signature, updated_at
+       FROM memories
+      WHERE tier = 3 AND vector IS NOT NULL AND status IN ('active', 'archived')
+      ORDER BY updated_at DESC, id DESC
+      LIMIT ?`,
+  )
 
   let skipped = 0
   let stale = false
   let signatureSkipped = 0
   let dimensionSkipped = 0
   const entries: ColdVectorEntry[] = []
-  const inspected = rows.length > limit ? rows.slice(0, limit) : rows
-  const truncated = rows.length > limit
+  let truncated = false
+  let inspected = 0
+  let cursor: { updatedAt: number; id: string } | undefined
+  while (inspected < limit + 1) {
+    const pageSize = Math.min(SYNC_READ_PAGE_ROWS, limit + 1 - inspected)
+    const rows = (
+      cursor === undefined
+        ? firstPageStatement.all(pageSize)
+        : pageStatement.all(cursor.updatedAt, cursor.id, pageSize)
+    ) as Array<Record<string, SQLOutputValue>>
+    if (rows.length === 0) break
+    for (const row of rows) {
+      if (inspected >= limit) {
+        // A row past the cap exists: the mirror would be incomplete.
+        truncated = true
+        break
+      }
+      inspected += 1
+      const rowSignature =
+        typeof row.embedding_signature === 'string' ? row.embedding_signature : null
+      if (expectedSignature !== null && rowSignature !== expectedSignature) {
+        skipped += 1
+        signatureSkipped += 1
+        continue
+      }
+
+      const bytes = asBuffer(row.vector)
+      if (bytes === undefined) {
+        // The SQL predicate already required a BLOB; anything else is corruption
+        // and simply has no place in the mirror.
+        skipped += 1
+        continue
+      }
+      let vector: Float32Array
+      try {
+        vector = decodeVector(bytes)
+      } catch {
+        skipped += 1
+        continue
+      }
+      if (!isFiniteVector(vector)) {
+        skipped += 1
+        continue
+      }
+      expectedDim ??= vector.length
+      if (vector.length !== expectedDim) {
+        skipped += 1
+        dimensionSkipped += 1
+        continue
+      }
+
+      entries.push({
+        id: typeof row.id === 'string' ? row.id : String(row.id ?? ''),
+        vector,
+        signature: rowSignature,
+      })
+    }
+    if (truncated) break
+    const last = rows[rows.length - 1]
+    const lastAt = typeof last.updated_at === 'number' ? last.updated_at : Number(last.updated_at)
+    const lastId = typeof last.id === 'string' ? last.id : String(last.id ?? '')
+    if (!Number.isFinite(lastAt) || lastId === '') break
+    cursor = { updatedAt: lastAt, id: lastId }
+    if (rows.length < pageSize) break
+  }
   if (truncated) {
     // An incomplete mirror may silently lose a match, so it is not a valid gate
     // and the SQLite L3 scan has to take over.
@@ -770,47 +852,6 @@ export async function syncColdIndex(
     warnings.push(
       `cold index sync truncated at ${limit} memories; the SQLite L3 pool serves retrieval until retrieval.cold.maxEntries is raised`,
     )
-  }
-
-  for (const row of inspected) {
-    const rowSignature =
-      typeof row.embedding_signature === 'string' ? row.embedding_signature : null
-    if (expectedSignature !== null && rowSignature !== expectedSignature) {
-      skipped += 1
-      signatureSkipped += 1
-      continue
-    }
-
-    const bytes = asBuffer(row.vector)
-    if (bytes === undefined) {
-      // The SQL predicate already required a BLOB; anything else is corruption
-      // and simply has no place in the mirror.
-      skipped += 1
-      continue
-    }
-    let vector: Float32Array
-    try {
-      vector = decodeVector(bytes)
-    } catch {
-      skipped += 1
-      continue
-    }
-    if (!isFiniteVector(vector)) {
-      skipped += 1
-      continue
-    }
-    expectedDim ??= vector.length
-    if (vector.length !== expectedDim) {
-      skipped += 1
-      dimensionSkipped += 1
-      continue
-    }
-
-    entries.push({
-      id: typeof row.id === 'string' ? row.id : String(row.id ?? ''),
-      vector,
-      signature: rowSignature,
-    })
   }
 
   if (signatureSkipped > 0) {

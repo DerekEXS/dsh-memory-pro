@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { openDb } from '../../src/store/db.ts'
 import { getMemory, saveMemory } from '../../src/store/memories.ts'
-import { loadMemoriesByIds, recordHit, type HitKind } from '../../src/store/hits.ts'
+import { loadMemoriesByIds, recordHit, recordHits, type HitKind } from '../../src/store/hits.ts'
 
 const createdDirs: string[] = []
 
@@ -131,6 +131,76 @@ test('recordHit ignores an unknown memory id', () => {
 
     const total = db.prepare('SELECT COUNT(*) AS total FROM memory_hits').get()!
     assert.equal(total.total, 0, 'no orphan hit row is written for a missing memory')
+  } finally {
+    db.close()
+  }
+})
+
+test('recordHits records a whole page in one transaction and dedupes per memory', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const first = makeMemory(db, 'batch first')
+    const second = makeMemory(db, 'batch second')
+    const third = makeMemory(db, 'batch third')
+    let begins = 0
+    const spied = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property === 'exec') {
+          return (sql: string) => {
+            if (/BEGIN/i.test(sql)) begins += 1
+            return target.exec(sql)
+          }
+        }
+        // Native `node:sqlite` methods brand-check `this`; bind them to the real
+        // connection so the proxy only observes the call.
+        const value = Reflect.get(target, property, receiver)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+
+    const recorded = recordHits(
+      spied,
+      [{ id: first }, { id: second }, { id: second }, { id: 'missing-id' }],
+      'inject',
+      { now: NOW },
+    )
+    assert.equal(recorded, 2, 'duplicates and unknown ids are not counted')
+    assert.equal(begins, 1, 'the whole page is one transaction, not one per memory')
+    assert.deepEqual(hitRows(db, first), [{ at: NOW, kind: 'inject' }])
+    assert.deepEqual(hitRows(db, second), [{ at: NOW, kind: 'inject' }])
+    assert.deepEqual(hitRows(db, third), [], 'an unrequested memory is untouched')
+    assert.equal(getMemory(db, first)!.lastInjectedAt, NOW)
+
+    const empty = recordHits(db, [], 'tool', { now: NOW })
+    assert.equal(empty, 0, 'an empty page opens no transaction work')
+  } finally {
+    db.close()
+  }
+})
+
+test('recordHits rolls the whole page back when one hit cannot be written', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const first = makeMemory(db, 'batch atomic first')
+    const second = makeMemory(db, 'batch atomic second')
+    db.exec(
+      `CREATE TRIGGER fail_batch_hit_insert BEFORE INSERT ON memory_hits
+         WHEN NEW.memory_id = '${second}'
+       BEGIN SELECT RAISE(ABORT, 'batch hit insert failed'); END`,
+    )
+
+    assert.throws(
+      () => recordHits(db, [{ id: first }, { id: second }], 'tool', { now: NOW }),
+      /batch hit insert failed/,
+    )
+    assert.equal(getMemory(db, first)!.hitCount, 0, 'the earlier counter update was rolled back')
+    assert.equal(getMemory(db, second)!.hitCount, 0)
+    assert.deepEqual(hitRows(db, first), [])
+
+    db.exec('DROP TRIGGER fail_batch_hit_insert')
+    recordHits(db, [{ id: first }, { id: second }], 'tool', { now: NOW })
+    assert.equal(getMemory(db, first)!.hitCount, 1, 'the failed batch left no transaction open')
+    assert.equal(getMemory(db, second)!.hitCount, 1)
   } finally {
     db.close()
   }

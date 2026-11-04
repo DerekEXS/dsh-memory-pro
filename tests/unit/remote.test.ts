@@ -25,11 +25,14 @@ import { Config, type PluginConfig } from '../../src/config.ts'
 import type { DreamStats } from '../../src/dream/mechanical.ts'
 import { apply } from '../../src/index.ts'
 import {
+  MUTABLE_SETTINGS_PATHS,
   REMOTE_METHOD_NAMES,
   MemoryRemote,
+  applySettingsOverrides,
   createMemoryRemote,
   type DreamSchedulerLike,
   type RemoteDeps,
+  type SettingsOverrides,
   type VaultSession,
 } from '../../src/remote.ts'
 import { archiveMemory, getMemory, saveMemory, setMemoryVector } from '../../src/store/memories.ts'
@@ -311,6 +314,44 @@ test('setSettings applies whitelisted fields, rejects immutable ones and persist
   } finally {
     fixture.db.close()
   }
+})
+
+test('every settings field setSettings accepts is applied by applySettingsOverrides', () => {
+  const config = Config({})
+  const samples: SettingsOverrides = {
+    'injection.enabled': false,
+    'injection.l1MaxItems': 4,
+    'injection.l1MaxTokens': 400,
+    'retrieval.topK': 3,
+    'retrieval.candidateLimit': 9,
+    'retrieval.decayHalfLifeDays': 2,
+    'project.enabled': false,
+    'project.refreshMinutes': 5,
+    'dream.enabled': false,
+    'dream.idleMinutes': 0,
+    'dream.dailyAt': '05:30',
+  }
+  assert.deepEqual(
+    Object.keys(samples).sort(),
+    [...MUTABLE_SETTINGS_PATHS].sort(),
+    'this guard must cover every whitelisted field, so no accepted field is a silent no-op',
+  )
+  const effective = applySettingsOverrides(config, samples)
+  assert.deepEqual(effective.applied.sort(), [...MUTABLE_SETTINGS_PATHS].sort())
+  assert.deepEqual(effective.ignored, [])
+
+  /** Read the effective value at one dotted path. */
+  const valueAt = (path: string): unknown => {
+    let cursor: unknown = effective.config
+    for (const key of path.split('.')) cursor = (cursor as Record<string, unknown>)[key]
+    return cursor
+  }
+  for (const [path, value] of Object.entries(samples)) {
+    assert.deepEqual(valueAt(path), value, `the override ${path} is in force`)
+  }
+  // Everything else keeps the Loader value.
+  assert.equal(effective.config.injection.includeProjectIndex, true)
+  assert.equal(effective.config.retrieval.minVectorSimilarity, 0.2)
 })
 
 test('setSettings rejects invalid values without writing them', async () => {

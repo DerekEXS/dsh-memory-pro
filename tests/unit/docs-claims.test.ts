@@ -131,6 +131,72 @@ test('user docs document the optional cold mirror and the dependency-free instal
   }
 })
 
+test('the changelog does not deny the shipped optional cold mirror (M8)', () => {
+  const changelog = read('CHANGELOG.md')
+  assert.doesNotMatch(
+    changelog,
+    /cold-pool vector index \(M8\) is not part of this release/i,
+    'the cold mirror is wired and documented, just disabled by default',
+  )
+  assert.match(changelog, /M8[^\n]*wired|wired[^\n]*M8/i)
+  assert.match(changelog, /disabled by default/i)
+  assert.match(changelog, /@lancedb\/lancedb/)
+})
+
+test('the configuration docs describe the real l3FallbackThreshold and batchSize semantics', () => {
+  for (const file of ['docs/en/configuration.md', 'docs/zh/configuration.md']) {
+    const text = read(file)
+    const threshold = text.split('\n').find((line) => line.includes('`l3FallbackThreshold`'))
+    assert.ok(threshold, `${file} documents l3FallbackThreshold`)
+    assert.match(threshold, /L2/, `${file} says l3FallbackThreshold cuts L2`)
+    assert.match(threshold, /R8\/R10|绝对信号门|absolute/i, `${file} says L3 uses an absolute gate`)
+    assert.doesNotMatch(
+      threshold,
+      /低于该值时视为"没有相关结果"并回退 L3。\s*\|$/,
+      `${file} must not describe it as an L3 score gate`,
+    )
+    const batch = text.split('\n').find((line) => line.includes('`semantic.batchSize`'))
+    assert.ok(batch, `${file} documents semantic.batchSize`)
+    assert.match(batch, /事务|transaction/i, `${file} says batchSize bounds one write transaction`)
+    assert.match(batch, /maxRows/, `${file} points at maxRows for the examined row count`)
+  }
+})
+
+test('the docs tell the truth about the import path confinement and the vault-export approval', () => {
+  for (const file of ['docs/en/security.md', 'docs/zh/security.md']) {
+    const text = read(file)
+    assert.match(text, /memory_import/, `${file} documents the import path rule`)
+    assert.match(text, /<dataDir>\/exports/, `${file} confines imports to the exports directory`)
+    assert.match(text, /includeVault/, `${file} mentions the vault-secrets export option`)
+    assert.match(text, /approval-gated when `includeVault|`includeVault: true` 时\*\*必须审批\*\*/, `${file} says includeVault needs approval`)
+  }
+  for (const file of ['README.md', 'README.zh-CN.md']) {
+    const text = read(file)
+    assert.match(text, /memory_import/, `${file} documents memory_import confinement`)
+    assert.match(text, /includeVault[^\n]*审批|审批[^\n]*includeVault|includeVault[^\n]*approval|approval[^\n]*includeVault/i, `${file} documents the includeVault approval`)
+  }
+})
+
+test('the backup page renders the encrypted flag and the locale copy explains the passphrase scope', () => {
+  const page = read('client/pages/vault.js')
+  assert.match(page, /result\.encrypted === true/, 'the page branches on the Host encrypted flag')
+  for (const locale of ['client/locale/en.json', 'client/locale/zh.json']) {
+    const copy = JSON.parse(read(locale)) as { memory?: Record<string, string> }
+    assert.equal(
+      typeof copy.memory?.backupExportedEncryptedNotice,
+      'string',
+      `${locale} has the encrypted-backup notice`,
+    )
+    const hint = copy.memory?.backupPassphraseHint ?? ''
+    assert.match(hint, /whole document|整个文档/, `${locale} says the passphrase covers the whole document`)
+    assert.match(
+      hint,
+      /memory text|记忆文本/,
+      `${locale} says the memory text is covered (not only the vault blob)`,
+    )
+  }
+})
+
 test('CI installs without the optional native stack', () => {
   const ci = read('.github/workflows/ci.yml')
   assert.match(

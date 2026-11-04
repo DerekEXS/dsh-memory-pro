@@ -275,6 +275,12 @@ interface SummaryPlan {
   changed: boolean
   /** Whether the row had a vector that must be replaced or cleared. */
   hadVector: boolean
+  /** `updated_at` of the row the summary was requested for. */
+  snapshotUpdatedAt: number
+  /** `l0` of the row the summary was requested for. */
+  sourceL0: string
+  /** `l1` of the row the summary was requested for. */
+  sourceL1: string
 }
 
 /** Result of parsing one summary response. */
@@ -721,6 +727,30 @@ function isReservedKind(kind: string): boolean {
   return RESERVED_KINDS.includes(kind)
 }
 
+/** One row as it looked when the model call was made. */
+interface RowSnapshot {
+  updatedAt: number
+  l0: string
+  l1: string
+}
+
+/**
+ * Whether a re-read row still matches the snapshot a plan was built from.
+ *
+ * `updated_at` is the cheap freshness check; the text comparison covers an
+ * update that somehow did not move the timestamp, and both must match for the
+ * model's verdict to still describe the row.
+ *
+ * @param row Freshly read row.
+ * @param snapshot Row as it looked before the model call.
+ * @returns `true` when the plan may be applied.
+ */
+function sameSnapshot(row: MemoryRow, snapshot: RowSnapshot): boolean {
+  return (
+    row.updatedAt === snapshot.updatedAt && row.l0 === snapshot.l0 && row.l1 === snapshot.l1
+  )
+}
+
 /**
  * Run the semantic maintenance phase once.
  *
@@ -972,13 +1002,15 @@ export async function runSemantic(
   /**
    * Apply one batch of consolidation actions in a single transaction.
    *
-   * Both rows of a pair are re-read inside the transaction and a pinned or
-   * vanished row is skipped with a warning, so a manual pin that lands between
-   * the scan and the write is respected. The candidate is archived before the
-   * target is rewritten: a failed archive therefore skips the pair instead of
-   * leaving the merged text on a still-active duplicate. A statement failure
-   * rolls the whole batch back and becomes an `errors` entry; a rollback failure
-   * is the one case that escapes, because the connection is no longer usable.
+   * Both rows of a pair are re-read inside the transaction and a pinned,
+   * vanished or changed row is skipped with a warning, so a manual pin or an
+   * extraction update that lands between the scan and the write is respected
+   * (`updated_at` and the text must still match the snapshot the model saw). The
+   * candidate is archived before the target is rewritten: a failed archive
+   * therefore skips the pair instead of leaving the merged text on a still-active
+   * duplicate. A statement failure rolls the whole batch back and becomes an
+   * `errors` entry; a rollback failure is the one case that escapes, because the
+   * connection is no longer usable.
    *
    * @param plans Actions of the batch.
    * @param vectors Vectors of the rewritten targets, or `null` to clear them.
@@ -1007,6 +1039,15 @@ export async function runSemantic(
           warn(`semantic merge ${plan.candidate.id} skipped: the memory is pinned`)
           continue
         }
+        if (!sameSnapshot(candidateRow, plan.candidate)) {
+          // The model call is a long window. A memory updated in between would
+          // be merged under text the model never saw, so the pair is skipped and
+          // the next run can decide again from the current text.
+          warn(
+            `semantic merge ${plan.candidate.id} -> ${plan.target.id} skipped: the candidate changed while the plan was built`,
+          )
+          continue
+        }
         const targetRow = getMemory(deps.db, plan.target.id)
         if (targetRow === undefined || targetRow.status !== 'active') {
           warn(`semantic merge target ${plan.target.id} skipped: the memory is no longer active`)
@@ -1014,6 +1055,12 @@ export async function runSemantic(
         }
         if (targetRow.pinned) {
           warn(`semantic merge target ${plan.target.id} skipped: the memory is pinned`)
+          continue
+        }
+        if (!sameSnapshot(targetRow, plan.target)) {
+          warn(
+            `semantic merge ${plan.candidate.id} -> ${plan.target.id} skipped: the target changed while the plan was built`,
+          )
           continue
         }
         if (plan.type === 'merge') {
@@ -1173,7 +1220,9 @@ export async function runSemantic(
    * Every plan marks the row summarized, even when the model repeated the stored
    * text, so an unchanged memory is never offered to the model twice. Only a
    * changed row is written, and its `updated_at` is kept: the summary is not new
-   * content, and bumping the timestamp would reset the tier idle clock.
+   * content, and bumping the timestamp would reset the tier idle clock. A row
+   * whose text changed after the model call is skipped (and left unmarked), so a
+   * concurrent update is never overwritten with a summary of the old text.
    *
    * @param plans Rewrites of the batch.
    * @param vectors New vectors of the rewritten rows, or `null` to clear them.
@@ -1199,6 +1248,19 @@ export async function runSemantic(
         }
         if (current.pinned) {
           warn(`semantic summary for ${plan.id} skipped: the memory is pinned`)
+          continue
+        }
+        if (
+          !sameSnapshot(current, {
+            updatedAt: plan.snapshotUpdatedAt,
+            l0: plan.sourceL0,
+            l1: plan.sourceL1,
+          })
+        ) {
+          // The summary rewrite spans one or more model calls; text changed in
+          // that window must never be overwritten with a summary of the old
+          // text. Leaving `summarized_at` alone also retries the row next run.
+          warn(`semantic summary for ${plan.id} skipped: the memory changed while the plan was built`)
           continue
         }
         if (plan.changed) {
@@ -1285,6 +1347,9 @@ export async function runSemantic(
           ...(summary.importance === undefined ? {} : { importance: summary.importance }),
           changed,
           hadVector: row.vector !== null,
+          snapshotUpdatedAt: row.updatedAt,
+          sourceL0: row.l0,
+          sourceL1: row.l1,
         })
       }
       if (stopAborted()) return

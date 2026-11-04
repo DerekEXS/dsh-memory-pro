@@ -17,11 +17,12 @@
  *
  * - [`exportVault`](./vault/use.ts) already produces an AES-256-GCM blob under a
  *   fresh scrypt key. With `includeVault` + `passphrase` + an unlocked runtime,
- *   that blob is embedded as `vault.secretsCipher` and the surrounding document
- *   stays readable.
- * - Without vault secrets, `passphrase` wraps the whole document in an
- *   AES-256-GCM envelope (`{encrypted:true, kdf, nonce, tag, ciphertext}`) and
- *   `importJson` detects and opens it automatically.
+ *   that blob is embedded as `vault.secretsCipher`; the passphrase also wraps
+ *   the whole document, so the memory text is never left readable next to an
+ *   encrypted secrets blob.
+ * - A whole-document envelope (`{encrypted:true, kdf, nonce, tag, ciphertext}`)
+ *   is written whenever `passphrase` is set, and `importJson` detects and opens
+ *   it automatically.
  *
  * Vault metadata is informational when no secrets blob accompanies it. Writing a
  * `vault_entries` row from metadata alone would create an entry whose ciphertext
@@ -34,7 +35,7 @@
  * that exports or restores vault secrets supplies the unlocked {@link VaultRuntime}.
  */
 import type { DatabaseSync, SQLOutputValue, StatementSync } from 'node:sqlite'
-import { rebuildFts } from './store/fts.ts'
+import { ftsDriftDetected, rebuildFts } from './store/fts.ts'
 import {
   MEMORY_KINDS,
   MEMORY_SCOPES,
@@ -94,6 +95,14 @@ const MAX_ALLOWLIST_HOST_CHARS = 255
 /** Largest serialized vault `meta` value an import accepts or an export writes. */
 const MAX_VAULT_META_CHARS = 16_384
 
+/**
+ * Fallback text lengths used when a document does not fit the import size cap
+ * even after every `l2` was dropped. They are far below the import bounds, so
+ * the second reduction always removes a meaningful amount of data.
+ */
+const SIZE_LIMIT_L1_CHARS = 8_000
+const SIZE_LIMIT_L0_CHARS = 500
+
 /** Options of {@link exportJson}. */
 export interface ExportOptions {
   /** Protects vault secrets; without vault secrets it encrypts the whole file. */
@@ -102,6 +111,15 @@ export interface ExportOptions {
   includeVault?: boolean
   /** Indent the JSON output for a human-readable backup. */
   pretty?: boolean
+  /**
+   * Test-only override of {@link MAX_IMPORT_BYTES} for the exported document.
+   *
+   * Production callers omit it: the size guard exists so the document this
+   * module writes is always importable, and a test can exercise the reduction
+   * path without building a 50 MiB store. The value is the import cap the
+   * result must respect.
+   */
+  maxBytes?: number
   /** Event time written to `exportedAt`; defaults to the wall clock. */
   now?: number
 }
@@ -130,6 +148,16 @@ export interface ExportSeams {
   vault?: VaultRuntime
   /** Test-only scrypt cost override for the whole-document envelope. */
   scrypt?: Pick<ScryptParams, 'N' | 'r' | 'p'>
+  /**
+   * FTS repair action of `importJson`; defaults to {@link rebuildFts}.
+   *
+   * The import writes `search_text` for every row it inserts or updates, and the
+   * store triggers keep `memories_fts` current, so a consistent database needs no
+   * rebuild. `importJson` runs a cheap drift probe and calls this action only
+   * when a content/index row mismatch is detected. The action is injectable so a
+   * test can prove a healthy import never rebuilds.
+   */
+  repairFts?: (db: DatabaseSync) => void
 }
 
 /** One memory as the document stores it: every text column, no vector. */
@@ -254,6 +282,7 @@ export type ExportErrorCode =
   | 'vault-locked'
   | 'vault-passphrase-required'
   | 'wrong-passphrase'
+  | 'export-too-large'
 
 /** Thrown when a document or an envelope cannot be used. Carries no payload. */
 export class ExportError extends Error {
@@ -283,6 +312,8 @@ function defaultExportMessage(code: ExportErrorCode): string {
       return 'exporting vault secrets requires a passphrase'
     case 'wrong-passphrase':
       return 'the passphrase does not open this document'
+    case 'export-too-large':
+      return 'the store does not fit the import size limit even after dropping full text'
   }
 }
 
@@ -786,6 +817,14 @@ interface ExportTruncation {
   vaultName: number
   vaultAllowlist: number
   vaultMeta: number
+  /** Full text dropped to fit the import size limit. */
+  sizeL2: number
+  /** `l1` shortened to fit the import size limit. */
+  sizeL1: number
+  /** `l0` shortened to fit the import size limit. */
+  sizeL0: number
+  /** Links left out to fit the import size limit. */
+  sizeLinks: number
 }
 
 /** Fresh counters of one export. */
@@ -806,6 +845,10 @@ function noTruncation(): ExportTruncation {
     vaultName: 0,
     vaultAllowlist: 0,
     vaultMeta: 0,
+    sizeL2: 0,
+    sizeL1: 0,
+    sizeL0: 0,
+    sizeLinks: 0,
   }
 }
 
@@ -926,6 +969,26 @@ function exportWarnings(counts: ExportTruncation): string[] {
   }
   if (counts.l2 > 0) {
     warnings.push(`${counts.l2} memories had l2 truncated to ${MAX_L2_CHARS} characters`)
+  }
+  if (counts.sizeL2 > 0) {
+    warnings.push(
+      `${counts.sizeL2} memories had full text (l2) dropped so the document fits the import size limit`,
+    )
+  }
+  if (counts.sizeL1 > 0) {
+    warnings.push(
+      `${counts.sizeL1} memories had l1 shortened to ${SIZE_LIMIT_L1_CHARS} characters so the document fits the import size limit`,
+    )
+  }
+  if (counts.sizeL0 > 0) {
+    warnings.push(
+      `${counts.sizeL0} memories had l0 shortened to ${SIZE_LIMIT_L0_CHARS} characters so the document fits the import size limit`,
+    )
+  }
+  if (counts.sizeLinks > 0) {
+    warnings.push(
+      `${counts.sizeLinks} links were left out so the document fits the import size limit`,
+    )
   }
   if (counts.tags > 0) {
     warnings.push(
@@ -1136,14 +1199,46 @@ function openDocument(value: Record<string, unknown>, passphrase: string | undef
 }
 
 /**
+ * Parse one export document and open its envelope when it is encrypted.
+ *
+ * This is the detection step `importJson` runs, exposed without any database
+ * access so a backup can be inspected (or asserted on) without importing it.
+ *
+ * @param text Serialized document or encrypted envelope.
+ * @param passphrase Passphrase of the envelope, required when it is encrypted.
+ * @returns The plaintext document value, still unvalidated.
+ * @throws {ExportError} `corrupt-payload` for unparsable JSON or a non-JSON
+ *   plaintext, `wrong-passphrase`/`invalid-passphrase` for an unusable envelope.
+ */
+export function openExportDocument(text: string, passphrase?: string): unknown {
+  if (typeof text !== 'string' || text === '') throw new ExportError('corrupt-payload')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new ExportError('corrupt-payload')
+  }
+  if (!isRecord(parsed) || parsed.encrypted !== true) return parsed
+  const plaintext = openDocument(parsed, passphraseOf(passphrase))
+  try {
+    return JSON.parse(plaintext)
+  } catch {
+    throw new ExportError('corrupt-payload')
+  }
+}
+
+/**
  * Export the store as one JSON document.
  *
  * @param db Open memory database.
- * @param opts Passphrase, vault-secret opt-in, pretty printing and clock.
+ * @param opts Passphrase, vault-secret opt-in, pretty printing, clock and the
+ *   test-only byte-cap override.
  * @param seams Unlocked vault runtime, required when `includeVault` is set.
- * @returns The serialized document and its counts.
+ * @returns The serialized document and its counts. A passphrase always encrypts
+ *   the whole document, including a nested `vault.secretsCipher`.
  * @throws {ExportError} `vault-passphrase-required` / `vault-locked` for a vault
- *   export that cannot be protected or unlocked.
+ *   export that cannot be protected or unlocked, and `export-too-large` when the
+ *   document cannot be reduced under the import byte cap.
  */
 export async function exportJson(
   db: DatabaseSync,
@@ -1207,7 +1302,6 @@ export async function exportJson(
     vaultCount = exported.entries
   }
 
-  const warnings = exportWarnings(counts)
   const document: ExportDocument = {
     version: EXPORT_VERSION,
     plugin: EXPORT_PLUGIN,
@@ -1217,18 +1311,89 @@ export async function exportJson(
     vault,
   }
   const pretty = opts.pretty === true
-  const text =
-    passphrase !== undefined && vault.secretsCipher === undefined
+  // A passphrase always protects the whole document, including the nested
+  // vault-secrets blob: an `includeVault` export must not leave the memory text
+  // readable just because the secrets half is encrypted (the UI promise is one
+  // protected backup, and import's envelope detection already accepts a
+  // ciphertext that itself carries `vault.secretsCipher`).
+  const sealWhole = passphrase !== undefined
+  const render = (): string =>
+    sealWhole
       ? sealDocument(document, passphrase, seams.scrypt)
       : JSON.stringify(document, null, pretty ? 2 : 0)
+  /** The import cap this document must respect. */
+  const maxBytes =
+    typeof opts.maxBytes === 'number' && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+      ? Math.floor(opts.maxBytes)
+      : MAX_IMPORT_BYTES
+  let text = render()
+
+  // R18c follow-up: field-by-field import bounds are not enough, the *whole*
+  // document must respect the same byte cap `importJson` enforces, or the
+  // backup it just wrote would be rejected by its own importer. Reduction is
+  // staged from the least- to the most-destructive: full text first, then the
+  // long overview, the summary line and finally links. Every change is counted
+  // and reported; a document that still does not fit fails instead of writing
+  // an un-restorable file.
+  const stages: Array<() => boolean> = [
+    () => {
+      let dropped = 0
+      for (const memory of memories) {
+        if (memory.l2 === null) continue
+        memory.l2 = null
+        dropped += 1
+      }
+      counts.sizeL2 += dropped
+      return dropped > 0
+    },
+    () => {
+      let shortened = 0
+      for (const memory of memories) {
+        if (memory.l1.length <= SIZE_LIMIT_L1_CHARS) continue
+        memory.l1 = memory.l1.slice(0, SIZE_LIMIT_L1_CHARS)
+        shortened += 1
+      }
+      counts.sizeL1 += shortened
+      return shortened > 0
+    },
+    () => {
+      let shortened = 0
+      for (const memory of memories) {
+        if (memory.l0.length <= SIZE_LIMIT_L0_CHARS) continue
+        memory.l0 = memory.l0.slice(0, SIZE_LIMIT_L0_CHARS)
+        shortened += 1
+      }
+      counts.sizeL0 += shortened
+      return shortened > 0
+    },
+    () => {
+      const dropped = links.length
+      if (dropped === 0) return false
+      document.links = []
+      links = document.links
+      counts.sizeLinks += dropped
+      return true
+    },
+  ]
+  for (const stage of stages) {
+    if (Buffer.byteLength(text, 'utf8') <= maxBytes) break
+    if (stage()) text = render()
+  }
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw new ExportError(
+      'export-too-large',
+      `the store still exceeds the ${maxBytes}-byte import size limit after dropping full text and shortening summaries`,
+    )
+  }
+
   return {
     text,
     bytes: Buffer.byteLength(text, 'utf8'),
     memories: memories.length,
     links: links.length,
     vaultEntries: vaultCount,
-    encrypted: passphrase !== undefined && vault.secretsCipher === undefined,
-    warnings,
+    encrypted: sealWhole,
+    warnings: exportWarnings(counts),
   }
 }
 
@@ -1391,11 +1556,14 @@ function sameContent(memory: ExportMemory, existing: ExportMemory): boolean {
  * Import one document.
  *
  * The document (or its envelope) is fully validated before anything is written.
- * The memory rows and links are applied in one transaction, then `rebuildFts`
- * repairs the external-content index once and finally a `vault.secretsCipher` is
- * imported through `importVault`. The order matters: a locked vault or a wrong
- * secrets passphrase must not discard a valid memory import, so that half is
- * reported as a warning on a partial result instead of thrown.
+ * The memory rows and links are applied in one transaction. The insert/update
+ * statements also write `search_text`, so the store triggers keep the FTS index
+ * current without a full-table rebuild; a cheap drift probe repairs a
+ * pre-existing lost-posting index only when one is detected. Finally a
+ * `vault.secretsCipher` is imported through `importVault`. The order matters: a
+ * locked vault or a wrong secrets passphrase must not discard a valid memory
+ * import, so that half is reported as a warning on a partial result instead of
+ * thrown.
  *
  * Optional fields that exceed a newer import bound (an oversized `provenance` or
  * vault `meta`, a too-long label or host) are dropped or truncated with a
@@ -1432,26 +1600,13 @@ export async function importJson(
   const at = typeof opts.now === 'number' && Number.isFinite(opts.now) ? opts.now : nowMs()
   const passphrase = passphraseOf(opts.passphrase)
 
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch {
-    throw new ExportError('corrupt-payload')
-  }
   const notes = noValidationNotes()
-  let document: ExportDocument
-  if (isRecord(parsed) && parsed.encrypted === true) {
-    const plaintext = openDocument(parsed, passphrase)
-    let inner: unknown
-    try {
-      inner = JSON.parse(plaintext)
-    } catch {
-      throw new ExportError('corrupt-payload')
-    }
-    document = validateDocument(inner, notes)
-  } else {
-    document = validateDocument(parsed, notes)
-  }
+  // One detector for both shapes: a plain document, or an envelope this build
+  // (or a newer one) wrapped with the same passphrase rule.
+  const document: ExportDocument = validateDocument(
+    openExportDocument(text, opts.passphrase),
+    notes,
+  )
   // Repairs applied while validating a legacy document are reported alongside
   // the vault-half warnings.
   const warnings = validationWarnings(notes)
@@ -1519,10 +1674,11 @@ export async function importJson(
     throw error
   }
 
-  // A rebuild keeps the external-content index consistent even when a document
-  // was written around the triggers; it runs exactly once, outside the import
-  // transaction because it owns one of its own.
-  rebuildFts(db)
+  // The import statements write `search_text`, and the store triggers keep the
+  // external-content FTS index current, so a full rebuild is not part of an
+  // import. Only a cheap drift probe may trigger one: a pre-existing index that
+  // lost postings is repaired, a healthy database is left untouched.
+  if (ftsDriftDetected(db)) (seams.repairFts ?? rebuildFts)(db)
 
   // Vault secrets are restored only after the memory transaction committed: a
   // wrong passphrase or a locked vault must not discard memories that were

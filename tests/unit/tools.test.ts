@@ -9,8 +9,10 @@ import { apply, inject, name } from '../../src/index.ts'
 import { Config } from '../../src/config.ts'
 import type { DreamTimer } from '../../src/dream/scheduler.ts'
 import { projectKeyOf, readProjectRoots } from '../../src/project/index.ts'
+import { writeSettingsOverrides } from '../../src/remote.ts'
 import { isLanceDbInstalled } from '../../src/retrieval/lancedb-index.ts'
 import { openDb } from '../../src/store/db.ts'
+import { saveMemory } from '../../src/store/memories.ts'
 
 interface RegisteredTool {
   name: string
@@ -56,6 +58,8 @@ interface Harness {
   ctx: Context
   registered: Map<string, RegisteredTool>
   commands: Map<string, RegisteredCommand>
+  /** Every warning the plugin logged through `ctx.logger`, in order. */
+  warnings: string[]
   emitPreStep(payload?: unknown, decision?: unknown): Promise<unknown[]>
   dispose(): void
 }
@@ -141,13 +145,26 @@ after(() => {
   for (const dir of createdDirs) rmSync(dir, { recursive: true, force: true })
 })
 
-function makeHarness(options: { commands?: boolean; hostTimer?: FakeHostTimer } = {}): Harness {
+function makeHarness(
+  options: {
+    commands?: boolean
+    hostTimer?: FakeHostTimer
+    /** Make the command registry reject the registration (duplicate name). */
+    duplicateCommand?: boolean
+    /** Make the service registry reject the Remote registration. */
+    throwingRemote?: boolean
+  } = {},
+): Harness {
   const registered = new Map<string, RegisteredTool>()
   const commands = new Map<string, RegisteredCommand>()
   const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
   const disposers: Array<() => void> = []
+  const warnings: string[] = []
   const commandService = {
     register(command: RegisteredCommand) {
+      if (options.duplicateCommand === true) {
+        throw new Error(`command already registered: ${command.name}`)
+      }
       commands.set(command.name, command)
       return () => commands.delete(command.name)
     },
@@ -162,6 +179,19 @@ function makeHarness(options: { commands?: boolean; hostTimer?: FakeHostTimer } 
       if (name === 'timer') return options.hostTimer
       return undefined
     },
+    logger: {
+      warn(message: string) {
+        warnings.push(message)
+      },
+    },
+    reflect:
+      options.throwingRemote === true
+        ? {
+            provide() {
+              throw new Error('memory service is already registered')
+            },
+          }
+        : undefined,
     on(event: string, listener: (...args: unknown[]) => unknown) {
       const list = listeners.get(event) ?? []
       list.push(listener)
@@ -188,6 +218,7 @@ function makeHarness(options: { commands?: boolean; hostTimer?: FakeHostTimer } 
     ctx: ctx as unknown as Context,
     registered,
     commands,
+    warnings,
     async emitPreStep(
       payload: unknown = {},
       decision: unknown = { kind: 'reject' },
@@ -824,5 +855,159 @@ test('apply leaves the cold mirror off when LanceDB is not installed', async (t)
     )
   } finally {
     harness.dispose()
+  }
+})
+
+test('persisted settings overrides are applied on the next plugin load', async () => {
+  const dataDir = makeDataDir()
+  // Nine searchable L2 memories and two injectable L1 memories. Nine matters:
+  // the relevance threshold keeps ~6 of a 9-item FTS-only result set, so both
+  // the baseline (topK 20) and the override (topK 3) are observable.
+  const seedDb = openDb(dataDir)
+  try {
+    for (let index = 0; index < 9; index += 1) {
+      saveMemory(seedDb, {
+        scope: 'global',
+        kind: 'fact',
+        l0: `override memory ${index}`,
+        l1: `override detail ${index}`,
+      })
+    }
+    for (let index = 0; index < 2; index += 1) {
+      saveMemory(seedDb, {
+        scope: 'global',
+        kind: 'decision',
+        l0: `injectable memory ${index}`,
+        l1: `injectable detail ${index}`,
+      })
+    }
+    seedDb.prepare("UPDATE memories SET tier = 1 WHERE kind = 'decision'").run()
+  } finally {
+    seedDb.close()
+  }
+
+  // Control: the Loader config (injection on, topK 20, idle 15) injects and
+  // returns every match.
+  const control = makeHarness()
+  try {
+    apply(control.ctx, Config({ dataDir }), {
+      schedulerTimer: makeFakeSchedulerTimer().timer,
+    })
+    const results = await control.emitPreStep(
+      { agent: { id: 'agent-overrides', session: { header: {}, deriveMessages: () => [] } } },
+      enterDecision(),
+    )
+    assert.ok(
+      injectedTexts(results).some((text) => text.includes('<memory-context')),
+      'the baseline config injects the L1 block',
+    )
+    const search = control.registered.get('memory_search')!
+    const baseline = (await search.execute({ query: 'override' }, {})) as { items: unknown[] }
+    assert.ok(baseline.items.length > 3, 'the baseline topK returns every relevant match')
+  } finally {
+    control.dispose()
+  }
+
+  // Persist the settings-page patch, then reload exactly as the host does.
+  const settingsDb = openDb(dataDir)
+  try {
+    writeSettingsOverrides(settingsDb, {
+      'injection.enabled': false,
+      'retrieval.topK': 3,
+      'dream.idleMinutes': 1,
+    })
+  } finally {
+    settingsDb.close()
+  }
+
+  const harness = makeHarness()
+  const timers = makeFakeSchedulerTimer()
+  try {
+    apply(harness.ctx, Config({ dataDir, injection: { enabled: true } }), {
+      schedulerTimer: timers.timer,
+    })
+    const results = await harness.emitPreStep(
+      { agent: { id: 'agent-overrides', session: { header: {}, deriveMessages: () => [] } } },
+      enterDecision(),
+    )
+    assert.equal(
+      injectedTexts(results).some((text) => text.includes('<memory-context')),
+      false,
+      'injection.enabled=false from the settings page is in force after reload',
+    )
+
+    const search = harness.registered.get('memory_search')!
+    const overridden = (await search.execute({ query: 'override' }, {})) as { items: unknown[] }
+    assert.equal(overridden.items.length, 3, 'retrieval.topK=3 from the settings page is in force')
+
+    // dream.idleMinutes=1 arms a one-minute idle timer instead of the default 15.
+    assert.ok(
+      timers.armed.some((delay) => delay >= 59_000 && delay <= 60_001),
+      `the idle timer used the overridden minute (armed: ${timers.armed.join(', ')})`,
+    )
+    assert.equal(harness.warnings.some((line) => /override/.test(line)), false)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('a rejected settings patch leaves the effective config untouched', async () => {
+  const dataDir = makeDataDir()
+  const db = openDb(dataDir)
+  try {
+    // A hand-edited document can name an unknown path or an out-of-range value;
+    // the loader ignores it instead of failing the plugin.
+    writeSettingsOverrides(db, {
+      'retrieval.topK': 0,
+      'unrelated.field': 1,
+    })
+  } finally {
+    db.close()
+  }
+  const harness = makeHarness()
+  try {
+    const fake = makeFakeSchedulerTimer()
+    apply(harness.ctx, Config({ dataDir }), { schedulerTimer: fake.timer })
+    assert.ok(
+      harness.warnings.some((line) => /could not be applied/.test(line)),
+      `the ignored overrides are reported: ${harness.warnings.join(' | ')}`,
+    )
+    // The plugin still loads and serves tools with the Loader values.
+    const search = harness.registered.get('memory_search')!
+    assert.ok(search)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('a failing Remote registration or /memory command does not abort the plugin load', async () => {
+  // A duplicate service key (or an older registry) must cost the settings page,
+  // not tools, injection, extraction and dream.
+  const remoteHarness = makeHarness({ throwingRemote: true })
+  try {
+    apply(remoteHarness.ctx, Config({ dataDir: makeDataDir() }))
+    assert.ok(remoteHarness.registered.has('memory_save'))
+    assert.ok(remoteHarness.registered.has('memory_search'))
+    assert.ok(
+      remoteHarness.warnings.some((line) => /memory remote is unavailable/.test(line)),
+      `the Remote failure is reported: ${remoteHarness.warnings.join(' | ')}`,
+    )
+    // The pre-step listeners still work.
+    await remoteHarness.emitPreStep({ agent: { session: { header: {} } } })
+  } finally {
+    remoteHarness.dispose()
+  }
+
+  // A duplicate /memory command registration is the same class of failure.
+  const commandHarness = makeHarness({ commands: true, duplicateCommand: true })
+  try {
+    apply(commandHarness.ctx, Config({ dataDir: makeDataDir() }))
+    assert.ok(commandHarness.registered.has('memory_save'))
+    assert.ok(
+      commandHarness.warnings.some((line) => /\/memory command could not be registered/.test(line)),
+      `the command failure is reported: ${commandHarness.warnings.join(' | ')}`,
+    )
+  } finally {
+    commandHarness.dispose()
   }
 })

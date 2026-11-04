@@ -143,7 +143,8 @@ Removing the plugin row stops the plugin but leaves data on disk. To remove ever
 | No memories appear automatically | Extraction is off (`extraction.enabled`), the model route is unset (`extraction.model: "session"` with no default model), the provider call failed, or the text did not pass admission thresholds. Check the store and the plugin log; manual `memory_save` still works. |
 | `vault-locked` from vault tools | Unlock the vault in **Memory → Vault**. Auto-lock defaults to 15 idle minutes. |
 | `approval-unavailable` from reveal/export/delete | The host has no approval service mounted, so the safe path is refused. Use the settings UI for user-driven export/delete, or mount the approval service. |
-| `VAULT key protection degraded` warning | DPAPI is unavailable, so the passphrase protector is used. The vault works but security is reduced to the passphrase plus the machine binding. |
+| `protector-failed` during vault initialization | The key protector failed transiently (for example a DPAPI/PowerShell helper timeout) or permanently. Initialization fails and writes no key file, so a transient failure never downgrades the vault to a passphrase-only file the user did not choose. Fix the environment and retry. |
+| `VAULT key protection degraded` warning | DPAPI is unavailable (no PowerShell helper, no `ProtectedData` type), so the passphrase protector is used. The vault works but security is reduced to the passphrase plus the machine binding. |
 | The panel does not appear | The client half was not loaded: reload DSH Web, confirm the package is installed in the profile, and check the browser console for a failed client contribution. |
 | `SQLITE_BUSY` under heavy parallel use | The database enables WAL and a 5 s busy timeout. Retry; avoid running two DSH processes against the same `dataDir` if possible. |
 
@@ -151,9 +152,11 @@ Removing the plugin row stops the plugin but leaves data on disk. To remove ever
 
 - **Memories and links**: `memory_export` with a passphrase (the file stays under
   `<dataDir>/exports`; a `path` that escapes it is refused with `path-not-allowed`), or the backup
-  section of the Vault tab (`exportBackup` / `importBackup`).
+  section of the Vault tab (`exportBackup` / `importBackup`). `memory_import` reads only from that
+  directory, under the same path guard.
 - **Vault**: `vault_export` (approval-gated) with a passphrase, or `memory_export` with
-  `includeVault` + passphrase while the vault is unlocked.
+  `includeVault` + passphrase while the vault is unlocked (the model-callable export asks for a DSH
+  approval on every such call; the Vault tab's download button does not).
 - **After importing on another machine**: vectors are not part of a backup. Keyword (FTS) search works
   immediately; run `memory_reindex` to recompute embeddings for active memories whose vector is
   missing **or was produced by a different embedding model/dimension** (default 100 per run, 500

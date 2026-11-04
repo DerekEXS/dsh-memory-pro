@@ -14,7 +14,6 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { SearchInput, SearchOutput } from './retrieval/pipeline.ts'
 import { encodeVector } from './retrieval/vectors.ts'
@@ -32,6 +31,7 @@ import {
   type SaveMemoryInput,
 } from './store/memories.ts'
 import { resolveDataDir } from './store/db.ts'
+import { recordAudit } from './store/audit.ts'
 import {
   ExportError,
   MAX_IMPORT_BYTES,
@@ -40,6 +40,7 @@ import {
   type ExportSeams,
 } from './export.ts'
 import { pinMemory, unpinMemory } from './tiers.ts'
+import { PROJECT_INDEX_KIND } from './project/index.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets } from './util/redact.ts'
 import { nowMs } from './util/time.ts'
@@ -359,6 +360,22 @@ export interface MemoryToolsOptions {
    * failing: keyword retrieval stays usable without an embedding provider.
    */
   embedder?: () => Embedder | null
+  /**
+   * DSH approval service for `memory_export({includeVault: true})`.
+   *
+   * A backup that carries every vault secret is the same disclosure
+   * `vault_export` gates (R17a), so the model-callable path asks on every call.
+   * Production passes the resolver used by the vault tools (`() => ctx.get(...)`)
+   * so a service mounted after apply is noticed; absent resolves to fail closed.
+   * The user-driven `exportBackup` Remote method never goes through this.
+   */
+  approval?: VaultApprovalSource
+  /**
+   * Audit sink of the data tools; defaults to `audit_log` with `actor='tool'`.
+   * Both a granted and a refused vault-secret disclosure are recorded, never a
+   * secret and never the document.
+   */
+  audit?: VaultAuditSink
 }
 
 /** A fixed approval service or a resolver read at every call. */
@@ -705,7 +722,7 @@ const MEMORY_EXPORT_PARAMETERS = {
     passphrase: {
       type: 'string',
       description:
-        'Protects the export. Required to include vault secrets; without vault secrets it encrypts the whole document.',
+        'Encrypts the whole document; required to include vault secrets (the secrets blob is nested inside the sealed document).',
     },
     includeVault: {
       type: 'boolean',
@@ -726,7 +743,8 @@ const MEMORY_EXPORT_OUTPUT = dataToolOutput(
     vaultEntries: { type: 'integer' },
     encrypted: {
       type: 'boolean',
-      description: 'Whether the whole document is encrypted (vault secrets are encrypted separately).',
+      description:
+        'Whether the whole document is encrypted; the optional vault secrets blob is nested inside it.',
     },
     warnings: {
       type: 'array',
@@ -743,7 +761,7 @@ const MEMORY_IMPORT_PARAMETERS = {
     path: {
       type: 'string',
       description:
-        'Document to import. Absolute paths are used as given; a relative path is resolved inside the data directory.',
+        'Document to import, relative to <dataDir>/exports (where memory_export writes). Absolute paths, ~, .. escapes, Windows drive/UNC forms and symlinked paths are refused with path-not-allowed.',
     },
     passphrase: {
       type: 'string',
@@ -778,24 +796,20 @@ const MEMORY_IMPORT_OUTPUT = dataToolOutput(
   ['imported', 'updated', 'skipped', 'links', 'vaultImported', 'warnings'],
 )
 
-/**
- * Resolve one tool-supplied path.
- *
- * A `~` prefix expands to the user's home directory, an absolute path is used
- * as-is and a relative path is resolved inside the data directory (never the
- * process working directory, which the model does not control). This is the
- * read-path rule of `memory_import`; the write path of `memory_export` is
- * stricter (see {@link exportPathOf}).
- */
-function resolveDataPath(dataDir: string, requested: string): string {
-  const trimmed = requested.trim()
-  if (trimmed === '') throw new Error('argument "path" must be a non-empty string')
-  if (trimmed.length > MAX_DATA_PATH_CHARS) throw new Error('argument "path" is too long')
-  if (trimmed === '~') return homedir()
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return join(homedir(), trimmed.slice(2))
+/** Thrown when an import source escapes `<dataDir>/exports` (R18a). */
+class ImportPathError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ImportPathError'
   }
-  return isAbsolute(trimmed) ? resolve(trimmed) : resolve(dataDir, trimmed)
+}
+
+/** Thrown when a legal import name names no readable file. */
+class ImportMissingError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ImportMissingError'
+  }
 }
 
 /** Thrown when an export destination escapes `<dataDir>/exports` (R18a). */
@@ -867,6 +881,21 @@ function rejectLinkedComponents(root: string, absolute: string): void {
   }
 }
 
+/** Whether a tool-supplied path names a location instead of a relative file name. */
+function isLocationPath(value: string): boolean {
+  return (
+    value === '~' ||
+    value.startsWith('~/') ||
+    value.startsWith('~\\') ||
+    isAbsolute(value) ||
+    // Windows drive-relative (`C:backup.json`) and UNC (`\\\\host\\share`) forms
+    // are not always `isAbsolute`, and resolving either would leave the data
+    // directory (UNC also starts an SMB connection on Windows).
+    /^[A-Za-z]:/.test(value) ||
+    /^[\\/]{2}/.test(value)
+  )
+}
+
 /**
  * Resolve one `memory_export` destination inside `<dataDir>/exports`.
  *
@@ -889,7 +918,7 @@ function exportPathOf(dataDir: string, requested: string): string {
   const trimmed = requested.trim()
   if (trimmed === '') throw new ExportPathError('the export path must not be empty')
   if (trimmed.length > MAX_DATA_PATH_CHARS) throw new ExportPathError('the export path is too long')
-  if (trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\') || isAbsolute(trimmed)) {
+  if (isLocationPath(trimmed)) {
     throw new ExportPathError('the export path must be a relative path inside <dataDir>/exports')
   }
   const root = exportDirectoryOf(dataDir)
@@ -916,6 +945,67 @@ function exportPathOf(dataDir: string, requested: string): string {
     throw new ExportPathError('the export path must not traverse a symbolic link')
   }
   return join(realParent, basename(target))
+}
+
+/**
+ * Resolve one `memory_import` source inside `<dataDir>/exports`.
+ *
+ * The import half of R18a: a tool may only read a document the export half
+ * could have written under `<dataDir>/exports`, so a prompt-injected
+ * `memory_import({path})` cannot read `~/.ssh/id_rsa`, a UNC share (which would
+ * start an SMB connection) or an arbitrary local file. Absolute, `~`, drive and
+ * UNC forms and any `..` escape are refused before the file is touched. The
+ * resolved parent must stay inside the real export directory, and the file
+ * itself must be a regular file reached without a symlink: the same guard the
+ * write path uses, applied to reads.
+ *
+ * @param dataDir Resolved plugin data directory.
+ * @param requested Model-supplied path.
+ * @returns An absolute path guaranteed to be inside the real `<dataDir>/exports`.
+ * @throws {ImportPathError} when the path is empty, absolute, linked or escapes.
+ */
+function importPathOf(dataDir: string, requested: string): string {
+  const trimmed = requested.trim()
+  if (trimmed === '') throw new ImportPathError('the import path must not be empty')
+  if (trimmed.length > MAX_DATA_PATH_CHARS) throw new ImportPathError('the import path is too long')
+  if (isLocationPath(trimmed)) {
+    throw new ImportPathError('the import path must be a relative path inside <dataDir>/exports')
+  }
+  const root = exportDirectoryOf(dataDir)
+  const target = resolve(root, trimmed)
+  if (samePath(target, root) || !isInsideDirectory(root, target)) {
+    throw new ImportPathError('the import path must name a file inside <dataDir>/exports')
+  }
+  const parent = dirname(target)
+  let realParent: string
+  try {
+    realParent = realpathSync(parent)
+  } catch {
+    throw new ImportMissingError('the import file does not exist')
+  }
+  if (!samePath(realParent, parent) || !isInsideDirectory(root, realParent)) {
+    throw new ImportPathError('the import path must not traverse a symbolic link')
+  }
+  const resolved = join(realParent, basename(target))
+  let info
+  try {
+    info = lstatSync(resolved)
+  } catch {
+    throw new ImportMissingError('the import file does not exist')
+  }
+  if (info.isSymbolicLink()) {
+    throw new ImportPathError('the import path must not be a symbolic link')
+  }
+  let realFile: string
+  try {
+    realFile = realpathSync(resolved)
+  } catch {
+    throw new ImportPathError('the import path cannot be resolved')
+  }
+  if (!samePath(realFile, resolved) || !isInsideDirectory(root, realFile)) {
+    throw new ImportPathError('the import path must not traverse a symbolic link')
+  }
+  return realFile
 }
 
 /** Default export path: `<dataDir>/exports/memory-<ISO timestamp>.json`. */
@@ -974,6 +1064,9 @@ function exportFailure(error: unknown): DataToolFailure {
     ) {
       return dataFailure(error.code, error.message)
     }
+    if (error.code === 'export-too-large') {
+      return dataFailure('export-too-large', error.message)
+    }
     return dataFailure('export-failed', error.message)
   }
   if (error instanceof VaultExportError) {
@@ -990,6 +1083,12 @@ function exportFailure(error: unknown): DataToolFailure {
 
 /** Map any import failure to the tool's stable error code. */
 function importFailure(error: unknown): DataToolFailure {
+  if (error instanceof ImportMissingError) {
+    return dataFailure('import-failed', error.message)
+  }
+  if (error instanceof ImportPathError) {
+    return dataFailure('path-not-allowed', error.message)
+  }
   if (error instanceof ExportError) {
     switch (error.code) {
       case 'vault-locked':
@@ -1097,6 +1196,11 @@ function activeSignatureOf(embedder: Embedder | null): string | null {
  * `vector IS NULL` left them permanently unusable (the index filters by the
  * active signature). Such rows are re-embedded and overwritten here.
  *
+ * `project_index` rows are never embedded: they are path pointers, not
+ * semantic memories, and a vector on one would let extraction merge content
+ * over the project knowledge index (the merge/supersede target check in
+ * `src/index.ts` also refuses such a target).
+ *
  * The whole batch is embedded before the transaction opens, so a provider
  * failure leaves every row untouched instead of a half-updated store. Missing
  * or failing embedders are a `degraded` result, never a tool error: keyword
@@ -1128,19 +1232,24 @@ async function reindexMemories(
       ? (db
           .prepare(
             `SELECT id, l0, l1 FROM memories
-              WHERE status = 'active' AND vector IS NULL
+              WHERE status = 'active' AND vector IS NULL AND kind <> ?
               ORDER BY updated_at DESC, id ASC
               LIMIT ?`,
           )
-          .all(limit) as Array<{ id: unknown; l0: unknown; l1: unknown }>)
+          .all(PROJECT_INDEX_KIND, limit) as Array<{ id: unknown; l0: unknown; l1: unknown }>)
       : (db
           .prepare(
             `SELECT id, l0, l1 FROM memories
               WHERE status = 'active' AND (vector IS NULL OR embedding_signature IS NOT ?)
+                AND kind <> ?
               ORDER BY updated_at DESC, id ASC
               LIMIT ?`,
           )
-          .all(signature, limit) as Array<{ id: unknown; l0: unknown; l1: unknown }>)
+          .all(
+            signature,
+            PROJECT_INDEX_KIND,
+            limit,
+          ) as Array<{ id: unknown; l0: unknown; l1: unknown }>)
   if (rows.length === 0) return { ok: true, embedded: 0, skipped, degraded: false }
 
   let encoded: Buffer[]
@@ -1871,6 +1980,74 @@ export function createMemoryTools(
   options: MemoryToolsOptions = {},
 ): ToolDefinition[] {
   const dataDir = options.dataDir ?? resolveDataDir('')
+
+  /** Append one data-tool audit row; a failed audit never fails the tool. */
+  const auditData = (entry: Parameters<VaultAuditSink>[0]): void => {
+    try {
+      if (options.audit !== undefined) {
+        options.audit(entry)
+        return
+      }
+      recordAudit(db, {
+        actor: 'tool',
+        action: entry.action,
+        memoryId: entry.memoryId ?? null,
+        ...(entry.detail === undefined ? {} : { detail: entry.detail }),
+        ...(entry.at === undefined ? {} : { at: entry.at }),
+      })
+    } catch {
+      // The audit trail is observability, not a precondition of the action.
+    }
+  }
+
+  /**
+   * Ask for approval of one `memory_export` that carries vault secrets.
+   *
+   * Mirrors the vault tools' `approvedOrFailure` (R17a): exactly one
+   * `allowed-once` grant, a resolver read at call time, the caller's signal
+   * forwarded and both outcomes audited without a secret. A missing service
+   * fails closed, and the export never starts before the grant.
+   *
+   * @param exec Tool execution context: agent, call id and signal.
+   * @returns `null` after a grant, or the failure result to return.
+   */
+  async function approvedVaultExport(exec: VaultToolExec): Promise<DataToolFailure | null> {
+    let approval: VaultApproval | undefined
+    try {
+      approval =
+        typeof options.approval === 'function' ? options.approval() : options.approval
+    } catch {
+      approval = undefined
+    }
+    const at = nowMs()
+    try {
+      await requestVaultApproval({
+        ...(approval === undefined ? {} : { approval }),
+        agent: exec.agent,
+        toolName: 'memory_export',
+        ...(typeof exec.callId === 'string' ? { callId: exec.callId } : {}),
+        reason: 'a backup with vault secrets discloses every stored secret under one passphrase',
+        ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+      })
+    } catch (error) {
+      if (error instanceof VaultApprovalError) {
+        auditData({
+          action: 'memory_export',
+          at,
+          detail: { includeVault: true, outcome: error.code, ok: false, error: error.code },
+        })
+        return dataFailure(error.code, 'the vault secret disclosure was not approved')
+      }
+      throw error
+    }
+    auditData({
+      action: 'memory_export',
+      at,
+      detail: { includeVault: true, outcome: 'allowed-once', ok: true },
+    })
+    return null
+  }
+
   const tools: ToolDefinition[] = [
     {
       name: 'memory_save',
@@ -2007,7 +2184,7 @@ export function createMemoryTools(
     {
       name: 'memory_reindex',
       description:
-        'Recompute embeddings for active memories whose vector is missing or was produced by a different embedding model or dimension, for example after importing a backup (vectors are never exported) or after changing the embedding provider. Run it again for more rows; each run processes at most limit memories. Without a configured embedding provider, or when the provider call fails, it reports degraded=true with a reason instead of failing and keyword search keeps working.',
+        'Recompute embeddings for active memories whose vector is missing or was produced by a different embedding model or dimension, for example after importing a backup (vectors are never exported) or after changing the embedding provider. Project index rows are path pointers and are never embedded. Run it again for more rows; each run processes at most limit memories. Without a configured embedding provider, or when the provider call fails, it reports degraded=true with a reason instead of failing and keyword search keeps working.',
       parameters: MEMORY_REINDEX_PARAMETERS,
       output: {
         schema: MEMORY_REINDEX_OUTPUT,
@@ -2049,7 +2226,7 @@ export function createMemoryTools(
     {
       name: 'memory_export',
       description:
-        'Write the long-term memory store to one JSON file under <dataDir>/exports and return its path, counts and truncation warnings, never its content. The path must be a file name relative to that directory: absolute paths, ~, .. escapes and symlinked/junction paths are refused. An export applies the same field limits as an import to memories, links and vault metadata, so it can always be imported again. The export can contain sensitive memory text: protect it with passphrase before moving it off this machine (an explicitly empty passphrase is rejected, an omitted one writes plaintext). Vault entry metadata is always exported; vault secrets are included only with includeVault + passphrase + an unlocked vault, and even then only as a passphrase-encrypted blob. Ciphertext, nonces, tags, fingerprints and plaintext secrets are never exported.',
+        'Write the long-term memory store to one JSON file under <dataDir>/exports and return its path, counts and truncation warnings, never its content. The path must be a file name relative to that directory: absolute paths, ~, .. escapes and symlinked/junction paths are refused. A passphrase encrypts the whole document; the export is reduced (full text first) to stay under the 50 MiB import limit, with warnings. The export can contain sensitive memory text, so use a passphrase before moving it off this machine (an explicitly empty passphrase is rejected). Vault entry metadata is always exported; vault secrets require includeVault + passphrase + an unlocked vault and a per-call DSH approval, and even then only as a passphrase-encrypted blob. Ciphertext, nonces, tags, fingerprints and plaintext secrets are never exported.',
       parameters: MEMORY_EXPORT_PARAMETERS,
       output: {
         schema: MEMORY_EXPORT_OUTPUT,
@@ -2062,7 +2239,7 @@ export function createMemoryTools(
           )
         },
       },
-      async execute(args: unknown): Promise<unknown> {
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         try {
           const record = args === undefined ? {} : requireRecord(args)
           const requested = optionalString(record, 'path')
@@ -2070,6 +2247,13 @@ export function createMemoryTools(
           const includeVault = record.includeVault
           if (includeVault !== undefined && typeof includeVault !== 'boolean') {
             throw new Error('argument "includeVault" must be a boolean')
+          }
+          // R17a: a backup that carries the vault secrets is the same
+          // disclosure `vault_export` gates. The user-driven exportBackup
+          // method stays prompt-free because this is the model-callable path.
+          if (includeVault === true) {
+            const denied = await approvedVaultExport(exec)
+            if (denied !== null) return denied
           }
           let target: string
           try {
@@ -2107,7 +2291,7 @@ export function createMemoryTools(
     {
       name: 'memory_import',
       description:
-        'Import a JSON document written by memory_export (or the UI backup). merge upserts by id and leaves unrelated local memories alone; replace first clears memories, links and hits but never the vault. A whole-document encryption envelope is opened automatically with passphrase, and vault secrets are restored from their encrypted blob when the vault is unlocked. Vectors, hit history, audit rows and dream runs are not part of the document: keyword search works immediately after an import, and memory_reindex rebuilds the vectors. A locked vault or wrong secrets passphrase is reported as a partial result with warning entries, never as a silent success.',
+        'Import a JSON document written by memory_export (or the UI backup). The path must be a file name relative to <dataDir>/exports: absolute paths, ~, .. escapes, Windows drive/UNC forms and symlinked/junction paths are refused with path-not-allowed, so the model can only read a backup file in the plugin data directory. merge upserts by id and leaves unrelated local memories alone; replace first clears memories, links and hits but never the vault. A whole-document encryption envelope is opened automatically with passphrase, and vault secrets are restored from their encrypted blob when the vault is unlocked. Vectors, hit history, audit rows and dream runs are not part of the document: keyword search works immediately after an import, and memory_reindex rebuilds the vectors. A locked vault or wrong secrets passphrase is reported as a partial result with warning entries, never as a silent success.',
       parameters: MEMORY_IMPORT_PARAMETERS,
       output: {
         schema: MEMORY_IMPORT_OUTPUT,
@@ -2135,7 +2319,15 @@ export function createMemoryTools(
             throw new Error('argument "strategy" must be "merge" or "replace"')
           }
           const strategy: 'merge' | 'replace' = strategyValue === 'replace' ? 'replace' : 'merge'
-          const source = resolveDataPath(dataDir, requested)
+          // R18a: the model chooses a backup file inside <dataDir>/exports,
+          // never a location. Every guard runs before the content is read.
+          let source: string
+          try {
+            source = importPathOf(dataDir, requested)
+          } catch (error) {
+            if (error instanceof ImportPathError) return importFailure(error)
+            throw error
+          }
           let info
           try {
             info = statSync(source)

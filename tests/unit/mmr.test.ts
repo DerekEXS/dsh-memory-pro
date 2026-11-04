@@ -155,3 +155,104 @@ test('applyMmr clamps lambda and returns every candidate', () => {
   )
   assert.deepEqual(applyMmr([], new Map(), 0.7), [], 'no rows select nothing')
 })
+
+/**
+ * Independent reference implementation: the literal greedy loop that
+ * recomputes both norms for every pair at every step. The optimized
+ * implementation must return the same order, including the tie-breaks.
+ */
+function referenceMmr(
+  rows: { id: string; score: number }[],
+  vectors: Map<string, Float32Array>,
+  lambda: number,
+): string[] {
+  const similarity = (left: Float32Array, right: Float32Array): number => {
+    if (left.length === 0 || left.length !== right.length) return 0
+    let dot = 0
+    let leftNorm = 0
+    let rightNorm = 0
+    for (let index = 0; index < left.length; index += 1) {
+      dot += left[index] * right[index]
+      leftNorm += left[index] * left[index]
+      rightNorm += right[index] * right[index]
+    }
+    if (leftNorm === 0 || rightNorm === 0) return 0
+    const value = dot / (Math.sqrt(leftNorm) * Math.sqrt(rightNorm))
+    return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0
+  }
+  const remaining = rows.slice()
+  const selected: { id: string; score: number }[] = []
+  while (remaining.length > 0) {
+    let bestIndex = -1
+    let bestValue = Number.NEGATIVE_INFINITY
+    let bestId = ''
+    for (let index = 0; index < remaining.length; index += 1) {
+      const candidate = remaining[index]
+      const candidateVector = vectors.get(candidate.id)
+      let maxSimilarity = 0
+      if (selected.length > 0 && candidateVector !== undefined) {
+        for (const chosen of selected) {
+          const chosenVector = vectors.get(chosen.id)
+          if (chosenVector === undefined) continue
+          maxSimilarity = Math.max(maxSimilarity, similarity(candidateVector, chosenVector))
+        }
+      }
+      const value = lambda * candidate.score - (1 - lambda) * maxSimilarity
+      if (bestIndex === -1 || value > bestValue || (value === bestValue && candidate.id < bestId)) {
+        bestIndex = index
+        bestValue = value
+        bestId = candidate.id
+      }
+    }
+    selected.push(remaining.splice(bestIndex, 1)[0])
+  }
+  return selected.map((row) => row.id)
+}
+
+/** Deterministic pseudo-random generator, so a failure is reproducible. */
+function lcg(seed: number): () => number {
+  let state = seed >>> 0
+  return () => {
+    state = (state * 1_664_525 + 1_013_904_223) >>> 0
+    return state / 0x1_0000_0000
+  }
+}
+
+test('applyMmr keeps the exact greedy order of the reference implementation', () => {
+  const random = lcg(42)
+  const rows: { id: string; score: number }[] = []
+  const vectors = new Map<string, Float32Array>()
+  for (let index = 0; index < 60; index += 1) {
+    const id = `row-${String(index).padStart(2, '0')}`
+    rows.push({ id, score: random() })
+    vectors.set(id, Float32Array.from({ length: 12 }, () => random() * 2 - 1))
+  }
+  for (const lambda of [0, 0.3, 0.7, 1]) {
+    assert.deepEqual(
+      applyMmr(rows, vectors, lambda).map((row) => row.id),
+      referenceMmr(rows, vectors, lambda),
+      `lambda ${lambda} preserves the reference order and tie-breaks`,
+    )
+  }
+})
+
+test('applyMmr ranks a 200-candidate pool in one pass (precomputed similarities)', () => {
+  const random = lcg(7)
+  const rows: { id: string; score: number }[] = []
+  const vectors = new Map<string, Float32Array>()
+  for (let index = 0; index < 200; index += 1) {
+    const id = `candidate-${String(index).padStart(3, '0')}`
+    rows.push({ id, score: random() })
+    vectors.set(id, Float32Array.from({ length: 256 }, () => random() * 2 - 1))
+  }
+
+  const started = performance.now()
+  const ranked = applyMmr(rows, vectors, 0.7)
+  const elapsed = performance.now() - started
+
+  assert.equal(ranked.length, 200, 'every candidate is returned')
+  // The old O(n^3) loop did ~1.3M pair-cosine evaluations at this size; the
+  // precomputed pass does ~20k. The generous bound only fails a regression of
+  // that order, not a slow CI machine.
+  assert.ok(elapsed < 1_000, `200 candidates took ${elapsed.toFixed(0)}ms`)
+})

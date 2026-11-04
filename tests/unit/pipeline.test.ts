@@ -617,6 +617,39 @@ test('MMR ignores stored vectors from another embedding model', async () => {
   }
 })
 
+test('a failed hit write degrades the result instead of losing the computed answer', async () => {
+  const db = openDb(makeTempDir())
+  try {
+    const index = createBruteForceIndex({ signature: SIGNATURE })
+    const alpha = seedMemory(db, index, { l0: 'react alpha notes', vector: AXIS_X })
+    // Make the hit insert fail exactly like a locked/corrupt hit table would.
+    db.exec(
+      `CREATE TRIGGER fail_pipeline_hit_insert BEFORE INSERT ON memory_hits
+       BEGIN SELECT RAISE(ABORT, 'hit storage unavailable'); END`,
+    )
+    const pipeline = makePipeline(db, index, { embedder: embedderFor(AXIS_X) })
+
+    const result = await pipeline.search({ query: 'react alpha' })
+
+    assert.deepEqual(ids(result.items), [alpha], 'the computed answer is still returned')
+    assert.equal(result.diagnostics.degraded, true)
+    assert.ok(
+      result.diagnostics.reasons.includes('hit-recording-failed'),
+      `the degradation is named: ${result.diagnostics.reasons.join(', ')}`,
+    )
+    assert.equal(getMemory(db, alpha)!.hitCount, 0, 'the failed counter update was rolled back')
+
+    // The pipeline keeps working once the store recovers.
+    db.exec('DROP TRIGGER fail_pipeline_hit_insert')
+    const recovered = await pipeline.search({ query: 'react alpha' })
+    assert.deepEqual(ids(recovered.items), [alpha])
+    assert.equal(recovered.diagnostics.degraded, false)
+    assert.equal(getMemory(db, alpha)!.hitCount, 1)
+  } finally {
+    db.close()
+  }
+})
+
 test('the hit dedupe window follows tiers.hitDedupWindowMinutes', async () => {
   const db = openDb(makeTempDir())
   try {

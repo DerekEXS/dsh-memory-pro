@@ -44,6 +44,9 @@ Protector：
   平台都映射为 `passphrase`；没有系统钥匙串集成。
 - **passphrase**：始终可用，可用 `vault.keyProtector: "passphrase"` 显式选择；非 Windows 平台默认使用，
   Windows 上 DPAPI 不可用时也使用。UI 会报告降级；此时安全性降到 passphrase + 机器绑定。
+- **瞬时保护器故障**：DPAPI helper 超时或被杀死归类为可重试的 `protector-failed`，而不是"不可用"。
+  初始化会因此失败并给出可读错误、**不写** key file，所以慢机器不会静默生成用户未选择的
+  passphrase-only 保险库。只有可执行文件缺失、`ProtectedData` 类型缺失或 helper 退出码 3 才算可用性回退。
 - **memory**：仅测试使用。
 
 **设备绑定。** HKDF 的 salt 包含机器身份摘要（Windows 用 `MachineGuid`，其他平台用 hostname + 用户名
@@ -99,28 +102,34 @@ lost-keyfile 状态，而不是在旧行上静默初始化新库。需要可恢�
   作为失败码返回并审计。
 - 用户主动的 UI 操作（添加、轮换、删除、allowlist、页面导出）不会要求用户批准自己的点击；页面直接
   调用内部操作并写各自的审计行。
-- `memory_export`/`exportBackup` 不走审批：模型只拿到文件路径与计数，永远拿不到文档。工具导出被限制在
-  `<dataDir>/exports` 内：模型只能给文件名，绝对路径、`~` 展开、`..` 逃逸或符号链接/junction 组件都会以
-  `path-not-allowed` 拒绝，因此一次工具调用无法覆盖 `memory.db`、`vault-key.json` 或任意用户文件。UI
-  备份方法把文本返回给**用户**的浏览器下载。
+- `memory_export` 在只备份记忆时不走审批：模型只拿到文件路径与计数，永远拿不到文档；但请求
+  `includeVault: true` 时**必须审批**，因为该文档用一个 passphrase 携带全部 Vault secret——与
+  `vault_export` 披露的内容相同，授权结果会和 vault 工具一样写入审计。工具导出被限制在
+  `<dataDir>/exports` 内：模型只能给文件名，绝对路径、`~` 展开、`..` 逃逸、Windows 盘符/UNC 形式或
+  符号链接/junction 组件都会以 `path-not-allowed` 拒绝，因此一次工具调用无法覆盖 `memory.db`、
+  `vault-key.json` 或任意用户文件。`memory_import` 在同样的守卫下**只**从该目录读取，因此被提示词
+  注入的导入路径无法读取任意本地文件，也无法触发 UNC/SMB 连接。UI 备份方法把文本返回给**用户**的
+  浏览器下载，不弹审批。
 
 ## 7. 导出与备份
 
 - 文档包含全部记忆文本列、tags、provenance、计数与时间戳、全部链接，以及 Vault 条目元数据。
 - 文档**永不**包含向量、命中历史、审计行、梦境运行、Vault 密文、nonce、tag、fingerprint 或明文
   secret。测试会用 canary secret 与已存 blob 字节深度扫描导出字符串。
-- 只给 `passphrase` 时，整个文档用全新 scrypt salt 派生的密钥做 AES-256-GCM 封装
-  （`{encrypted:true, kdf, nonce, tag, ciphertext}`）。导入会自动识别并解密；缺失或错误 passphrase
-  会在写入任何数据之前报告 `wrong-passphrase`。显式传入**空字符串**会被拒绝（`invalid-passphrase`），
-  绝不静默退化为明文导出；只有完全不传该参数才会写出未加密文档。
+- 只要给了 `passphrase`，整个文档都用全新 scrypt salt 派生的密钥做 AES-256-GCM 封装
+  （`{encrypted:true, kdf, nonce, tag, ciphertext}`）；`includeVault` 时同样如此：嵌套的
+  `vault.secretsCipher` 被封在文档信封内，记忆文本绝不会在密文旁边保持可读。导入会自动识别并解密；
+  缺失或错误 passphrase 会在写入任何数据之前报告 `wrong-passphrase`。显式传入**空字符串**会被拒绝
+  （`invalid-passphrase`），绝不静默退化为明文导出；只有完全不传该参数才会写出未加密文档。
 - Vault secret 只通过既有的 `exportVault` 路径导出：新 salt 的 `scrypt(passphrase)` 派生的
   AES-256-GCM blob，写入 `vault.secretsCipher`。导入需要相同 passphrase 与已解锁的保险库。导入时先
   写记忆并提交事务，再应用 vault blob；保险库锁定或 secrets passphrase 错误时返回带 `warnings` 的
   部分结果，既不会丢弃已导入的记忆，也不会静默成功。
 - 导出与导入使用同一组上限，作用于记忆、链接与 Vault 元数据（`l0` 4000 字符、`l1` 100k、`l2` 1M、
   最多 64 个 128 字符标签、provenance JSON 有上限、label 最多 256 字符、allowlist 去空去重且最多
-  256 个 host、meta JSON 最多 16 KiB）。超长值在导出时被截断或丢弃并计入 `warnings`，因此本插件
-  写出的文档一定能通过自己的导入校验。
+  256 个 host、meta JSON 最多 16 KiB）。整份文档还必须满足导入的 **50 MiB** 上限：先丢弃全文，再
+  缩短摘要并丢弃链接，每一步都写入 `warnings`；仍然放不下时以 `export-too-large` 失败，而不是写出
+  无法导入的文件。因此本插件写出的文档一定能通过自己的导入校验。
 - 导入整体严格，但会修复更新版本才设上限的字段：超大的 `provenance` 或 Vault meta、过长的 label、
   无效的 allowlist host 会被截断或丢弃并写入 `warnings`，不会因此拒绝旧备份。未知属性忽略、已知
   属性做类型校验、长度有界、数值范围 clamp、重复 id 拒绝、文件大小上限 50 MiB。`replace` 在一个

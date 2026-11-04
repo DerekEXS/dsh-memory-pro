@@ -61,6 +61,15 @@ export interface ScanResult {
   skipped: ScanSkipped
   /** Whether `maxFiles` hid further readable files from the scan. */
   truncated: boolean
+  /**
+   * Whether the walk could not see the whole tree (an unreadable root,
+   * directory, `stat` or file read). An incomplete scan is not evidence that a
+   * previously indexed file disappeared, so the index sync must not archive the
+   * rows it did not see.
+   */
+  incomplete: boolean
+  /** Candidates that could not be inspected or read; `0` when the walk was complete. */
+  unreadable: number
 }
 
 /** Options of one scan. */
@@ -263,12 +272,16 @@ function extensionOf(path: string): string {
 /**
  * Walk the project tree and collect candidate text files, without reading them.
  *
+ * A directory that cannot be listed, or a candidate whose metadata cannot be
+ * read, marks the walk incomplete: the scan did not see the whole tree, and the
+ * index sync must not interpret the missing entries as deleted files.
+ *
  * @param root Absolute, resolved project root.
  * @param rules Parsed gitignore rules.
  * @param ignoredDirectories Directory names never descended into.
  * @param counts Skipped counters mutated by the walk.
  * @param maxFileBytes Size limit applied here so an oversized file is never read.
- * @returns Candidate paths in walk order.
+ * @returns Candidate paths in walk order and the incomplete/unreadable counters.
  */
 async function collectCandidates(
   root: string,
@@ -276,8 +289,10 @@ async function collectCandidates(
   ignoredDirectories: ReadonlySet<string>,
   counts: ScanSkipped,
   maxFileBytes: number,
-): Promise<Candidate[]> {
+): Promise<{ candidates: Candidate[]; incomplete: boolean; unreadable: number }> {
   const candidates: Candidate[] = []
+  let incomplete = false
+  let unreadable = 0
 
   /** Walk one directory; `relativeDir` is `''` for the root. */
   async function visit(relativeDir: string): Promise<void> {
@@ -286,6 +301,8 @@ async function collectCandidates(
     try {
       entries = await readdir(absolute, { withFileTypes: true })
     } catch {
+      incomplete = true
+      unreadable += 1
       return
     }
     entries.sort((left, right) => left.name.localeCompare(right.name))
@@ -306,6 +323,8 @@ async function collectCandidates(
       try {
         metadata = await stat(join(root, ...relative.split('/')))
       } catch {
+        incomplete = true
+        unreadable += 1
         continue
       }
       if (metadata.size > maxFileBytes) {
@@ -317,7 +336,7 @@ async function collectCandidates(
   }
 
   await visit('')
-  return candidates
+  return { candidates, incomplete, unreadable }
 }
 
 /**
@@ -352,13 +371,14 @@ export async function scanProject(root: string, opts: ScanProjectOptions): Promi
       (name): name is string => typeof name === 'string' && name !== '',
     ),
   )
-  const candidates = await collectCandidates(
+  const collected = await collectCandidates(
     absoluteRoot,
     rules,
     ignoredDirectories,
     skipped,
     opts.maxFileBytes,
   )
+  const candidates = collected.candidates
   candidates.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0))
 
   const maxFiles =
@@ -367,6 +387,8 @@ export async function scanProject(root: string, opts: ScanProjectOptions): Promi
       : 0
   const files: ProjectFile[] = []
   let truncated = false
+  let incomplete = collected.incomplete
+  let unreadable = collected.unreadable
   for (const candidate of candidates) {
     if (files.length >= maxFiles) {
       truncated = true
@@ -376,6 +398,8 @@ export async function scanProject(root: string, opts: ScanProjectOptions): Promi
     try {
       bytes = await readFile(join(absoluteRoot, ...candidate.path.split('/')))
     } catch {
+      incomplete = true
+      unreadable += 1
       continue
     }
     if (bytes.subarray(0, BINARY_SNIFF_BYTES).includes(0)) {
@@ -391,5 +415,5 @@ export async function scanProject(root: string, opts: ScanProjectOptions): Promi
       text,
     })
   }
-  return { files, skipped, truncated }
+  return { files, skipped, truncated, incomplete, unreadable }
 }

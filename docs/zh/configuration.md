@@ -51,7 +51,7 @@ Web 设置页可以把**白名单子集**持久化为数据库覆盖值。它们
 | `promoteWindowDays` | `30` | 统计命中的窗口。 |
 | `l3ReviveWindowDays` | `30` | L3 命中被视作有效复活信号的时间窗口。 |
 | `forgetAfterDays` | `90` | 冷记忆多少天后归档/遗忘。 |
-| `l3FallbackThreshold` | `0.35` | 归一化融合分低于该值时视为"没有相关结果"并回退 L3。 |
+| `l3FallbackThreshold` | `0.35` | L2 相关性门槛：归一化（decay 前）融合分达到该值才算 L2 有相关结果；没有任何 L2 结果达到时才回退 L3。它**不**用于 L3 判定——冷池使用绝对信号门（R8/R10：`retrieval.minVectorSimilarity` 的余弦下限 + 关键词证据），因为归一化分会永远让最好的 L3 候选看起来"相关"。 |
 | `hitDedupWindowMinutes` | `30` | 同一记忆同类型命中在该窗口内只计一次。 |
 
 ## `embedding`
@@ -169,7 +169,7 @@ L3 冷池的可选 LanceDB 镜像。SQLite 始终是唯一权威：镜像只存 
 | `enabled` | `false` | 是否镜像 L3 池。默认关闭；开启前不会加载任何原生模块。 |
 | `backend` | `auto` | `auto` 在安装了 `@lancedb/lancedb` 时使用它，否则保持镜像关闭；`lancedb` 显式请求（包缺失时输出一条不含敏感值的警告）；`bruteforce` 只保留无依赖适配器供工厂/健康页诊断——检索始终使用精确 L3 扫描，因为那本身就是暴力向量扫描。 |
 | `table` | `memories` | `<dataDir>/cold-index` 内的 LanceDB 表名。 |
-| `maxEntries` | `50000` | 一次梦境同步最多镜像多少条 L3 行。这是真实上限：L3 池更大时镜像被标记为不完整（`stale`），由精确扫描接管。`0` 表示完全不同步。 |
+| `maxEntries` | `20000` | 一次梦境同步最多镜像多少条 L3 行。这是真实上限：L3 池更大时镜像被标记为不完整（`stale`），由精确扫描接管。`0` 表示完全不同步。 |
 
 原生包是可选依赖（`optionalDependencies` 中的 `@lancedb/lancedb`）。用
 `npm ci --omit=optional` 跳过可选依赖的安装完全受支持；只有要启用镜像时才需要安装它（普通
@@ -240,7 +240,7 @@ passphrase 在 Vault 页面输入，只用于解锁/导出/导入；永不写日
 | `llmMaxCalls` | `20` | 单次语义段的模型调用硬上限。 |
 | `llmMaxTokens` | `60000` | 这些调用的近似 token 预算。 |
 | `semantic.enabled` | `true` | `false` 时只运行机械段。 |
-| `semantic.batchSize` | `10` | 每个合并批次考察的活跃记忆数。 |
+| `semantic.batchSize` | `10` | 单个写事务内最多应用的合并动作数（merge/supersede 计划攒到该数量即提交）。它**不是**每次运行考察的记忆数——那是 `semantic.maxRows`；摘要重写任务也按该值分批。 |
 | `semantic.maxRows` | `500` | 每次运行判重任务考察的活跃记忆上限。 |
 | `semantic.maxMerges` | `10` | 单次运行最多应用的合并对数。 |
 | `semantic.mergeThreshold` | `0.9` | 余弦相似度达到该值的记忆对才会交给模型判断。 |

@@ -293,9 +293,11 @@ function makePipeline(
  */
 class FakeLanceTable {
   rows: Array<Record<string, unknown>>
+  private readonly onWrite: (() => void) | undefined
 
-  constructor(rows: Array<Record<string, unknown>> = []) {
+  constructor(rows: Array<Record<string, unknown>> = [], onWrite?: () => void) {
     this.rows = [...rows]
+    this.onWrite = onWrite
   }
 
   get dimension(): number | null {
@@ -308,6 +310,7 @@ class FakeLanceTable {
   }
 
   async add(rows: Array<Record<string, unknown>>): Promise<void> {
+    this.onWrite?.()
     this.rows.push(...rows)
   }
 
@@ -321,6 +324,7 @@ class FakeLanceTable {
       whenMatchedUpdateAll: () => builder,
       whenNotMatchedInsertAll: () => builder,
       async execute(rows: Array<Record<string, unknown>>): Promise<void> {
+        table.onWrite?.()
         for (const row of rows) {
           const index = table.rows.findIndex((existing) => existing.id === row.id)
           if (index >= 0) table.rows[index] = row
@@ -350,7 +354,7 @@ class FakeLanceTable {
 interface FakeLanceModule {
   module: { connect(dir: string): Promise<unknown> }
   tables: Map<string, FakeLanceTable>
-  calls: { created: number; dropped: number; emptyTables: number; connects: number }
+  calls: { created: number; dropped: number; emptyTables: number; connects: number; writes: number }
 }
 
 /**
@@ -361,7 +365,7 @@ interface FakeLanceModule {
  */
 function fakeLanceModule(sharedTables?: Map<string, FakeLanceTable>): FakeLanceModule {
   const tables = sharedTables ?? new Map<string, FakeLanceTable>()
-  const calls = { created: 0, dropped: 0, emptyTables: 0, connects: 0 }
+  const calls = { created: 0, dropped: 0, emptyTables: 0, connects: 0, writes: 0 }
   const connection = {
     async openTable(name: string): Promise<FakeLanceTable> {
       const table = tables.get(name)
@@ -373,8 +377,11 @@ function fakeLanceModule(sharedTables?: Map<string, FakeLanceTable>): FakeLanceM
     },
     async createTable(name: string, rows: unknown): Promise<FakeLanceTable> {
       calls.created += 1
+      calls.writes += 1
       if (!Array.isArray(rows)) throw new Error('the fake module creates tables from rows only')
-      const table = new FakeLanceTable(rows as Array<Record<string, unknown>>)
+      const table = new FakeLanceTable(rows as Array<Record<string, unknown>>, () => {
+        calls.writes += 1
+      })
       tables.set(name, table)
       return table
     },
@@ -580,6 +587,49 @@ test('a sync that observed foreign rows keeps the mirror stale until a clean syn
 
   await index.sync([entry('a', 1)], { signature: SIGNATURE, dim: 4 })
   assert.equal((await index.health()).stale, false)
+})
+
+test('a large cold sync reads pages and writes in bounded batches', async () => {
+  const db = openDb(makeTempDir())
+  try {
+    // More rows than the SQL page size (2000) and than one native write batch
+    // (1000): the sync must page the read and chunk the write instead of
+    // materializing the whole pool at once.
+    const total = 2_100
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      for (let index = 0; index < total; index += 1) {
+        seedL3(db, `paged memory ${String(index).padStart(4, '0')}`, AXIS_X)
+      }
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+
+    const fake = fakeLanceModule()
+    const index = await createLanceColdIndex(join(makeTempDir(), 'cold-index'), {
+      table: 'memories',
+      signature: SIGNATURE,
+      dim: 4,
+      load: async () => fake.module,
+    })
+    assert.ok(index)
+    const result = await syncColdIndex(db, index, { signature: SIGNATURE, now: NOW })
+
+    assert.equal(result.synced, total)
+    assert.equal(result.stale, false)
+    assert.equal(fake.calls.created, 1, 'the first batch creates the table')
+    assert.equal(fake.calls.writes, 3, 'create + two append batches of at most 1000 rows')
+    assert.equal(fake.tables.get('memories')?.rows.length, total)
+    const health = await index.health()
+    assert.equal(health.entries, total)
+    const hits = await index.search(new Float32Array(AXIS_X), { limit: 3 })
+    assert.equal(hits.length, 3)
+    await index.close()
+  } finally {
+    db.close()
+  }
 })
 
 test('lancedb adapter defers table creation until a non-empty sync and recreates on replace', async () => {
@@ -1591,6 +1641,6 @@ test('config exposes the documented cold-index defaults', () => {
     enabled: false,
     backend: 'auto',
     table: 'memories',
-    maxEntries: 50000,
+    maxEntries: 20000,
   })
 })

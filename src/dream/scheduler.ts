@@ -163,6 +163,9 @@ export function createDreamScheduler(deps: DreamSchedulerDeps): DreamScheduler {
   const timer: DreamTimer = deps.timer ?? { setTimeout, clearTimeout }
   const clock = deps.now ?? nowMs
   const idleMs = Math.max(0, (Number.isFinite(deps.idleMinutes) ? deps.idleMinutes : 0) * MINUTE_MS)
+  // `dream.idleMinutes: 0` disables the idle trigger (documented); it must not
+  // mean "fire immediately on every activity", which is what `delay = 0` did.
+  const idleDisabled = idleMs <= 0
 
   let started = false
   let running = false
@@ -295,7 +298,7 @@ export function createDreamScheduler(deps: DreamSchedulerDeps): DreamScheduler {
    * next activity.
    */
   function scheduleIdle(): void {
-    if (!started || !deps.enabled || idleDone) return
+    if (!started || !deps.enabled || idleDone || idleDisabled) return
     if (idleTimer !== null) {
       clearTimer(idleTimer)
       idleTimer = null
@@ -319,7 +322,7 @@ export function createDreamScheduler(deps: DreamSchedulerDeps): DreamScheduler {
    * @returns `true` when an idle run actually completed.
    */
   async function checkIdle(): Promise<boolean> {
-    if (!deps.enabled || running || idleDone) return false
+    if (!deps.enabled || running || idleDone || idleDisabled) return false
     if (clock() - lastActivity < idleMs) return false
     return (await execute('idle')) !== null
   }

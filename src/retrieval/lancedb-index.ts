@@ -50,6 +50,16 @@ const DEFAULT_COLD_TABLE = 'memories'
 const HEALTH_PROBE_FAILED = 'cold index health probe failed'
 
 /**
+ * Rows converted and handed to LanceDB per write call.
+ *
+ * A sync can carry `retrieval.cold.maxEntries` vectors; converting them all at
+ * once (one plain JS array per vector) was a large transient allocation on top
+ * of the decoded Float32Arrays. Chunking the write bounds that overhead to one
+ * batch while keeping the table's final row count identical.
+ */
+const WRITE_BATCH_ROWS = 1_000
+
+/**
  * Structural view of the optional module, kept `any` on purpose.
  *
  * The package has no installed types in this repository and its JS API differs
@@ -303,20 +313,58 @@ export async function createLanceColdIndex(
   }
 
   /**
-   * Serialize entries into the shape LanceDB stores.
+   * Serialize one bounded slice of entries into the shape LanceDB stores.
+   *
+   * The conversion is done per write batch so the transient `Array.from`
+   * copies of a large sync never materialize the whole store at once.
    *
    * @param items Entries to store.
+   * @param start First entry of the slice.
+   * @param end One past the last entry of the slice.
    * @returns Row objects with plain arrays (LanceDB infers the vector column).
    */
-  function rowsOf(items: ColdVectorEntry[]): Array<Record<string, unknown>> {
-    return items.map((item) => ({
-      id: item.id,
-      vector: Array.from(item.vector),
-      // A null signature column would make Arrow infer an all-null type on a
-      // fresh mirror; the empty string keeps the column a string. The real
-      // signature is recorded in the SQLite metadata.
-      signature: item.signature ?? '',
-    }))
+  function rowsOf(items: ColdVectorEntry[], start: number, end: number): Array<Record<string, unknown>> {
+    const rows: Array<Record<string, unknown>> = []
+    for (let index = start; index < end; index += 1) {
+      const item = items[index]
+      rows.push({
+        id: item.id,
+        vector: Array.from(item.vector),
+        // A null signature column would make Arrow infer an all-null type on a
+        // fresh mirror; the empty string keeps the column a string. The real
+        // signature is recorded in the SQLite metadata.
+        signature: item.signature ?? '',
+      })
+    }
+    return rows
+  }
+
+  /**
+   * Append one batch of rows to an open table.
+   *
+   * `mergeInsert` keeps one row per memory id on releases that expose it; `add`
+   * is the documented fallback for older ones. Duplicate ids would only cost
+   * ranking precision, never correctness, because the pipeline re-loads the real
+   * rows from SQLite.
+   *
+   * @param opened Table handle.
+   * @param rows Rows of this batch; must be non-empty.
+   */
+  async function appendRows(opened: any, rows: Array<Record<string, unknown>>): Promise<void> {
+    if (typeof opened.mergeInsert === 'function') {
+      try {
+        await opened
+          .mergeInsert('id')
+          .whenMatchedUpdateAll()
+          .whenNotMatchedInsertAll()
+          .execute(rows)
+        return
+      } catch {
+        await opened.add(rows)
+        return
+      }
+    }
+    await opened.add(rows)
   }
 
   /**
@@ -403,13 +451,12 @@ export async function createLanceColdIndex(
       physicalDim !== targetDim
     if (incomingDim !== undefined) expectedDim = incomingDim
     signature = targetSignature
-    const rows = rowsOf(incoming)
 
     try {
       const conn = await connect()
       if (replace || dimensionChanged) await dropTable(conn)
 
-      if (rows.length === 0) {
+      if (incoming.length === 0) {
         // Deferred creation: no table is created until real vectors exist, so
         // an unknown configured dimension cannot poison the mirror.
         entries = 0
@@ -417,26 +464,24 @@ export async function createLanceColdIndex(
       } else {
         const opened = await openTable()
         if (opened === null) {
-          await createTable(conn, rows)
-          entries = rows.length
-          verifiedEntries = true
-        } else {
-          // `mergeInsert` keeps one row per memory id on releases that expose
-          // it; `add` is the documented fallback for older ones. Duplicate ids
-          // would only cost ranking precision, never correctness, because the
-          // pipeline re-loads the real rows from SQLite.
-          if (typeof opened.mergeInsert === 'function') {
-            try {
-              await opened
-                .mergeInsert('id')
-                .whenMatchedUpdateAll()
-                .whenNotMatchedInsertAll()
-                .execute(rows)
-            } catch {
-              await opened.add(rows)
-            }
+          // The first batch creates the table, so the vector dimension comes
+          // from real rows; later batches are appended to the same table.
+          const firstEnd = Math.min(incoming.length, WRITE_BATCH_ROWS)
+          await createTable(conn, rowsOf(incoming, 0, firstEnd))
+          for (let start = firstEnd; start < incoming.length; start += WRITE_BATCH_ROWS) {
+            await appendRows(table, rowsOf(incoming, start, Math.min(incoming.length, start + WRITE_BATCH_ROWS)))
+          }
+          const counted = await readCount(table)
+          if (counted === undefined) {
+            entries = incoming.length
+            verifiedEntries = true
           } else {
-            await opened.add(rows)
+            entries = counted
+            verifiedEntries = true
+          }
+        } else {
+          for (let start = 0; start < incoming.length; start += WRITE_BATCH_ROWS) {
+            await appendRows(opened, rowsOf(incoming, start, Math.min(incoming.length, start + WRITE_BATCH_ROWS)))
           }
           const counted = await readCount(opened)
           if (counted === undefined) {

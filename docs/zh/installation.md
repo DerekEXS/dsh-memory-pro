@@ -131,7 +131,8 @@ provider 示例见 [configuration.md](configuration.md)，完整威胁模型见 
 | 不会自动产生记忆 | 抽取被关闭（`extraction.enabled`）、模型路由未设置（`extraction.model: "session"` 但没有默认模型）、provider 调用失败，或文本未通过准入门槛。检查库与插件日志；手动 `memory_save` 仍可用。 |
 | vault 工具返回 `vault-locked` | 在 **记忆 → Vault** 解锁。自动锁定默认空闲 15 分钟后触发。 |
 | reveal/export/delete 返回 `approval-unavailable` | 宿主没有挂载审批服务，安全路径被拒绝。用户主动操作请用设置/记忆页面，或挂载审批服务。 |
-| 出现 `vault key protection degraded` 警告 | DPAPI 不可用，已使用 passphrase protector。保险库可用，但安全等级降低为 passphrase + 机器绑定。 |
+| 保险库初始化报 `protector-failed` | 密钥保护器失败（例如 DPAPI/PowerShell 子进程超时）或永久不可用。初始化会失败且**不写** key file，因此瞬时故障不会把保险库静默降级为用户未选择的 passphrase-only 文件。修复环境后重试。 |
+| 出现 `vault key protection degraded` 警告 | DPAPI 不可用（没有 PowerShell helper、无法加载 `ProtectedData`），已使用 passphrase protector。保险库可用，但安全等级降低为 passphrase + 机器绑定。 |
 | 面板没有出现 | 客户端半未加载：刷新 DSH Web，确认包已安装进 profile，并检查浏览器控制台的 client contribution 错误。 |
 | 高并发下 `SQLITE_BUSY` | 数据库已启用 WAL 与 5 秒 busy timeout。重试；尽量避免两个 DSH 进程共用同一个 `dataDir`。 |
 
@@ -139,8 +140,9 @@ provider 示例见 [configuration.md](configuration.md)，完整威胁模型见 
 
 - **记忆与链接**：带 passphrase 的 `memory_export`（文件留在 `<dataDir>/exports` 内，越界的 `path`
   会以 `path-not-allowed` 拒绝），或 Vault 标签页的备份区块（`exportBackup`/`importBackup`）。
+  `memory_import` 在同样的路径守卫下只从该目录读取。
 - **保险库**：带 passphrase 的 `vault_export`（需审批），或在已解锁时用 `memory_export` +
-  `includeVault` + passphrase。
+  `includeVault` + passphrase（面向模型的导出每次都会请求 DSH 审批；Vault 标签页的下载按钮不会）。
 - **在另一台机器导入后**：备份不含向量。关键词（FTS）检索立即可用；运行 `memory_reindex` 为向量
   缺失**或由其他 embedding 模型/维度产生**的 active 记忆重新生成 embedding（每次默认 100、上限
   500；未配置 provider 或调用失败时返回带 `reason` 的 `degraded`）。

@@ -179,6 +179,60 @@ function decodeTags(value: unknown): string[] {
 }
 
 /**
+ * Whether the FTS index disagrees with the memory content table.
+ *
+ * The store triggers keep `memories_fts` current, so a healthy database needs no
+ * rebuild after a write. This check is the cheap alternative: it reads the
+ * index's own document ids through the `fts5vocab` module and compares them with
+ * the rows whose `search_text` should be indexed. Missing postings and orphan
+ * index rows are both detected without modifying anything; a build whose SQLite
+ * lacks `fts5vocab` reports "no drift" instead of forcing a rebuild on every
+ * import.
+ *
+ * @param db Open database.
+ * @returns `true` when the index should be rebuilt.
+ */
+export function ftsDriftDetected(db: DatabaseSync): boolean {
+  try {
+    // The three-argument form resolves the FTS5 table in `main` from a TEMP
+    // vocabulary table; the two-argument form would look in `temp` and fail.
+    db.exec(
+      `CREATE VIRTUAL TABLE IF NOT EXISTS temp.memories_fts_terms
+       USING fts5vocab('main', 'memories_fts', 'instance')`,
+    )
+    try {
+      const missingPosting = db
+        .prepare(
+          `SELECT 1 AS drift FROM memories m
+            WHERE m.search_text <> ''
+              AND m.rowid NOT IN (SELECT DISTINCT doc FROM temp.memories_fts_terms)
+            LIMIT 1`,
+        )
+        .get()
+      if (missingPosting !== undefined) return true
+      const orphanPosting = db
+        .prepare(
+          `SELECT 1 AS drift
+             FROM (SELECT DISTINCT doc FROM temp.memories_fts_terms) v
+             LEFT JOIN memories m ON m.rowid = v.doc
+            WHERE m.rowid IS NULL
+            LIMIT 1`,
+        )
+        .get()
+      return orphanPosting !== undefined
+    } finally {
+      try {
+        db.exec('DROP TABLE temp.memories_fts_terms')
+      } catch {
+        // A missing temp table just means cleanup already happened.
+      }
+    }
+  } catch {
+    return false
+  }
+}
+
+/**
  * Rebuild the external-content FTS index from the content table, then recompute
  * `search_text` for every memory from its `l0`, `l1` and `tags`. The index is
  * rebuilt first so a drifted index gets repaired: the per-row updates fire

@@ -154,8 +154,8 @@ key 引用与原始密钥不会出现在工具结果、UI 设置或日志中。�
 | `memory_search` | 按 scope/kind/project/tier 混合检索（先 L2，必要时回退 L3），并记录命中。 |
 | `memory_stats` | 库大小、分级/scope 分布、provider 配置状态与降级状态。 |
 | `memory_reindex` | 为缺少向量的 active 记忆重新生成 embedding，也修复由其他 embedding 模型/维度产生的向量（例如导入之后或更换 provider 之后）。`limit` 默认 100、上限 500；没有可用 provider 或调用失败时返回带 `reason` 的 `degraded` 而不是报错。 |
-| `memory_export` | 把库写入 JSON 文件，只返回路径与计数。可加 passphrase 整体加密；Vault secrets 仅在 `includeVault` + passphrase + 已解锁时导出。 |
-| `memory_import` | 导入文档：`merge`（按 id upsert）或 `replace`（先清空记忆/链接/命中，Vault 保留）。 |
+| `memory_export` | 把库写入 JSON 文件，只返回路径与计数。passphrase 会加密整个文档；Vault secrets 仅在 `includeVault` + passphrase + 已解锁且**每次调用经 DSH 审批**时导出。 |
+| `memory_import` | 导入文档：`merge`（按 id upsert）或 `replace`（先清空记忆/链接/命中，Vault 保留）。路径限定在 `<dataDir>/exports` 内。 |
 | `vault_add` | 加密一个 secret 入保险库，返回 id 与 `{{vault:<id>}}` 占位符。 |
 | `vault_list` | 列出条目元数据（label、allowlist、使用次数），永不返回 secret 或密文。 |
 | `vault_rotate` | 用新 nonce 重新加密一个条目。 |
@@ -226,7 +226,9 @@ key 引用与原始密钥不会出现在工具结果、UI 设置或日志中。�
   只返回 `{ok, path, bytes, memories, links, vaultEntries, encrypted, warnings}`，永不返回文档内容。
   `path` 只能是该目录内的相对文件名：绝对路径、`~` 展开、`..` 逃逸或目录下的符号链接/junction
   一律以 `path-not-allowed` 拒绝，因此一次工具调用无法覆盖 `memory.db` 或 `vault-key.json`。
-  `memory_import` 读取不超过 50 MiB 的文件，按 `merge` 或 `replace` 应用。
+  `memory_import` 从**同一目录**读取不超过 50 MiB 的文件，按 `merge` 或 `replace` 应用：绝对路径、
+  `~`、`..` 逃逸、Windows 盘符/UNC 形式与符号链接/junction 都会在读取文件之前以 `path-not-allowed`
+  拒绝，因此模型只能读取导出侧可能写出的备份文件。
 - **UI 入口**：Vault 标签页的备份区块返回文档文本供下载，并可通过 `exportBackup`/`importBackup`
   恢复所选文件。
 
@@ -238,16 +240,21 @@ key 引用与原始密钥不会出现在工具结果、UI 设置或日志中。�
   128 字符、provenance JSON 有上限；Vault 元数据：label 最多 256 字符、allowlist 去空去重且最多
   256 个 host、每个 host 最多 255 字符、meta JSON 最多 16 KiB）。超长字段在导出时被截断或丢弃并
   计入 `warnings`，因此本插件写出的文档一定可以被重新导入。
+- 整份文档还必须满足导入的 50 MiB 上限：导出会先丢弃全文（`l2`），再缩短 `l1`/`l0`，最后丢弃
+  链接，每一步都写入 `warnings`；若仍放不下则以 `export-too-large` 失败，而不是写出无法导入的文件。
 - 旧版本写出的文档不会被整体拒绝：超大的 `provenance` 或 Vault meta、过长的 label、无效的
   allowlist host 会被截断或丢弃，并在导入结果的 `warnings` 中报告。
-- 只给 `passphrase` 时，整个文档用 AES-256-GCM（`scrypt(passphrase)` 派生密钥）封装为
-  `{encrypted:true, kdf, nonce, tag, ciphertext}`；`memory_import` 会自动识别并解密。显式传入
-  **空字符串**会被拒绝（`invalid-passphrase`），绝不静默退化为明文；不传该参数才会写出未加密
-  文档，因此工具描述会警告记忆文本可能敏感。
+- 只要给了 `passphrase`，整个文档（包括嵌套的 `vault.secretsCipher`）都用 AES-256-GCM
+  （`scrypt(passphrase)` 派生密钥）封装为 `{encrypted:true, kdf, nonce, tag, ciphertext}`；
+  `memory_import` 会自动识别并解密，工具结果中的 `encrypted` 字段如实反映。显式传入**空字符串**会
+  被拒绝（`invalid-passphrase`），绝不静默退化为明文；不传该参数才会写出未加密文档，因此工具描述
+  会警告记忆文本可能敏感。
 - `includeVault` + `passphrase` + 已解锁保险库时，额外写入 `vault.secretsCipher`：由与
-  `vault_export` 相同的代码产生的全体条目加密 blob。没有该 blob 的文档在保险库锁定时也能导入；
-  有该 blob 的文档先导入记忆行、再导入 secrets，因此错误的 secrets passphrase 或锁定保险库会得到
-  **带 `warnings` 的部分结果**，而不是丢弃整次记忆导入。
+  `vault_export` 相同的代码产生的全体条目加密 blob。面向模型的 `memory_export` 在
+  `includeVault: true` 时**每次调用都请求 DSH 用户审批**（与 `vault_export` 一致）；Vault 标签页自己的
+  下载按钮属于用户操作，不弹审批。没有该 blob 的文档在保险库锁定时也能导入；有该 blob 的文档先导入
+  记忆行、再导入 secrets，因此错误的 secrets passphrase 或锁定保险库会得到**带 `warnings` 的部分
+  结果**，而不是丢弃整次记忆导入。
 - 只有元数据、没有 secrets blob 时，Vault **元数据仅供查看**。纯元数据导入不会写入
   `vault_entries` 行，因为没有密文的条目将永远无法解密，还会造成"丢失密钥文件"的错误信号。
 

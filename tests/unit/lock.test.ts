@@ -143,17 +143,43 @@ test('staleMs is configurable', async () => {
   )
 })
 
-test('unreadable or malformed lock content is treated as stale', async () => {
+test('an unreadable, empty or malformed lock record is busy until its staleness window ends', async () => {
   const lockPath = makeLockPath()
   writeLock(lockPath, 'not-json')
 
-  const lock = await acquireFileLock(lockPath, { now: () => NOW })
-  assert.equal(readLock(lockPath).pid, process.pid)
-  await lock.release()
+  // A record whose content cannot be parsed while its mtime is fresh may be a
+  // lock another process is still writing (or refreshing). Treating it as stale
+  // let two initializers both "win"; it must report busy instead.
+  await assert.rejects(acquireFileLock(lockPath, { now: () => NOW }), LockBusyError)
 
+  // An empty record is the same half-written case.
+  writeLock(lockPath, '')
+  await assert.rejects(acquireFileLock(lockPath, { now: () => NOW }), LockBusyError)
+
+  // A record without a pid (older/partial shape) is also not evidence of a dead
+  // owner while it is fresh.
   writeLock(lockPath, { at: NOW })
-  const second = await acquireFileLock(lockPath, { now: () => NOW })
-  await second.release()
+  await assert.rejects(acquireFileLock(lockPath, { now: () => NOW }), LockBusyError)
+
+  // Once the record is older than the staleness window it is reclaimed, exactly
+  // like an unreadable record that its owner never refreshed.
+  writeLock(lockPath, 'not-json')
+  ageLock(lockPath, 11 * 60)
+  const reclaimed = await acquireFileLock(lockPath, { now: () => NOW })
+  assert.equal(readLock(lockPath).pid, process.pid)
+  await reclaimed.release()
+})
+
+test('a just-created lock record is never visible half-written', async () => {
+  const lockPath = makeLockPath()
+  const lock = await acquireFileLock(lockPath, { now: () => NOW })
+  // The published record parses as one complete JSON object (a partial write
+  // would surface as an empty/truncated parse), and no temp file is left.
+  const written = readLock(lockPath)
+  assert.equal(written.pid, process.pid)
+  assert.equal(typeof written.token, 'string')
+  assert.deepEqual(readdirSync(dirname(lockPath)), ['memory.lock'])
+  await lock.release()
 })
 
 test('LockBusyError is a distinct error type', async () => {

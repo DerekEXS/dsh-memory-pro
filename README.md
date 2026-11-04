@@ -173,8 +173,8 @@ after the plugin reloads; every other value is read from the plugin configuratio
 | `memory_search` | Hybrid search (L2 first, L3 fallback) over scopes, kinds, projects and tiers. Records hits. |
 | `memory_stats` | Store size, tier/scope distribution, configured providers and degraded state. |
 | `memory_reindex` | Re-embed active memories whose vector is missing or was produced by a different embedding model/dimension (for example after an import or an embedding-provider change). `limit` defaults to 100 and is capped at 500; without a provider, or when its call fails, it reports `degraded: true` with a `reason` instead of failing. |
-| `memory_export` | Write the store to a JSON file and return only the path and counts. Optional passphrase encryption; vault secrets only with `includeVault` + passphrase + unlocked vault. |
-| `memory_import` | Import a document with `merge` (upsert by id) or `replace` (clear memories/links/hits first; the vault is kept). |
+| `memory_export` | Write the store to a JSON file and return only the path and counts. A passphrase encrypts the whole document; vault secrets only with `includeVault` + passphrase + unlocked vault + a DSH approval on every call. |
+| `memory_import` | Import a document with `merge` (upsert by id) or `replace` (clear memories/links/hits first; the vault is kept). The path is confined to `<dataDir>/exports`. |
 | `vault_add` | Encrypt a secret into the vault; returns its id and `{{vault:<id>}}` placeholder. |
 | `vault_list` | List entry metadata (labels, allowlists, uses); never a secret or ciphertext. |
 | `vault_rotate` | Re-encrypt one entry with a fresh nonce. |
@@ -252,7 +252,10 @@ Two layers share one document format:
   encrypted, warnings}`, never the document. `path` is a file name relative to that directory: an
   absolute path, `~` expansion, `..` escape or a symlink/junction under the directory is refused with
   `path-not-allowed`, so one tool call can never overwrite `memory.db` or `vault-key.json`.
-  `memory_import` reads a file up to 50 MiB and applies `merge` or `replace`.
+  `memory_import` reads a file up to 50 MiB from that same directory and applies `merge` or `replace`:
+  an absolute path, `~`, `..` escape, Windows drive/UNC form or symlinked/junction path is refused
+  with `path-not-allowed` before the file is read, so the model can only read a backup the export
+  half could have written.
 - **UI**: the backup section of the Vault tab returns the document text for download and restores a
   chosen file through `exportBackup`/`importBackup`.
 
@@ -264,20 +267,28 @@ audit rows, dream runs, vault ciphertext/nonces/tags/fingerprints and plaintext 
   tags of 128 characters, bounded provenance JSON) to memories, links **and vault metadata** (labels
   at most 256 characters, allowlists without blank/duplicate hosts and at most 256 hosts of at most
   255 characters, metadata JSON at most 16 KiB). An oversized field is truncated or dropped and
-  counted in `warnings`, so a document this plugin wrote can always be imported again.
+  counted in `warnings`, so a document this plugin wrote can always be imported again. The complete
+  document must also fit the 50 MiB import cap: the export drops full text (`l2`) first, then
+  shortens `l1`/`l0` and finally links, reporting each reduction in `warnings`; if even that does not
+  fit it fails with `export-too-large` instead of writing an un-restorable file.
 - A document written by an older build is repaired instead of rejected: an oversized `provenance` or
   vault metadata JSON, a too-long label or junk allowlist hosts are dropped or truncated and reported
   in the import's `warnings`.
-- `passphrase` alone encrypts the **whole document** with AES-256-GCM under `scrypt(passphrase)`; the
-  file becomes an `{encrypted:true, kdf, nonce, tag, ciphertext}` envelope and `memory_import`
-  detects it automatically. An explicitly empty passphrase is rejected (`invalid-passphrase`) and
-  never silently degrades to plaintext; omitting the argument writes an unencrypted document, which
-  is why the tool description warns that memory text can be sensitive.
+- `passphrase` always encrypts the **whole document** with AES-256-GCM under `scrypt(passphrase)`,
+  including a nested `vault.secretsCipher`; the file becomes an
+  `{encrypted:true, kdf, nonce, tag, ciphertext}` envelope and `memory_import` detects it
+  automatically. The tool result's `encrypted` field reports exactly that. An explicitly empty passphrase
+  is rejected (`invalid-passphrase`) and never silently degrades to plaintext; omitting the argument
+  writes an unencrypted document, which is why the tool description warns that memory text can be
+  sensitive.
 - `includeVault` + `passphrase` + an unlocked vault adds `vault.secretsCipher`, an encrypted blob of
-  all vault entries produced by the same export code as `vault_export`. A document without that blob
-  is still importable while the vault is locked; a document with it imports its memory rows first and
-  the secrets afterwards, so a wrong secrets passphrase or a locked vault produces a **partial result
-  with a `warnings` entry** instead of discarding the memory import.
+  all vault entries produced by the same export code as `vault_export`. The model-callable
+  `memory_export` asks the DSH user for approval on every `includeVault: true` call, like
+  `vault_export`; the Vault tab's own download button is a user action and stays prompt-free. A
+  document without that blob is still importable while the vault is locked; a document with it
+  imports its memory rows first and the secrets afterwards, so a wrong secrets passphrase or a locked
+  vault produces a **partial result with a `warnings` entry** instead of discarding the memory
+  import.
 - Vault **metadata** without a secrets blob is informational. A metadata-only import never writes a
   `vault_entries` row, because a row without ciphertext would be permanently unreadable.
 

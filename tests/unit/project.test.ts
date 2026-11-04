@@ -1,7 +1,7 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -68,6 +68,8 @@ async function sync(db: DatabaseSync, root: string, now = NOW) {
     files: result.files,
     skipped: result.skipped,
     truncated: result.truncated,
+    incomplete: result.incomplete,
+    unreadable: result.unreadable,
     now,
   })
   return { projectKey, stats }
@@ -279,6 +281,7 @@ test('syncProjectIndex inserts one searchable project_index row per file', async
       unchanged: 0,
       skipped: { binary: 0, tooLarge: 0, ignored: 0 },
       truncated: false,
+      incomplete: false,
       warnings: [],
     })
 
@@ -523,6 +526,94 @@ test('a truncated scan never archives the rows it did not see', async () => {
     )
   } finally {
     db.close()
+  }
+})
+
+test('an incomplete scan never archives the rows it could not see, and the next complete scan does', async () => {
+  const root = makeProject({
+    'a.md': '# A\n',
+    'b.md': '# B\n',
+    'c.md': '# C\n',
+  })
+  const db = makeDb()
+  try {
+    const { projectKey } = await sync(db, root)
+    // Simulate an unreadable candidate: the scan saw b.md and c.md but the
+    // third file failed to read, so `a.md` is missing from `files` while the
+    // scan marks itself incomplete.
+    const partial = await scanProject(root, SCAN_OPTS)
+    const stats = await syncProjectIndex(db, {
+      projectKey,
+      root,
+      files: partial.files.filter((file) => file.path !== 'a.md'),
+      skipped: partial.skipped,
+      truncated: false,
+      incomplete: true,
+      unreadable: 1,
+      now: NOW + 1000,
+    })
+    assert.equal(stats.incomplete, true)
+    assert.equal(stats.removed, 0, 'an unreadable file is not a deleted file')
+    assert.equal(
+      projectRows(db, projectKey).filter((row) => row.status === 'active').length,
+      3,
+      'every row survives an incomplete scan',
+    )
+    assert.ok(
+      stats.warnings.some((warning) => /incomplete/.test(warning)),
+      `expected an incomplete-scan warning, got ${JSON.stringify(stats.warnings)}`,
+    )
+
+    // A genuinely deleted file is archived by the next complete scan.
+    rmSync(join(root, 'a.md'))
+    const complete = await scanProject(root, SCAN_OPTS)
+    assert.equal(complete.incomplete, false, 'the retried scan is complete')
+    const cleaned = await syncProjectIndex(db, {
+      projectKey,
+      root,
+      files: complete.files,
+      skipped: complete.skipped,
+      truncated: complete.truncated,
+      incomplete: complete.incomplete,
+      unreadable: complete.unreadable,
+      now: NOW + 2000,
+    })
+    assert.equal(cleaned.removed, 1)
+    const removed = projectRows(db, projectKey).find((row) => row.l0.startsWith('a.md'))
+    assert.equal(removed?.status, 'archived', 'the deleted file is archived, not deleted')
+  } finally {
+    db.close()
+  }
+})
+
+test('scanProject reports a missing root as an incomplete, unreadable scan', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-project-gone-'))
+  createdDirs.push(base)
+  const root = join(base, 'missing')
+  const result = await scanProject(root, SCAN_OPTS)
+  assert.deepEqual(result.files, [])
+  assert.equal(result.truncated, false)
+  assert.equal(result.incomplete, true)
+  assert.ok(result.unreadable > 0)
+})
+
+test('scanProject marks a file it cannot read as incomplete', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Windows read-only bits do not make a file unreadable')
+    return
+  }
+  const root = makeProject({ 'a.md': '# A\n', 'b.md': '# B\n' })
+  chmodSync(join(root, 'b.md'), 0o000)
+  try {
+    const result = await scanProject(root, SCAN_OPTS)
+    assert.equal(result.incomplete, true, 'the unreadable candidate makes the walk incomplete')
+    assert.ok(result.unreadable >= 1)
+    assert.deepEqual(
+      result.files.map((file) => file.path),
+      ['a.md'],
+    )
+  } finally {
+    chmodSync(join(root, 'b.md'), 0o600)
   }
 })
 
@@ -804,6 +895,81 @@ test('renderProjectBlock renders the untrusted project wrapper, docs and index e
     assert.ok(!block.text.includes('MISSING.md'), 'an unreadable doc is skipped')
     assert.ok(block.text.includes('README.md — Guide'), 'the index entry is listed')
     assert.ok(block.text.includes('src/app.ts — '), 'every indexed file is listed')
+  } finally {
+    db.close()
+  }
+})
+
+test('renderProjectBlock reads only a capped, regular file inside the project root', async (t) => {
+  const outside = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-project-outside-'))
+  createdDirs.push(outside)
+  writeFileSync(join(outside, 'README.md'), '# Outside\n\nOUTSIDE_SECRET_MARKER\n')
+  const root = makeProject({
+    'README.md': '# Inside\n\nINSIDE_HEAD\n\nTAIL_SENTINEL_SHOULD_BE_CUT\n',
+  })
+  // A directory junction/symlink inside the root points at the outside folder.
+  try {
+    symlinkSync(outside, join(root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir')
+  } catch (error) {
+    t.skip(`this platform cannot create a test link: ${String(error)}`)
+    return
+  }
+  const db = makeDb()
+  try {
+    const { projectKey } = await sync(db, root)
+    const block = await renderProjectBlock(db, {
+      projectKey,
+      root,
+      docNames: ['linked/README.md'],
+      maxTokens: 100_000,
+    })
+    assert.ok(block)
+    assert.ok(!block.text.includes('OUTSIDE_SECRET_MARKER'), 'a link outside the root is not read')
+    assert.ok(!block.text.includes('[DOC linked/README.md]'), 'the linked document is ignored')
+
+    // Only a bounded prefix is read: with a 32-byte cap the tail never appears.
+    const capped = await renderProjectBlock(db, {
+      projectKey,
+      root,
+      docNames: ['README.md'],
+      maxDocBytes: 32,
+      maxTokens: 100_000,
+    })
+    assert.ok(capped)
+    assert.ok(capped.text.includes('INSIDE_HEAD'))
+    assert.ok(!capped.text.includes('TAIL_SENTINEL_SHOULD_BE_CUT'), 'the file is read as a prefix')
+
+    // A doc name that escapes the root is ignored even when the file exists.
+    const escaped = await renderProjectBlock(db, {
+      projectKey,
+      root,
+      docNames: ['../outside/README.md', join(outside, 'README.md'), '..\\outside\\README.md'],
+      maxTokens: 100_000,
+    })
+    assert.ok(escaped)
+    assert.ok(!escaped.text.includes('OUTSIDE_SECRET_MARKER'), 'escaping doc names are ignored')
+  } finally {
+    db.close()
+  }
+})
+
+test('renderProjectBlock redacts credentials found in an injected document', async () => {
+  const secret = 'sk-proj-DOCS_CREDENTIAL_0123456789abcdef'
+  const root = makeProject({
+    'README.md': `# Guide\n\nExample: ${secret}\n`,
+  })
+  const db = makeDb()
+  try {
+    const { projectKey } = await sync(db, root)
+    const block = await renderProjectBlock(db, {
+      projectKey,
+      root,
+      docNames: ['README.md'],
+      maxTokens: 100_000,
+    })
+    assert.ok(block)
+    assert.equal(block.text.includes(secret), false, 'the credential never reaches the prompt')
+    assert.match(block.text, /\[REDACTED:/)
   } finally {
     db.close()
   }

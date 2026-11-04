@@ -460,3 +460,23 @@ test('a random token beside a placeholder is still detected', () => {
   assert.equal(hits[0].pattern, 'high-entropy')
   assert.equal(hits[0].value, ENTROPY_SECRET)
 })
+
+test('prefixed credential rules never rewrite a vault placeholder', () => {
+  // The id alphabet allows `sk-proj-…`, so the placeholder itself looks exactly
+  // like an OpenAI key to the prefix rule. The span must be skipped by every
+  // rule, not only by the entropy heuristic.
+  const placeholder = '{{vault:sk-proj-ABCdef0123456789abcdef}}'
+  const text = `stored ${placeholder} and referenced again: ${placeholder}`
+  assert.deepEqual(scanSecrets(text), [], 'no rule matches inside a placeholder')
+  assert.equal(redactSecrets(text), text, 'redaction leaves the reference byte-identical')
+
+  // A real key outside a placeholder is still detected and replaced.
+  const real = 'sk-proj-REALKEY0123456789abcdef'
+  const mixed = `key ${real} ref ${placeholder}`
+  const hits = scanSecrets(mixed)
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].value, real)
+  const redacted = redactSecrets(mixed)
+  assert.equal(redacted.includes(real), false, 'the real key is redacted')
+  assert.equal(redacted.includes(placeholder), true, 'the reference survives untouched')
+})

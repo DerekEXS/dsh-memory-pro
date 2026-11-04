@@ -49,6 +49,11 @@ Protectors:
 - **Passphrase**: always available, selected explicitly with `vault.keyProtector: "passphrase"`, used
   on non-Windows platforms, and used on Windows when DPAPI is unavailable. The UI reports the
   degradation; security is then reduced to the passphrase plus the machine binding.
+- **Transient protector failures**: a timeout or killed DPAPI helper is classified as a retryable
+  `protector-failed`, not as "unavailable". Initialization then fails with a readable error and
+  writes no key file, so a slow machine never silently produces a passphrase-only vault the user did
+  not choose. Only a missing executable, a missing `ProtectedData` type or the helper's exit code 3
+  count as an availability fallback.
 - **Memory**: test-only.
 
 **Device binding.** The HKDF salt includes a digest of the machine identity (`MachineGuid` on Windows,
@@ -118,11 +123,16 @@ reports the referenced ids without touching the vault.
 - User-driven UI actions (add, rotate, delete, allowlist, export through the settings/memory pages) do
   not ask the user to approve their own click; the pages call the internal operations directly and
   write their own audit rows.
-- `memory_export`/`exportBackup` are not approval-gated: the model receives only a file path and
-  counts, never the document. A tool export is confined to `<dataDir>/exports`: the model supplies a
-  file name, and an absolute path, `~` expansion, `..` escape or a symlink/junction component is
-  refused with `path-not-allowed`, so a tool call cannot overwrite `memory.db`, `vault-key.json` or an
-  arbitrary user file. The UI backup method returns text to the **user's** browser for download.
+- `memory_export` is not approval-gated for a memory-only backup: the model receives only a file path
+  and counts, never the document. It **is** approval-gated when `includeVault: true` is requested,
+  because that document carries every vault secret under one passphrase — the same disclosure
+  `vault_export` asks about — and the grant is audited exactly like the vault tools. A tool export is
+  confined to `<dataDir>/exports`: the model supplies a file name, and an absolute path, `~`
+  expansion, `..` escape, Windows drive/UNC form or a symlink/junction component is refused with
+  `path-not-allowed`, so a tool call cannot overwrite `memory.db`, `vault-key.json` or an arbitrary
+  user file. `memory_import` reads **only** from that same directory under the same guard, so a
+  prompt-injected import path cannot read an arbitrary local file or open a UNC/SMB connection. The
+  UI backup method returns text to the **user's** browser for download and stays prompt-free.
 
 ## 7. Export and backup
 
@@ -131,11 +141,13 @@ reports the referenced ids without touching the vault.
 - A document **never** contains embeddings, hit history, audit rows, dream runs, vault ciphertext,
   nonces, tags, fingerprints or plaintext secrets. Tests deep-scan the exported strings for a canary
   secret and for the stored blob bytes.
-- `passphrase` alone wraps the whole document in AES-256-GCM under a fresh scrypt salt
-  (`{encrypted:true, kdf, nonce, tag, ciphertext}`). Import detects and opens it; a missing or wrong
-  passphrase is reported as `wrong-passphrase` before anything is written. An explicitly empty
-  passphrase is rejected (`invalid-passphrase`) and never degrades to a plaintext export; only an
-  omitted argument writes an unencrypted document.
+- `passphrase` wraps the whole document in AES-256-GCM under a fresh scrypt salt
+  (`{encrypted:true, kdf, nonce, tag, ciphertext}`). This also holds when `includeVault` is set: the
+  nested `vault.secretsCipher` is sealed inside the document envelope, and the memory text is never
+  left readable. Import detects and opens it; a missing or wrong passphrase is reported as
+  `wrong-passphrase` before anything is written. An explicitly empty passphrase is rejected
+  (`invalid-passphrase`) and never degrades to a plaintext export; only an omitted argument writes an
+  unencrypted document.
 - Vault secrets are exported only through the existing `exportVault` path: an AES-256-GCM blob under
   `scrypt(passphrase)` with new salt, stored as `vault.secretsCipher`. Importing it uses the same
   passphrase and an unlocked vault. Memory rows are imported first and committed, then the vault
@@ -144,8 +156,11 @@ reports the referenced ids without touching the vault.
 - Export applies the same bounds as import to memories, links and vault metadata (`l0` 4000
   characters, `l1` 100k, `l2` 1M, 64 tags of 128 characters, bounded provenance JSON, labels at most
   256 characters, allowlists without blank/duplicate hosts and at most 256 hosts, metadata JSON at
-  most 16 KiB). Oversized values are truncated or dropped and counted in `warnings`, so a document
-  the plugin wrote always passes its own import.
+  most 16 KiB). The complete document must also fit the **50 MiB import cap**: full text is dropped
+  first, then summaries are shortened and links dropped, each reduction being reported in
+  `warnings`; a document that still does not fit fails with `export-too-large` rather than being
+  written in an un-restorable form. A document the plugin wrote therefore always passes its own
+  import.
 - Import validates strictly, but repairs fields a newer build bounds: an oversized `provenance` or
   vault metadata JSON, a too-long label or junk allowlist hosts are dropped or truncated with a
   `warnings` entry instead of rejecting an old backup. Unknown properties are ignored, known ones are

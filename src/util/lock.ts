@@ -116,6 +116,13 @@ function isProcessAlive(pid: number): boolean {
 /**
  * Decide whether the lock file at `lockPath` may be reclaimed.
  *
+ * A record that cannot be read or parsed is **busy** while its mtime is younger
+ * than `staleMs`: the writer may still be filling it in, and treating a
+ * half-written record as abandoned let two initializers reclaim the same lock
+ * and both "win". Only a record that is both unreadable and older than the
+ * staleness window is reclaimed, exactly like an unreadable owner that never
+ * refreshed.
+ *
  * @param lockPath Lock file path.
  * @param staleMs Age threshold in milliseconds.
  * @returns `true` when the lock is abandoned, `false` while a live owner keeps it.
@@ -143,10 +150,11 @@ async function isStale(lockPath: string, staleMs: number): Promise<boolean> {
       pid = parsed.pid
     }
   } catch {
-    // Missing, unreadable or malformed content identifies no live owner.
-    return true
+    // Empty or half-written while fresh: another process is creating it right
+    // now, so this is not evidence of an abandoned lock.
+    return false
   }
-  if (pid === undefined) return true
+  if (pid === undefined) return false
   return !isProcessAlive(pid)
 }
 
@@ -257,6 +265,50 @@ async function releaseOwned(
 }
 
 /**
+ * Create the lock record atomically, never exposing a partial file.
+ *
+ * The record is first written to a private temp file and then published with a
+ * hard link (an atomic create-if-absent) or, on filesystems without hard links,
+ * an exclusive `wx` write. A concurrent acquirer either sees no lock at all or
+ * sees the complete record; it can never observe the empty/partial window that
+ * made an earlier implementation treat a just-created lock as stale.
+ *
+ * @param lockPath Final lock path; its directory must exist.
+ * @param body Complete lock record.
+ * @param tempPath Private temp path beside the lock.
+ * @returns `true` when this caller published the lock, `false` on `EEXIST`.
+ * @throws {Error} on any other filesystem failure.
+ */
+async function publishLock(lockPath: string, body: string, tempPath: string): Promise<boolean> {
+  await writeFile(tempPath, body, { flag: 'wx', mode: 0o600 })
+  try {
+    try {
+      await link(tempPath, lockPath)
+      return true
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'EEXIST') return false
+      // Hard links are unavailable on some filesystems (FAT, some network
+      // shares). `wx` is still an exclusive create, so the fallback keeps the
+      // one-winner invariant; only the no-partial-visibility property is lost.
+      try {
+        await writeFile(lockPath, body, { flag: 'wx', mode: 0o600 })
+        return true
+      } catch (fallbackError) {
+        if ((fallbackError as NodeJS.ErrnoException).code === 'EEXIST') return false
+        throw fallbackError
+      }
+    }
+  } finally {
+    try {
+      await unlink(tempPath)
+    } catch {
+      // The temp file is best-effort cleanup; its absence is the normal case.
+    }
+  }
+}
+
+/**
  * Acquire the exclusive maintenance lock.
  *
  * @param lockPath Lock file path; its directory must exist.
@@ -276,23 +328,21 @@ export async function acquireFileLock(
   const pid = process.pid
   const token = randomUUID()
   const body = JSON.stringify({ pid, at: now(), token })
+  const tempPath = `${lockPath}.${token}.tmp`
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      await writeFile(lockPath, body, { flag: 'wx' })
+    if (await publishLock(lockPath, body, tempPath)) {
       return {
         refresh: () => refreshOwned(lockPath, pid, token, now),
         release: () => releaseOwned(lockPath, token, opts.testHooks),
       }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      if (!(await isStale(lockPath, staleMs))) throw new LockBusyError(lockPath)
-      try {
-        await unlink(lockPath)
-      } catch (unlinkError) {
-        // Another process may have reclaimed it first; the retry decides.
-        if ((unlinkError as NodeJS.ErrnoException).code !== 'ENOENT') throw unlinkError
-      }
+    }
+    if (!(await isStale(lockPath, staleMs))) throw new LockBusyError(lockPath)
+    try {
+      await unlink(lockPath)
+    } catch (unlinkError) {
+      // Another process may have reclaimed it first; the retry decides.
+      if ((unlinkError as NodeJS.ErrnoException).code !== 'ENOENT') throw unlinkError
     }
   }
 

@@ -54,7 +54,7 @@ matters.
 | `promoteWindowDays` | `30` | Window used to count those hits. |
 | `l3ReviveWindowDays` | `30` | Window in which an L3 hit counts as a relevant revival signal. |
 | `forgetAfterDays` | `90` | Days before a cold memory is archived/forgotten. |
-| `l3FallbackThreshold` | `0.35` | Normalized blended score below which a search counts as "no relevant match" and falls back to L3. |
+| `l3FallbackThreshold` | `0.35` | L2 relevance cut: the minimum normalized pre-decay blended score for an L2 result to count as a relevant match. When no L2 result reaches it the search falls back to L3. It does **not** gate L3 — cold results are judged by the absolute signal (R8/R10: the absolute vector-cosine floor `retrieval.minVectorSimilarity` plus keyword evidence), because a normalized score would always make the best L3 candidate look relevant. |
 | `hitDedupWindowMinutes` | `30` | Same-kind hits for one memory inside this window count once. |
 
 ## `embedding`
@@ -175,7 +175,7 @@ missing, empty, stale, mismatched or failing mirror therefore degrades to the ex
 | `enabled` | `false` | Mirror the L3 pool at all. Off by default; nothing native is imported until this is on. |
 | `backend` | `auto` | `auto` uses `@lancedb/lancedb` when it is installed and leaves the mirror off otherwise; `lancedb` asks explicitly (one value-free warning when the package is missing); `bruteforce` keeps only the dependency-free adapter for factory/health diagnostics — retrieval always uses the exact L3 scan, which is already a brute-force vector scan. |
 | `table` | `memories` | LanceDB table name inside `<dataDir>/cold-index`. |
-| `maxEntries` | `50000` | Most L3 rows one dream sync mirrors. This is a real bound: a larger L3 pool marks the mirror incomplete (`stale`) and the exact scan takes over. `0` disables the sync entirely. |
+| `maxEntries` | `20000` | Most L3 rows one dream sync mirrors. This is a real bound: a larger L3 pool marks the mirror incomplete (`stale`) and the exact scan takes over. `0` disables the sync entirely. |
 
 The native package is an optional dependency (`@lancedb/lancedb`, declared under
 `optionalDependencies`). Installs that skip optional packages (`npm ci --omit=optional`) are fully
@@ -248,7 +248,7 @@ the database and is machine-bound. See [security.md](security.md).
 | `llmMaxCalls` | `20` | Hard cap on model calls in one semantic phase. |
 | `llmMaxTokens` | `60000` | Approximate token budget for those calls. |
 | `semantic.enabled` | `true` | `false` runs only the mechanical phase. |
-| `semantic.batchSize` | `10` | Active memories considered per merge batch. |
+| `semantic.batchSize` | `10` | Upper bound on the consolidation actions applied in one write transaction (merge/supersede plans are flushed at this size). It is not the number of memories examined per run — that is `semantic.maxRows`; the same value also chunks the summary-rewrite job. |
 | `semantic.maxRows` | `500` | Active memories the dedupe job examines per run. |
 | `semantic.maxMerges` | `10` | Consolidated pairs one run may apply. |
 | `semantic.mergeThreshold` | `0.9` | Cosine similarity at or above which a pair is offered to the model. |

@@ -11,6 +11,7 @@ import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   existsSync,
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -22,7 +23,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -33,6 +34,7 @@ import {
   MAX_IMPORT_BYTES,
   exportJson,
   importJson,
+  openExportDocument,
   validateExportDocument,
   type ExportDocument,
 } from '../../src/export.ts'
@@ -185,13 +187,45 @@ function count(db: DatabaseSync, table: string): number {
 function toolOf(
   db: DatabaseSync,
   dataDir: string,
-  options: { vault?: { runtime: VaultRuntime } } = {},
+  options: {
+    vault?: { runtime: VaultRuntime }
+    approval?: { request(req: unknown): Promise<string> }
+  } = {},
 ): Map<string, ToolDefinition> {
   const tools = createMemoryTools(db, {
     dataDir,
     ...options,
   })
   return new Map(tools.map((tool) => [tool.name, tool]))
+}
+
+/** Approval double for the data tools; records every request. */
+function approvalStub(outcome: 'allowed-once' | 'rejected' | 'cancelled' = 'allowed-once') {
+  const requests: unknown[] = []
+  return {
+    requests,
+    approval: {
+      async request(req: unknown): Promise<string> {
+        requests.push(req)
+        return outcome
+      },
+    },
+  }
+}
+
+/** The exported path's file name, for a legal relative `memory_import` call. */
+function exportFileName(path: unknown): string {
+  assert.equal(typeof path, 'string')
+  return basename(path as string)
+}
+
+/** Copy one exported document into a data directory's `exports` folder. */
+function placeInExports(sourcePath: unknown, targetDir: string, name?: string): string {
+  const directory = join(targetDir, 'exports')
+  mkdirSync(directory, { recursive: true })
+  const fileName = name ?? exportFileName(sourcePath)
+  copyFileSync(String(sourcePath), join(directory, fileName))
+  return fileName
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +281,106 @@ test('export then merge-import preserves memories, tags, provenance and links, a
   } finally {
     source.close()
     target.close()
+  }
+})
+
+test('an export that would exceed the import cap is reduced to a still-importable document', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    for (let index = 0; index < 4; index += 1) {
+      saveMemory(source, {
+        scope: 'global',
+        kind: 'fact',
+        l0: `large memory ${index}`,
+        l1: `overview ${index} `.repeat(900),
+        l2: `body ${index} `.repeat(20_000),
+      })
+    }
+    const exported = await exportJson(source, { maxBytes: 60_000 })
+    assert.ok(exported.bytes <= 60_000, `the document respects the cap: ${exported.bytes}`)
+    assert.equal(exported.encrypted, false)
+    assert.ok(
+      exported.warnings.some((warning) => /full text|size limit/i.test(warning)),
+      `the reduction is reported: ${exported.warnings.join(' | ')}`,
+    )
+    const imported = await importJson(target, exported.text, { strategy: 'merge', maxBytes: 60_000 })
+    assert.equal(imported.imported, 4, 'the reduced document is still importable')
+    const row = getMemory(target, source.prepare('SELECT id FROM memories LIMIT 1').get()!.id as string)
+    assert.ok(row)
+    assert.equal(row.l2, null, 'the full text was the first thing dropped')
+    assert.match(row.l0, /large memory/)
+
+    // A cap that cannot fit even the reduced document fails instead of writing
+    // an un-restorable file.
+    await assert.rejects(
+      exportJson(source, { maxBytes: 200 }),
+      (error: unknown) => error instanceof ExportError && error.code === 'export-too-large',
+    )
+
+    // The same cap applies to the sealed document (the envelope adds 4/3).
+    const sealed = await exportJson(
+      source,
+      { passphrase: 'cap-pass', maxBytes: 120_000 },
+      { scrypt: FAST_SCRYPT },
+    )
+    assert.equal(sealed.encrypted, true)
+    assert.ok(sealed.bytes <= 120_000)
+    const opened = validateExportDocument(openExportDocument(sealed.text, 'cap-pass'))
+    assert.equal(opened.memories.length, 4)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('importJson keeps the FTS index current without a full rebuild', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const ids = seed(source)
+    const exported = await exportJson(source, { now: 1 })
+    const repairs: boolean[] = []
+    const imported = await importJson(
+      target,
+      exported.text,
+      { strategy: 'merge', now: 2 },
+      { repairFts: () => void repairs.push(true) },
+    )
+    assert.equal(imported.imported, 3)
+    assert.deepEqual(repairs, [], 'a consistent index is never rebuilt on import')
+    // The statements wrote search_text, so the store triggers indexed every row.
+    const hits = searchFts(target, 'Alpha global', { status: 'all' })
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].id, ids.globalId)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('importJson repairs an FTS index that lost a posting', async () => {
+  const db = makeDb()
+  try {
+    const ids = seed(db)
+    const exported = await exportJson(db, { now: 1 })
+    const row = db
+      .prepare('SELECT rowid, search_text FROM memories WHERE id = ?')
+      .get(ids.globalId) as { rowid: number; search_text: string }
+    db.prepare(
+      "INSERT INTO memories_fts(memories_fts, rowid, search_text) VALUES('delete', ?, ?)",
+    ).run(row.rowid, row.search_text)
+    assert.equal(searchFts(db, 'Alpha global', { status: 'all' }).length, 0, 'the posting is gone')
+
+    const imported = await importJson(db, exported.text, { strategy: 'merge', now: 2 })
+    assert.equal(imported.skipped, 3)
+    assert.equal(
+      searchFts(db, 'Alpha global', { status: 'all' })[0]?.id,
+      ids.globalId,
+      'the drift probe repaired the index',
+    )
+  } finally {
+    db.close()
   }
 })
 
@@ -354,11 +488,12 @@ test('includeVault encrypts the secrets into vault.secretsCipher and a new vault
       { includeVault: true, passphrase: 'move-this-vault', now: 77 },
       { vault: sourceRuntime, scrypt: FAST_SCRYPT },
     )
-    assert.equal(exported.encrypted, false, 'the document stays readable; only the secrets blob is encrypted')
+    assert.equal(exported.encrypted, true, 'the passphrase seals the whole document too')
     assert.equal(exported.vaultEntries, 1)
     assert.equal(exported.text.includes(CANARY_SECRET), false)
-    const document = JSON.parse(exported.text) as ExportDocument
+    const document = openExportDocument(exported.text, 'move-this-vault') as ExportDocument
     assert.equal(typeof document.vault?.secretsCipher, 'string')
+    assert.equal(document.memories.length, 3, 'the memory rows are inside the sealed document too')
 
     const imported = await importJson(
       target,
@@ -407,18 +542,20 @@ test('vault secrets import after the memory transaction: a vault failure is a pa
     assert.equal(count(target, 'memories'), 3)
     assert.equal(countVaultEntries(target), 0, 'a failed vault import writes no entry')
 
-    // Wrong secrets passphrase: same partial result, memory rows stay committed.
-    const wrongPass = await importJson(
-      target,
-      exported.text,
-      { strategy: 'merge', passphrase: 'wrong-pass' },
-      { vault: targetRuntime },
+    // A wrong passphrase now fails at the document envelope before anything is
+    // written: the same passphrase protects the memory text and the secrets
+    // blob, so there is no "right document, wrong secrets" split any more.
+    await assert.rejects(
+      importJson(
+        target,
+        exported.text,
+        { strategy: 'merge', passphrase: 'wrong-pass' },
+        { vault: targetRuntime },
+      ),
+      (error: unknown) => error instanceof ExportError && error.code === 'wrong-passphrase',
     )
-    assert.equal(wrongPass.imported, 0)
-    assert.equal(wrongPass.skipped, 3)
-    assert.equal(wrongPass.vaultImported, 0)
-    assert.equal(wrongPass.warnings.length, 1)
     assert.equal(countVaultEntries(target), 0)
+    assert.equal(count(target, 'memories'), 3, 'the refused envelope imported nothing')
 
     // A locked runtime behaves like no runtime: partial, warned.
     const locked = makeRuntime({ unlocked: false })
@@ -711,34 +848,46 @@ test('memory_export writes an atomic file under the data dir and returns no cont
   }
 })
 
-test('memory_export fails closed for vault secrets and memory_import reads the file back', async () => {
+test('memory_export asks for approval before a vault-secrets backup and imports only from exports', async () => {
   const { dir, db } = makeFileDb()
   const runtime = makeRuntime()
   try {
     seed(db)
     seedVault(db, runtime, 'vault-tool-2')
-    const tools = toolOf(db, dir, { vault: { runtime } })
+    const grant = approvalStub()
+    const tools = toolOf(db, dir, { vault: { runtime }, approval: grant.approval })
     const exportTool = tools.get('memory_export')!
     const importTool = tools.get('memory_import')!
 
-    const denied = (await exportTool.execute({ includeVault: true }, {} as never)) as Record<string, unknown>
+    // Approval is requested, and the export without a passphrase fails closed
+    // before any blob can exist.
+    const denied = (await exportTool.execute(
+      { includeVault: true },
+      { agent: { id: 'agent-1' } } as never,
+    )) as Record<string, unknown>
     assert.equal(denied.ok, false)
     assert.equal(denied.error, 'export-failed')
+    assert.equal(grant.requests.length, 1, 'the tool asked once')
 
     const exported = (await exportTool.execute(
       { includeVault: true, passphrase: 'tool-pass' },
-      {} as never,
+      { agent: { id: 'agent-1' } } as never,
     )) as Record<string, unknown>
     assert.equal(exported.ok, true)
-    assert.equal(exported.encrypted, false)
+    assert.equal(exported.encrypted, true, 'the passphrase seals the whole document')
     assert.equal(exported.vaultEntries, 1)
+    assert.equal(grant.requests.length, 2, 'every includeVault call asks again')
 
     const targetFile = makeFileDb()
     try {
-      const targetTools = toolOf(targetFile.db, targetFile.dir, { vault: { runtime: makeRuntime() } })
+      const placed = placeInExports(exported.path, targetFile.dir)
+      const targetTools = toolOf(targetFile.db, targetFile.dir, {
+        vault: { runtime: makeRuntime() },
+        approval: approvalStub().approval,
+      })
       const imported = (await targetTools
         .get('memory_import')!
-        .execute({ path: exported.path, passphrase: 'tool-pass', strategy: 'merge' }, {} as never)) as Record<
+        .execute({ path: placed, passphrase: 'tool-pass', strategy: 'merge' }, {} as never)) as Record<
         string,
         unknown
       >
@@ -755,16 +904,132 @@ test('memory_export fails closed for vault secrets and memory_import reads the f
   }
 })
 
+test('memory_export refuses includeVault without approval and writes no file or blob', async () => {
+  const { dir, db } = makeFileDb()
+  const runtime = makeRuntime()
+  try {
+    seed(db)
+    seedVault(db, runtime, 'vault-refused-1')
+    const deniedApproval = approvalStub('rejected')
+    const tools = toolOf(db, dir, { vault: { runtime }, approval: deniedApproval.approval })
+    const exportTool = tools.get('memory_export')!
+
+    const result = (await exportTool.execute(
+      { includeVault: true, passphrase: 'never-used' },
+      { agent: { id: 'agent-2' }, signal: new AbortController().signal } as never,
+    )) as Record<string, unknown>
+    assert.equal(result.ok, false)
+    assert.equal(result.error, 'approval-denied')
+    assert.equal('blob' in result, false, 'no vault blob is returned on refusal')
+    assert.equal(JSON.stringify(result).includes(CANARY_SECRET), false, 'no secret in the refusal')
+    const exportsDir = join(dir, 'exports')
+    assert.equal(
+      existsSync(exportsDir) ? readdirSync(exportsDir).length : 0,
+      0,
+      'a refused export writes no file',
+    )
+
+    // Both outcomes are audited, without a secret.
+    const rows = db
+      .prepare("SELECT actor, action, detail FROM audit_log WHERE action = 'memory_export'")
+      .all() as Array<{ actor: string; action: string; detail: string | null }>
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].actor, 'tool')
+    assert.match(String(rows[0].detail), /approval-denied/)
+    assert.equal(String(rows[0].detail).includes(CANARY_SECRET), false)
+  } finally {
+    db.close()
+  }
+})
+
+test('memory_import rejects absolute, ~, .., drive and UNC paths without reading the file', async () => {
+  const { dir, db } = makeFileDb()
+  try {
+    seed(db)
+    // A genuine, importable document placed outside <dataDir>/exports: had the
+    // guard read it, the import would have succeeded.
+    const outsideDb = makeDb()
+    try {
+      seed(outsideDb)
+      const exported = await exportJson(outsideDb, { now: 1 })
+      writeFileSync(join(dir, 'outside.json'), exported.text)
+    } finally {
+      outsideDb.close()
+    }
+    const importTool = toolOf(db, dir).get('memory_import')!
+    const attempts = [
+      join(dir, 'outside.json'),
+      join(dir, 'exports', 'outside.json'),
+      '~',
+      '~/outside.json',
+      '..',
+      '../outside.json',
+      'a/../../outside.json',
+      'C:outside.json',
+      '\\\\server\\share\\outside.json',
+    ]
+    for (const path of attempts) {
+      const result = (await importTool.execute({ path, strategy: 'merge' }, {} as never)) as Record<
+        string,
+        unknown
+      >
+      assert.equal(result.ok, false, `path ${path} must be refused`)
+      assert.equal(result.error, 'path-not-allowed', `path ${path} reports path-not-allowed`)
+    }
+    assert.equal(count(db, 'memories'), 3, 'no rejected path imported anything')
+
+    // A link inside exports must not redirect the read outside it.
+    const linkedSource = join(dir, 'outside')
+    mkdirSync(linkedSource, { recursive: true })
+    const linkedExport = await (async () => {
+      const sourceDb = makeDb()
+      try {
+        seed(sourceDb)
+        return await exportJson(sourceDb, { now: 1 })
+      } finally {
+        sourceDb.close()
+      }
+    })()
+    writeFileSync(join(linkedSource, 'backup.json'), linkedExport.text)
+    try {
+      symlinkSync(linkedSource, join(dir, 'exports', 'linked'), process.platform === 'win32' ? 'junction' : 'dir')
+      const linked = (await importTool.execute(
+        { path: 'linked/backup.json', strategy: 'merge' },
+        {} as never,
+      )) as Record<string, unknown>
+      assert.equal(linked.ok, false)
+      assert.equal(linked.error, 'path-not-allowed')
+    } catch (error) {
+      // A platform that cannot create the link already covers the lexical guard.
+      if (!/exists/i.test(String(error))) throw error
+    }
+
+    // A legal relative name inside exports is accepted.
+    const directory = join(dir, 'exports')
+    mkdirSync(directory, { recursive: true })
+    copyFileSync(join(dir, 'outside.json'), join(directory, 'backup.json'))
+    const accepted = (await importTool.execute(
+      { path: 'backup.json', strategy: 'merge' },
+      {} as never,
+    )) as Record<string, unknown>
+    assert.equal(accepted.ok, true)
+    assert.equal(accepted.imported, 3)
+  } finally {
+    db.close()
+  }
+})
+
 test('memory_import rejects an oversized file before reading it', async () => {
   const { dir, db } = makeFileDb()
   try {
     seed(db)
     const tools = toolOf(db, dir)
     const importTool = tools.get('memory_import')!
-    const big = join(dir, 'too-big.json')
+    mkdirSync(join(dir, 'exports'), { recursive: true })
+    const big = join(dir, 'exports', 'too-big.json')
     writeFileSync(big, '')
     truncateSync(big, MAX_IMPORT_BYTES + 1)
-    const result = (await importTool.execute({ path: big, strategy: 'merge' }, {} as never)) as Record<
+    const result = (await importTool.execute({ path: 'too-big.json', strategy: 'merge' }, {} as never)) as Record<
       string,
       unknown
     >
@@ -864,7 +1129,9 @@ test('remote exportBackup returns the document text without ever exposing a vaul
     const withVault = await remote.exportBackup({ passphrase: 'vault-pass', includeVault: true })
     assert.equal(withVault.ok, true)
     assert.equal(withVault.text.includes(CANARY_SECRET), false)
-    assert.equal(withVault.encrypted, false)
+    assert.equal(withVault.encrypted, true, 'one passphrase seals the memory text and the vault blob')
+    const sealed = openExportDocument(withVault.text, 'vault-pass') as ExportDocument
+    assert.equal(typeof sealed.vault?.secretsCipher, 'string')
 
     session.lock()
     await assert.rejects(
@@ -911,17 +1178,20 @@ test('remote importBackup restores a backup produced by exportBackup', async () 
     assert.equal(getMemory(target.db, ids.globalId)?.l0, 'Alpha global fact')
     assert.equal(countVaultEntries(target.db), 1)
 
-    // A wrong secrets passphrase no longer discards the memory import: the
-    // vault half is reported as a warning on a partial result.
-    const partial = await targetRemote.importBackup({
-      text: backup.text,
-      passphrase: 'wrong-pass',
-      strategy: 'merge',
-    })
-    assert.equal(partial.ok, true)
-    assert.equal(partial.vaultImported, 0)
-    assert.equal(partial.warnings.length, 1)
+    // The passphrase protects the whole document now, so a wrong one is a
+    // document failure reported before anything is written.
+    await assert.rejects(
+      () =>
+        targetRemote.importBackup({
+          text: backup.text,
+          passphrase: 'wrong-pass',
+          strategy: 'merge',
+        }),
+      (error: unknown) =>
+        error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
     assert.equal(countVaultEntries(target.db), 1, 'the earlier import is still there')
+    assert.equal(getMemory(target.db, ids.globalId)?.l0, 'Alpha global fact')
   } finally {
     source.db.close()
     target.db.close()
@@ -1047,7 +1317,7 @@ test('export reports the full vault entry count and warns once when metadata is 
     // The secrets blob carries every entry, so the result must not report the
     // metadata cap.
     assert.equal(exported.vaultEntries, total)
-    const document = JSON.parse(exported.text) as ExportDocument
+    const document = openExportDocument(exported.text, 'cap-pass') as ExportDocument
     assert.equal(document.vault?.entries.length, 10_000)
     assert.equal(document.vault?.count, 10_000)
     const warning = exported.warnings.find((text) => /vault entries/.test(text))
@@ -1372,7 +1642,7 @@ test('the data tools reject an empty passphrase with a stable code (R18b)', asyn
     const exported = (await exportTool.execute({}, {} as never)) as Record<string, unknown>
     const importTool = toolOf(db, dir).get('memory_import')!
     const importDenied = (await importTool.execute(
-      { path: exported.path, passphrase: '' },
+      { path: exportFileName(exported.path), passphrase: '' },
       {} as never,
     )) as Record<string, unknown>
     assert.equal(importDenied.ok, false)

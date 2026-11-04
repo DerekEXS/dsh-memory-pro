@@ -76,17 +76,22 @@ import/export and release preparation).
   `0600` where supported) and returns only the path, counts and truncation warnings. `path` is a file
   name relative to that directory: absolute paths, `~`, `..` escapes and symlinked/junction paths are
   refused with `path-not-allowed`, so a tool call can never overwrite `memory.db` or
-  `vault-key.json`. Optional
-  whole-document passphrase encryption using scrypt + AES-256-GCM; an explicitly empty passphrase is
-  rejected (`invalid-passphrase`) instead of silently exporting plaintext.
+  `vault-key.json`. A passphrase always encrypts the whole document — including a vault-secrets blob
+  when `includeVault` is set — using scrypt + AES-256-GCM; an explicitly empty passphrase is
+  rejected (`invalid-passphrase`) instead of silently exporting plaintext. An export that would
+  exceed the 50 MiB import limit drops full text first, shortens summaries next and finally fails
+  with `export-too-large`, so a written document is always importable.
 - `memory_reindex` recomputes embeddings for active memories whose vector is missing or was produced
   by another embedding model/dimension (after an import, where vectors are deliberately absent, or
   after changing the embedding provider): default 100 per run, maximum 500, and a `degraded` result
   with a `reason` (`no-embedding-provider` / `embedding-failed`) instead of a failure.
 - `memory_import` with `merge` (upsert by id, file wins, `updatedAt` keeps the newer value) and
   `replace` (clears memories, links and hits; the vault is preserved) strategies, strict document
-  validation and a 50 MiB limit. Fields a newer build bounds (oversized `provenance`, vault
-  metadata/labels/hosts) are repaired with a warning instead of rejecting an older backup.
+  validation and a 50 MiB limit. `path` is a file name relative to `<dataDir>/exports` (the only
+  directory `memory_export` writes): absolute paths, `~`, `..` escapes, Windows drive/UNC forms and
+  symlinked/junction paths are refused with `path-not-allowed` before the file is read. Fields a
+  newer build bounds (oversized `provenance`, vault metadata/labels/hosts) are repaired with a
+  warning instead of rejecting an older backup.
 - Export applies the same bounds as import to memories, links and vault metadata (`l0` 4000, `l1`
   100k, `l2` 1M, 64 tags, bounded provenance, labels at most 256 characters, normalized allowlists,
   16 KiB metadata); oversized values are truncated or dropped and reported in `warnings`, so an
@@ -94,12 +99,14 @@ import/export and release preparation).
 - The Vault tab backup section refuses a chosen file larger than 50 MiB before reading it, with
   localized copy.
 - Optional passphrase-encrypted `vault.secretsCipher` blob (reusing `exportVault`) so vault entries can
-  follow a backup to another machine. Memory rows commit first and the vault blob is applied after
-  them; a locked vault or wrong secrets passphrase yields a partial result with a `warnings` entry
-  instead of discarding the memory import. The Vault tab exposes the same actions through the
-  `exportBackup` / `importBackup` Remote methods.
-- Embeddings, hit history, audit rows and dream runs are deliberately not exported; FTS is rebuilt
-  after an import, and `memory_reindex` restores vector search.
+  follow a backup to another machine; the model-callable `memory_export({includeVault:true})` asks for
+  a DSH approval on every call (the user-driven `exportBackup` UI action stays prompt-free). Memory
+  rows commit first and the vault blob is applied after them; a locked vault or wrong secrets
+  passphrase yields a partial result with a `warnings` entry instead of discarding the memory import.
+  The Vault tab exposes the same actions through the `exportBackup` / `importBackup` Remote methods.
+- Embeddings, hit history, audit rows and dream runs are deliberately not exported. The import writes
+  `search_text` and the store triggers keep FTS current without a full-table rebuild (a cheap drift
+  probe repairs a pre-existing lost-posting index); `memory_reindex` restores vector search.
 
 **Documentation and release**
 
@@ -129,4 +136,6 @@ import/export and release preparation).
   run the `.ts` test suite without an external type-stripping step; CI treats 22.5 as a
   `continue-on-error` minimum-version probe and gates on Node 24.
 - Symbol-level code intelligence is out of scope; pair the plugin with a codebase-memory MCP server.
-- The optional LanceDB cold-pool vector index (M8) is not part of this release.
+- The optional LanceDB cold-pool vector index (M8) is wired but disabled by default
+  (`retrieval.cold.enabled: false`). It requires the optional `@lancedb/lancedb` dependency; without
+  it retrieval keeps using the exact SQLite L3 scan, and SQLite is authoritative in every case.

@@ -26,6 +26,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { PluginConfig } from './config.ts'
+import { Config } from './config.ts'
 import type { DreamStats } from './dream/mechanical.ts'
 import {
   ExportError,
@@ -1034,6 +1035,93 @@ export function writeSettingsOverrides(db: DatabaseSync, overrides: SettingsOver
     `INSERT INTO meta (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
   ).run(SETTINGS_OVERRIDES_KEY, JSON.stringify(overrides))
+}
+
+/**
+ * Paths `setSettings` may persist, in whitelist order.
+ *
+ * Every one of them is consumed by {@link applySettingsOverrides} at plugin
+ * load, which is what makes the "applied after reload" note true; a field that
+ * could not be applied must not be accepted here.
+ */
+export const MUTABLE_SETTINGS_PATHS: readonly string[] = MUTABLE_FIELDS.map(
+  (field) => field.path,
+)
+
+/** Result of {@link applySettingsOverrides}. */
+export interface EffectiveSettings {
+  /** Loader config with every valid persisted override layered on top. */
+  config: PluginConfig
+  /** Override paths that were applied. */
+  applied: string[]
+  /** Override paths that were ignored (unknown or invalid persisted value). */
+  ignored: string[]
+}
+
+/**
+ * Layer the persisted settings overrides onto the Loader configuration.
+ *
+ * The settings page stores one dotted path per accepted field (Task 16) while
+ * the Loader config is a nested object, so the merge walks each path, validates
+ * the stored value through the same parser `setSettings` used, writes it into a
+ * cloned config and then re-validates the complete object through the shared
+ * schema. The last step is what applies defaults, clamping and any sibling
+ * coupling: an effective config is always a config the Loader itself would have
+ * accepted.
+ *
+ * A hand-edited override document can name an unknown path or a value the
+ * schema rejects; those entries are reported in `ignored` and never abort the
+ * load (a broken settings row must not disable the plugin). A config the schema
+ * cannot resolve is left untouched.
+ *
+ * @param config Config handed to `apply`.
+ * @param overrides Parsed `meta.settings_overrides` document.
+ * @returns The effective config and which paths were applied or ignored.
+ */
+export function applySettingsOverrides(
+  config: PluginConfig,
+  overrides: SettingsOverrides,
+): EffectiveSettings {
+  const applied: string[] = []
+  const ignored: string[] = []
+  let draft: Record<string, unknown>
+  try {
+    draft = structuredClone(config) as unknown as Record<string, unknown>
+  } catch {
+    return { config, applied, ignored: Object.keys(overrides) }
+  }
+  for (const [path, raw] of Object.entries(overrides)) {
+    const field = MUTABLE_BY_PATH.get(path)
+    const parsed = field?.parse(raw)
+    if (field === undefined || parsed === undefined) {
+      ignored.push(path)
+      continue
+    }
+    const segments = path.split('.')
+    let cursor = draft
+    let valid = true
+    for (const segment of segments.slice(0, -1)) {
+      const next = cursor[segment]
+      if (typeof next !== 'object' || next === null || Array.isArray(next)) {
+        valid = false
+        break
+      }
+      cursor = next as Record<string, unknown>
+    }
+    if (!valid) {
+      ignored.push(path)
+      continue
+    }
+    cursor[segments[segments.length - 1]] = parsed
+    applied.push(path)
+  }
+  if (applied.length === 0) return { config, applied, ignored }
+  try {
+    return { config: Config(draft), applied, ignored }
+  } catch {
+    // The schema rejected the merged object; the Loader config stays usable.
+    return { config, applied: [], ignored: [...applied, ...ignored] }
+  }
 }
 
 /** Merge one applied patch into the stored override document. */

@@ -456,6 +456,73 @@ test('runSemantic archives the old memory and links the replacement on SUPERSEDE
   })
 })
 
+test('a concurrent update of the merge target is never overwritten by the planned merge', async () => {
+  await withDb(async (db) => {
+    const older = seed(
+      db,
+      { l0: 'Uses npm for package management', l1: 'The project uses npm.', vector: [1, 0] },
+      NOW - HOUR,
+    )
+    const newer = seed(
+      db,
+      { l0: 'Uses pnpm for package management', l1: 'The project now uses pnpm.', vector: [1, 0] },
+      NOW,
+    )
+    const generate = createGenerator((request) => {
+      // Extraction updates the target during the model window: the merge verdict
+      // described text that no longer exists.
+      db.prepare('UPDATE memories SET l0 = ?, l1 = ?, updated_at = ? WHERE id = ?').run(
+        'Concurrent npm update',
+        'Rewritten while the dream was planning.',
+        NOW + 60_000,
+        older,
+      )
+      return mergeReply(request)
+    })
+
+    const stats = await runSemantic(makeDeps(db, { generate }), SEMANTIC)
+    assert.equal(stats.merges, 0)
+    assert.equal(stats.superseded, 0)
+    assert.ok(
+      stats.warnings.some((warning) => /changed while the plan was built/.test(warning)),
+      `the skip is reported: ${stats.warnings.join(' | ')}`,
+    )
+    assert.equal(memoryOf(db, older)?.l0, 'Concurrent npm update', 'the concurrent text survives')
+    assert.equal(memoryOf(db, newer)?.status, 'active', 'the candidate is not archived')
+  })
+})
+
+test('a concurrent update of the summary source is never overwritten by the planned rewrite', async () => {
+  await withDb(async (db) => {
+    const long = seed(
+      db,
+      { l0: 'Long preference', l1: 'A'.repeat(300), vector: [1, 0], tier: 3 },
+      NOW - HOUR,
+    )
+    const generate = createGenerator(() => {
+      db.prepare('UPDATE memories SET l1 = ?, updated_at = ? WHERE id = ?').run(
+        'Concurrent overview',
+        NOW + 60_000,
+        long,
+      )
+      return JSON.stringify({ l0: 'Short preference', l1: 'Compressed overview', importance: 0.9 })
+    })
+
+    const stats = await runSemantic(makeDeps(db, { generate }), {
+      ...SEMANTIC,
+      summaryMaxChars: 100,
+    })
+    assert.equal(stats.summarized, 0)
+    assert.ok(
+      stats.warnings.some((warning) => /changed while the plan was built/.test(warning)),
+      `the skip is reported: ${stats.warnings.join(' | ')}`,
+    )
+    const row = memoryOf(db, long)
+    assert.equal(row?.l1, 'Concurrent overview', 'the concurrent text survives')
+    assert.equal(row?.summarized_at, null, 'the row stays eligible for the next run')
+  })
+})
+
 test('runSemantic rewrites an over-long overview, re-embeds it and keeps its tier', async () => {
   await withDb(async (db) => {
     const long = seed(

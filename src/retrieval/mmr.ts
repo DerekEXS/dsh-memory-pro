@@ -18,6 +18,12 @@
  * depend on the order the candidate pools happened to produce. Every candidate
  * is returned: cutting the list is the caller's decision, after the relevance
  * threshold has been applied on the un-decayed score.
+ *
+ * Cost: the naive greedy loop recomputed both norms (and a square root) for
+ * every pair at every step, which is O(n^3 * dim). The implementation below
+ * L2-normalizes every vector once and materializes the pairwise similarities
+ * once, so the selection loop is O(n^2) and the whole pass is O(n^2 * dim) —
+ * the same result, without the repeated work.
  */
 
 /** One candidate entering MMR; only id and score are read. */
@@ -27,6 +33,15 @@ export interface MmrRow {
   /** Current (decayed) relevance score. */
   score: number
 }
+
+/**
+ * Largest candidate set that gets a materialized similarity matrix.
+ *
+ * A matrix is `n * n` 32-bit floats (a 1000-candidate pool is 4 MB). Above this
+ * bound the selection falls back to normalized dot products on demand: still
+ * O(n^2 * dim) with no repeated norm work, but O(n) memory.
+ */
+const MAX_MATRIX_CANDIDATES = 1000
 
 /**
  * Clamp the relevance/diversity trade-off onto `[0, 1]`.
@@ -45,30 +60,39 @@ function clampLambda(value: number): number {
 }
 
 /**
- * Cosine similarity between two vectors, clamped onto `[0, 1]`.
+ * L2-normalize one vector once; `null` for an unusable (empty/zero) vector.
  *
- * Mismatched dimensions and zero-norm vectors are incomparable and score 0.
- * Negative similarity means "especially diverse", so it is clamped to 0 as
- * well: MMR must not reward an opposite direction more than an orthogonal one.
+ * @param vector Stored embedding.
+ * @returns A unit-length copy, or `null` when a cosine would be undefined.
+ */
+function normalize(vector: Float32Array | undefined): Float32Array | null {
+  if (vector === undefined || vector.length === 0) return null
+  let norm = 0
+  for (let index = 0; index < vector.length; index += 1) {
+    norm += vector[index] * vector[index]
+  }
+  if (!Number.isFinite(norm) || norm === 0) return null
+  const denominator = Math.sqrt(norm)
+  const unit = new Float32Array(vector.length)
+  for (let index = 0; index < vector.length; index += 1) {
+    unit[index] = vector[index] / denominator
+  }
+  return unit
+}
+
+/**
+ * Clamped cosine between two unit-length vectors; 0 when incomparable.
  *
- * @param left First vector.
- * @param right Second vector.
+ * @param left Unit vector, or `null`.
+ * @param right Unit vector, or `null`.
  * @returns Similarity in `[0, 1]`.
  */
-function similarityOf(left: Float32Array, right: Float32Array): number {
-  if (left.length === 0 || left.length !== right.length) return 0
+function dotOf(left: Float32Array | null, right: Float32Array | null): number {
+  if (left === null || right === null || left.length !== right.length) return 0
   let dot = 0
-  let leftNorm = 0
-  let rightNorm = 0
-  for (let index = 0; index < left.length; index += 1) {
-    dot += left[index] * right[index]
-    leftNorm += left[index] * left[index]
-    rightNorm += right[index] * right[index]
-  }
-  if (leftNorm === 0 || rightNorm === 0) return 0
-  const similarity = dot / (Math.sqrt(leftNorm) * Math.sqrt(rightNorm))
-  if (!Number.isFinite(similarity)) return 0
-  return Math.min(1, Math.max(0, similarity))
+  for (let index = 0; index < left.length; index += 1) dot += left[index] * right[index]
+  if (!Number.isFinite(dot)) return 0
+  return Math.min(1, Math.max(0, dot))
 }
 
 /**
@@ -86,43 +110,65 @@ export function applyMmr(
   lambda: number,
 ): { id: string; score: number }[] {
   const tradeoff = clampLambda(lambda)
-  const remaining = rows.slice()
-  const selected: MmrRow[] = []
+  const count = rows.length
+  if (count === 0) return []
+
+  // One pass over the vectors: decode-once norms and unit vectors. A row whose
+  // vector is missing or unusable keeps `null`, which scores every pair as 0.
+  const unit: Array<Float32Array | null> = new Array(count)
+  for (let index = 0; index < count; index += 1) {
+    unit[index] = normalize(vectors.get(rows[index].id))
+  }
+
+  const matrix = count <= MAX_MATRIX_CANDIDATES ? new Float32Array(count * count) : undefined
+  if (matrix !== undefined) {
+    for (let left = 0; left < count; left += 1) {
+      for (let right = left + 1; right < count; right += 1) {
+        const similarity = dotOf(unit[left], unit[right])
+        matrix[left * count + right] = similarity
+        matrix[right * count + left] = similarity
+      }
+    }
+  }
+
+  /** Similarity between two candidate positions; precomputed when possible. */
+  const similarityAt = (left: number, right: number): number =>
+    matrix !== undefined ? matrix[left * count + right] : dotOf(unit[left], unit[right])
+
+  const remaining = rows.map((_row, index) => index)
+  const scores = rows.map((row) => (Number.isFinite(row.score) ? row.score : 0))
+  const selected: number[] = []
 
   while (remaining.length > 0) {
-    let bestIndex = -1
+    let bestPosition = -1
     let bestValue = Number.NEGATIVE_INFINITY
     let bestId = ''
 
-    for (let index = 0; index < remaining.length; index += 1) {
-      const candidate = remaining[index]
-      const relevance = Number.isFinite(candidate.score) ? candidate.score : 0
-      const candidateVector = vectors.get(candidate.id)
+    for (let position = 0; position < remaining.length; position += 1) {
+      const candidateIndex = remaining[position]
+      const candidate = rows[candidateIndex]
 
       let maxSimilarity = 0
-      if (selected.length > 0 && candidateVector !== undefined) {
-        for (const chosen of selected) {
-          const chosenVector = vectors.get(chosen.id)
-          if (chosenVector === undefined) continue
-          const similarity = similarityOf(candidateVector, chosenVector)
-          if (similarity > maxSimilarity) maxSimilarity = similarity
-        }
+      for (const chosen of selected) {
+        const similarity = similarityAt(candidateIndex, chosen)
+        if (similarity > maxSimilarity) maxSimilarity = similarity
       }
 
-      const value = tradeoff * relevance - (1 - tradeoff) * maxSimilarity
+      const value = tradeoff * scores[candidateIndex] - (1 - tradeoff) * maxSimilarity
       const wins =
-        bestIndex === -1 ||
+        bestPosition === -1 ||
         value > bestValue ||
         (value === bestValue && candidate.id < bestId)
       if (wins) {
-        bestIndex = index
+        bestPosition = position
         bestValue = value
         bestId = candidate.id
       }
     }
 
-    selected.push(remaining.splice(bestIndex, 1)[0])
+    // The original row objects are returned untouched, in pick order.
+    selected.push(remaining.splice(bestPosition, 1)[0])
   }
 
-  return selected
+  return selected.map((index) => rows[index])
 }

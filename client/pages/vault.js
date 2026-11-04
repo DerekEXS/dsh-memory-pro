@@ -302,10 +302,17 @@ function VaultPage(props) {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-')
       downloadBackup(result.text, `dsh-memory-backup-${stamp}.json`)
       const warnings = Array.isArray(result.warnings) ? result.warnings : []
+      // Render what the Host actually wrote: a passphrase (with or without
+      // included vault secrets) encrypts the whole document, and the notice
+      // must not imply either more or less protection than that.
+      const base =
+        result.encrypted === true
+          ? t('backupExportedEncryptedNotice')
+          : t('backupExportedNotice')
       setBackupNotice(
         warnings.length === 0
-          ? t('backupExportedNotice')
-          : `${t('backupExportedNotice')} ${t('backupWarningLabel')}: ${warnings.join('; ')}`,
+          ? base
+          : `${base} ${t('backupWarningLabel')}: ${warnings.join('; ')}`,
       )
     } catch (failure) {
       setBackupError(localizedFailure(t, failure))

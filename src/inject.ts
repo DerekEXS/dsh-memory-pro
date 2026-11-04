@@ -62,7 +62,7 @@ import type { ProjectBlock } from './project/block.ts'
 import { fuseRrf, normalizeScores } from './retrieval/rrf.ts'
 import type { VectorIndex } from './retrieval/vectors.ts'
 import { searchFts } from './store/fts.ts'
-import { loadMemoriesByIds, recordHit } from './store/hits.ts'
+import { loadMemoriesByIds, recordHits } from './store/hits.ts'
 import type { MemoryRow } from './store/memories.ts'
 import { estimateTokens } from './util/token.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
@@ -808,12 +808,12 @@ export function createInjector(
     }
 
     const now = clock()
-    for (const item of items) {
-      try {
-        recordHit(deps.db, item.id, 'inject', { now, dedupeWindowMs: 0 })
-      } catch {
-        // A failed hit write must not cost the turn its memory block.
-      }
+    try {
+      // One transaction for the whole block: a failed hit write must not cost
+      // the turn its memory block, and it must not leave a half-recorded page.
+      recordHits(deps.db, items, 'inject', { now, dedupeWindowMs: 0 })
+    } catch {
+      // The block was already computed; injection history is bookkeeping.
     }
 
     return { items, truncated }

@@ -793,7 +793,17 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
           chosen.kind === 'dpapi' &&
           error instanceof VaultProtectorError &&
           error.code === 'unavailable'
-        if (!unavailable) throw new VaultError('protector-failed')
+        if (!unavailable) {
+          // `protect-failed` is retryable (a transient DPAPI helper failure):
+          // fail initialization with a readable error instead of silently
+          // writing a passphrase-only key file the user never chose.
+          throw new VaultError(
+            'protector-failed',
+            error instanceof VaultProtectorError && error.code === 'protect-failed'
+              ? 'the vault recovery key could not be protected by the operating-system protector; retry when it is available'
+              : undefined,
+          )
+        }
         // DPAPI is not usable here (no PowerShell helper, no ProtectedData):
         // degrade to the pure-JS passphrase protector, record that kind and
         // expose the downgrade instead of pretending OS protection happened.

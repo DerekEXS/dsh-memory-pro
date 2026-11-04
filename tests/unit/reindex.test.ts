@@ -211,6 +211,34 @@ test('memory_reindex degrades when the provider call fails and writes no partial
   }
 })
 
+test('memory_reindex never embeds project_index pointers', async () => {
+  const db = makeDb()
+  try {
+    const pointer = saveMemory(db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: '/work/repo',
+      l0: 'README.md — Guide',
+      l1: 'Title: Guide',
+    })
+    const fact = saveMemory(db, { scope: 'global', kind: 'fact', l0: 'Alpha', l1: 'body' })
+    const embedder = makeEmbedder()
+    const reindex = toolOf(db, makeDataDir(), embedder)
+
+    const result = (await reindex.execute({}, {} as never)) as Record<string, unknown>
+    assert.equal(result.embedded, 1)
+    assert.equal(embedder.texts.length, 1)
+    assert.equal(
+      vectorSignature(db, pointer),
+      null,
+      'a project pointer stays out of the vector space so extraction cannot merge over it',
+    )
+    assert.equal(vectorSignature(db, fact), ACTIVE_SIGNATURE)
+  } finally {
+    db.close()
+  }
+})
+
 test('memory_reindex rejects a non-integer or out-of-range limit', async () => {
   const db = makeDb()
   try {

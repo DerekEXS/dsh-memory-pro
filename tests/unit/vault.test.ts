@@ -521,10 +521,36 @@ test('dpapiProtector prefers pwsh and classifies helper failures', async () => {
   })
   await assert.rejects(
     timeout.protect(Buffer.from('abc')),
+    // A timeout is transient and retryable; it must never be classified as
+    // "DPAPI unavailable", which would permanently downgrade a new vault.
+    (error: unknown) =>
+      error instanceof VaultProtectorError && expectCode(error, 'protect-failed'),
+  )
+  assert.deepEqual(timedOut, ['pwsh', 'powershell.exe'])
+
+  const etimedout = dpapiProtector({
+    platform: 'win32',
+    run: async () => {
+      throw Object.assign(new Error('helper timed out'), { code: 'ETIMEDOUT' })
+    },
+  })
+  await assert.rejects(
+    etimedout.protect(Buffer.from('abc')),
+    (error: unknown) =>
+      error instanceof VaultProtectorError && expectCode(error, 'protect-failed'),
+  )
+
+  const unavailable = dpapiProtector({
+    platform: 'win32',
+    run: async () => {
+      throw Object.assign(new Error('no ProtectedData'), { code: 3 })
+    },
+  })
+  await assert.rejects(
+    unavailable.protect(Buffer.from('abc')),
     (error: unknown) =>
       error instanceof VaultProtectorError && expectCode(error, 'unavailable'),
   )
-  assert.deepEqual(timedOut, ['pwsh', 'powershell.exe'])
 
   const failed: string[] = []
   const failing = dpapiProtector({
@@ -807,6 +833,27 @@ test('an OS protector that cannot unwrap the recovery key reports device-mismatc
     second.unlock(PASS),
     (error: unknown) => error instanceof VaultError && expectCode(error, 'device-mismatch'),
   )
+})
+
+test('a transient DPAPI protect failure fails init instead of writing a passphrase-only key file', async () => {
+  const dir = makeTempDir()
+  const timeout = dpapiProtector({
+    platform: 'win32',
+    run: async () => {
+      throw Object.assign(new Error('helper timed out'), { code: 'ETIMEDOUT' })
+    },
+  })
+  const vault = createVault(dir, configOf('dpapi'), { scrypt: FAST_COST, protector: timeout })
+  await assert.rejects(
+    vault.unlock(PASS),
+    (error: unknown) =>
+      error instanceof VaultError &&
+      expectCode(error, 'protector-failed') &&
+      /retry/i.test(error.message),
+  )
+  assert.equal(existsSync(join(dir, VAULT_KEY_FILE)), false, 'no key file is written')
+  assert.equal(vault.isUnlocked(), false)
+  assert.equal(vault.protectorKind, undefined, 'no silent passphrase downgrade was recorded')
 })
 
 test('an unavailable DPAPI protector degrades to passphrase and exposes the degradation', async () => {
