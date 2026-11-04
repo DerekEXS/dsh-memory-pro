@@ -23,13 +23,15 @@
  * cross-process file lock, refreshes its mtime on a heartbeat while it works (so
  * a run that lasts longer than the staleness window is never mistaken for a
  * dead one), writes a `dream_runs` row *before* touching the database (trigger,
- * start time), runs the mechanical phase, then records the report or the error
- * and releases the lock. Two independent guards keep two processes from
- * dreaming at once: a busy lock reports {@link LockBusyError}, and a fresh
- * unfinished `dream_runs` row — the case where the lock was wrongly reclaimed
- * from a live run — reports {@link DreamBusyError}. An unfinished row older than
- * the staleness window is a crashed run and is ignored. Neither refusal writes
- * a row: skipping is not a run.
+ * start time), runs the mechanical phase and then the optional semantic phase,
+ * then records the report or the error and releases the lock. A semantic-phase
+ * failure is a warning on an otherwise successful run; the mechanical phase
+ * keeps its own all-or-nothing error handling. Two independent guards keep two
+ * processes from dreaming at once: a busy lock reports {@link LockBusyError},
+ * and a fresh unfinished `dream_runs` row — the case where the lock was wrongly
+ * reclaimed from a live run — reports {@link DreamBusyError}. An unfinished row
+ * older than the staleness window is a crashed run and is ignored. Neither
+ * refusal writes a row: skipping is not a run.
  */
 import type { DatabaseSync } from 'node:sqlite'
 import type { TierConfig } from '../tiers.ts'
@@ -41,6 +43,7 @@ import {
 } from '../util/lock.ts'
 import { nowMs } from '../util/time.ts'
 import { runMechanical, type DreamMechConfig, type DreamStats } from './mechanical.ts'
+import type { SemanticStats } from './semantic.ts'
 
 /** Why a dream run was started. */
 export type DreamTrigger = 'manual' | 'daily' | 'idle'
@@ -375,6 +378,14 @@ export interface DreamRunnerDeps {
   logger?: { warn(msg: string): void }
   /** Mechanical phase override (tests and the future semantic pipeline). */
   mechanical?: typeof runMechanical
+  /**
+   * Semantic (LLM) phase, run after the mechanical phase inside the same lock,
+   * heartbeat and `dream_runs` row (T12). The signal is cancelled when the
+   * heartbeat sees the lock reclaimed by another process, so a run that lost
+   * the lock stops spending model calls; a thrown failure is recorded as a
+   * warning and does not fail the run.
+   */
+  semantic?: (signal: AbortSignal) => Promise<SemanticStats>
   /** Lock staleness override, mainly for tests. */
   lock?: Pick<AcquireFileLockOptions, 'staleMs'>
   /** Timer primitives for the lock heartbeat; defaults to the global timers. */
@@ -463,6 +474,11 @@ export function createDreamRunner(
     let stopped = false
     let warnedLost = false
 
+    // Cancellation source for the semantic phase. A lock reclaimed by another
+    // process means this run no longer owns the store: the heartbeat aborts it
+    // so no further model calls or writes are spent on a run that lost.
+    const controller = new AbortController()
+
     /**
      * Stop the heartbeat and wait for an in-flight refresh.
      *
@@ -509,6 +525,7 @@ export function createDreamRunner(
           if (!owned && !warnedLost) {
             warnedLost = true
             warn('dream lock was reclaimed while the run was in progress')
+            controller.abort()
           }
         } catch (error) {
           warn('dream lock heartbeat failed', error)
@@ -545,11 +562,28 @@ export function createDreamRunner(
       runId = Number(inserted.lastInsertRowid)
 
       const mechanical = deps.mechanical ?? runMechanical
-      const stats = await mechanical(deps.db, {
+      const mechanicalStats = await mechanical(deps.db, {
         tiers: deps.tiers,
         dream: deps.dream,
         now: startedAt,
       })
+      // The semantic phase shares the lock, the heartbeat and this row. Its
+      // failure is a warning, not a failed dream: the mechanical work already
+      // committed and the report must still be written.
+      let stats: DreamStats = mechanicalStats
+      const semantic = deps.semantic
+      if (semantic !== undefined) {
+        try {
+          stats = { ...mechanicalStats, semantic: await semantic(controller.signal) }
+        } catch (error) {
+          warn('dream semantic phase failed', error)
+          const message = error instanceof Error ? error.message : String(error)
+          stats = {
+            ...mechanicalStats,
+            warnings: [...mechanicalStats.warnings, `semantic phase failed: ${message}`],
+          }
+        }
+      }
       deps.db
         .prepare('UPDATE dream_runs SET finished_at = ?, stats = ? WHERE id = ?')
         .run(clock(), JSON.stringify(stats), runId)

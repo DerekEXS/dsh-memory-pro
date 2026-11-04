@@ -28,6 +28,7 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { applyTierChanges, evaluateTiers, type TierConfig } from '../tiers.ts'
 import { nowMs } from '../util/time.ts'
+import type { SemanticStats } from './semantic.ts'
 
 /** Mechanical knobs resolved from the `dream` configuration group. */
 export interface DreamMechConfig {
@@ -51,6 +52,12 @@ export interface DreamStats {
   vacuumed: boolean
   /** Non-fatal findings, chiefly query-plan self-check warnings. */
   warnings: string[]
+  /**
+   * Report of the semantic (LLM) phase that runs after this one, when the
+   * runner was given one (T12). Absent when the phase is disabled, not wired,
+   * or failed as a whole; a failure is reported in {@link warnings}.
+   */
+  semantic?: SemanticStats
 }
 
 /** Everything one mechanical run reads. */

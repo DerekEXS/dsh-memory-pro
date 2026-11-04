@@ -164,8 +164,32 @@ export const Config = z.object({
       hitRetentionDays: z.natural().default(180),
       /** Days between two VACUUM runs; 0 vacuums on every dream run. */
       vacuumEveryDays: z.natural().default(7),
+      /**
+       * Hard cap on model calls in one semantic phase (T12). Shared by dream
+       * semantic work so the budget does not need a second pair of knobs.
+       */
       llmMaxCalls: z.natural().default(20),
-      llmMaxTokens: z.natural().default(4000),
+      /**
+       * Approximate token budget of those calls, estimated from the prompt
+       * texts; the semantic phase stops once it is reached. Shared as above.
+       */
+      llmMaxTokens: z.natural().default(60000),
+      /** Semantic (LLM) maintenance layered after the mechanical phase. */
+      semantic: z
+        .object({
+          /** `false` runs only the mechanical phase. */
+          enabled: z.boolean().default(true),
+          /** Active memories considered per merge batch. */
+          batchSize: z.natural().default(10),
+          /** Consolidated pairs (merge + supersede) one run may apply. */
+          maxMerges: z.natural().default(10),
+          /** Cosine similarity at or above which a pair is offered to the model. */
+          mergeThreshold: z.percent().default(0.9),
+          /** Overview length above which a memory is rewritten by the model. */
+          summaryMaxChars: z.natural().default(2000),
+        })
+        .description('Semantic dream phase: dedupe merge, supersede and summary rewrite.')
+        .default({}),
     })
     .description('Scheduled and idle maintenance ("dream") runs.')
     .default({}),

@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import type { PluginConfig } from './config.ts'
 import type { DreamStats } from './dream/mechanical.ts'
 import { createDreamRunner, createDreamScheduler, type DreamTimer } from './dream/scheduler.ts'
+import { runSemantic, type SemanticConfig, type SemanticStats } from './dream/semantic.ts'
 import { createTurnCollector, createTurnQueue, readAgentMessages, type TurnPayload } from './events.ts'
 import { MEMORY_USAGE_TEXT, createInjector, type PreStepDecision } from './inject.ts'
 import { createEmbedder, type Embedder } from './model/embedding.ts'
@@ -1129,9 +1130,42 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
 
   // Dream maintenance (M4, design §12): the mechanical phase runs behind a
   // cross-process lock, triggered daily, after an idle window, or manually via
-  // `/memory dream`. The scheduler only arms timers when the host exposes a
-  // timer service (or a test injects one); the manual trigger always works.
+  // `/memory dream`. The semantic (LLM) phase follows it in the same run. The
+  // scheduler only arms timers when the host exposes a timer service (or a test
+  // injects one); the manual trigger always works.
   const dreamLogger = { warn: (message: string) => warnExtraction(ctx, message) }
+  const semanticConfig: SemanticConfig = {
+    enabled: config.dream.semantic.enabled,
+    batchSize: config.dream.semantic.batchSize,
+    maxMerges: config.dream.semantic.maxMerges,
+    mergeThreshold: config.dream.semantic.mergeThreshold,
+    maxLlmCalls: config.dream.llmMaxCalls,
+    maxTokens: config.dream.llmMaxTokens,
+    summaryMaxChars: config.dream.semantic.summaryMaxChars,
+  }
+  // The semantic phase reuses the extraction route for its model calls. A model
+  // that is not configured degrades to per-pair warnings, never a failed dream.
+  const semanticGenerator = createLlmGenerator(ctx, config.extraction)
+  const semanticPhase =
+    config.dream.semantic.enabled
+      ? async (signal: AbortSignal): Promise<SemanticStats> => {
+          // Embedding stays lazy: no provider is built unless a dream really runs.
+          const similarity = isEmbeddingConfigured(config) ? retrieval() : null
+          return runSemantic(
+            {
+              db,
+              generate: semanticGenerator,
+              embedder: similarity?.embedder ?? null,
+              vectorIndex: similarity?.vectorIndex ?? null,
+              // T13 injects the project-index refresher here.
+              now: nowMs,
+              logger: dreamLogger,
+            },
+            semanticConfig,
+            signal,
+          )
+        }
+      : undefined
   const runDream = createDreamRunner({
     db,
     lockPath,
@@ -1139,6 +1173,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     dream: config.dream,
     now: nowMs,
     logger: dreamLogger,
+    ...(semanticPhase === undefined ? {} : { semantic: semanticPhase }),
   })
   const dreamTimer = deps.schedulerTimer ?? hostTimerOf(ctx)
   const dreamScheduler = createDreamScheduler({
