@@ -343,9 +343,10 @@ export function applyRevivals(db: DatabaseSync, ids: readonly string[], now: num
  */
 export function pinMemory(db: DatabaseSync, id: string, now: number): boolean {
   const at = timeOf(now)
-  const existing = db.prepare('SELECT status FROM memories WHERE id = ?').get(id)
+  const existing = db.prepare('SELECT status, tier FROM memories WHERE id = ?').get(id)
   if (existing === undefined) return false
   const unarchived = String(existing.status ?? '') !== 'active'
+  const from = numberOr(existing.tier, 2)
   const result = db
     .prepare("UPDATE memories SET pinned = 1, tier = 1, status = 'active' WHERE id = ?")
     .run(id)
@@ -354,7 +355,9 @@ export function pinMemory(db: DatabaseSync, id: string, now: number): boolean {
     actor: AUDIT_ACTOR_MANUAL,
     action: 'pin',
     memoryId: id,
-    detail: unarchived ? { tier: 1, unarchived: true } : { tier: 1 },
+    // `from`/`to` let the tier board render the real jump (for example L3 → L1)
+    // instead of a bare "pinned" row.
+    detail: { from, to: 1, ...(unarchived ? { unarchived: true } : {}) },
     at,
   })
   return true
@@ -374,12 +377,18 @@ export function pinMemory(db: DatabaseSync, id: string, now: number): boolean {
  */
 export function unpinMemory(db: DatabaseSync, id: string, now: number): boolean {
   const at = timeOf(now)
+  const existing = db.prepare('SELECT tier FROM memories WHERE id = ?').get(id)
+  if (existing === undefined) return false
+  const tier = numberOr(existing.tier, 2)
   const result = db.prepare('UPDATE memories SET pinned = 0 WHERE id = ?').run(id)
   if (Number(result.changes) === 0) return false
   recordAudit(db, {
     actor: AUDIT_ACTOR_MANUAL,
     action: 'unpin',
     memoryId: id,
+    // Unpinning keeps the manual tier; the equal from/to lets the board show
+    // the tier the memory remains in.
+    detail: { from: tier, to: tier },
     at,
   })
   return true

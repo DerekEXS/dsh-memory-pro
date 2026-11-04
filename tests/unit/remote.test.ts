@@ -11,7 +11,7 @@ import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync, existsSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -698,15 +698,23 @@ test('client halves parse, locale copy is complete and the manifest exports the 
     assert.ok(tiersSource.includes(`'${call}'`), `tiers.js calls ${call}`)
   }
   const vaultSource = readFileSync(join(root, 'client', 'pages', 'vault.js'), 'utf8')
-  for (const call of ['vaultStatus', 'vaultUnlock', 'vaultLock', 'vaultList', 'vaultAdd', 'vaultRotate', 'vaultRemove', 'vaultAudit']) {
+  for (const call of ['vaultStatus', 'vaultUnlock', 'vaultLock', 'vaultList', 'vaultAdd', 'vaultRotate', 'vaultSetAllowlist', 'vaultRemove', 'vaultAudit']) {
     assert.ok(vaultSource.includes(`'${call}'`), `vault.js calls ${call}`)
   }
   assert.ok(vaultSource.includes("'password'"), 'the secret input is masked')
+  assert.ok(vaultSource.includes('lostKeyfile'), 'the Create form is blocked on a lost key file')
+  assert.ok(vaultSource.includes('vaultEntryRequired'), 'an empty add form is validated locally')
+  assert.ok(vaultSource.includes("'vaultSetAllowlist'"), 'the allowlist is editable per row')
   assert.equal(/\.(ciphertext|nonce|tag|fingerprint)\b/.test(vaultSource), false)
+  const memoriesSource = readFileSync(join(root, 'client', 'pages', 'memories.js'), 'utf8')
+  assert.ok(memoriesSource.includes("'pin'"), 'archived memories are restored through pin')
+  assert.ok(memoriesSource.includes("status === 'archived'"), 'Restore only shows for archived rows')
   const dreamSource = readFileSync(join(root, 'client', 'pages', 'dream.js'), 'utf8')
   for (const call of ['health', 'dreamHistory', 'dreamRun']) {
     assert.ok(dreamSource.includes(`'${call}'`), `dream.js calls ${call}`)
   }
+  assert.ok(dreamSource.includes('healthView.alerts'), 'the dream page renders health alerts')
+  assert.ok(dreamSource.includes('healthView.recentHits'), 'the dream page renders recent hits')
   const entrySource = readFileSync(join(root, 'client', 'index.js'), 'utf8')
   for (const marker of ['Tabs', 'TiersPage', 'VaultPage', 'DreamPage', 'tierBoard', 'vaultUnlock', 'dreamHistory', 'health']) {
     assert.ok(entrySource.includes(marker), `client/index.js wires ${marker}`)
@@ -760,6 +768,7 @@ test('client halves parse, locale copy is complete and the manifest exports the 
       'tierReasonDemote',
       'tierReasonPin',
       'tierReasonUnpin',
+      'tierReasonManual',
       'promote',
       'demote',
       'pin',
@@ -767,12 +776,14 @@ test('client halves parse, locale copy is complete and the manifest exports the 
       'runDreamNow',
       'vaultIntro',
       'vaultCreateAction',
+      'vaultLostKeyfileTitle',
       'vaultUnlock',
       'vaultLock',
       'vaultAdd',
       'vaultRotate',
-      'vaultRemove',
+      'vaultAllowlistEdit',
       'vaultAuditTitle',
+      'invalidInput',
       'vaultErrorWrongPassphrase',
       'vaultErrorDeviceMismatch',
       'vaultErrorDisabled',
@@ -785,9 +796,10 @@ test('client halves parse, locale copy is complete and the manifest exports the 
       'healthProviderEmbedding',
       'healthProviderRerank',
       'healthProviderExtraction',
+      'healthAlertsTitle',
+      'healthRecentHitsTitle',
       'dreamHistoryTitle',
       'dreamRunNow',
-      'dreamErrorText',
     ]) {
       assert.equal(typeof document.memory?.[key], 'string', `${language} memory.${key}`)
     }
@@ -797,6 +809,14 @@ test('client halves parse, locale copy is complete and the manifest exports the 
     Object.keys(dictionaries.zh!).sort(),
     'en and zh must expose the same locale keys',
   )
+  // The lost-keyfile copy must not promise passphrase-only recovery; moving a
+  // vault between machines is export/import work.
+  assert.match(String(dictionaries.en!.vaultCreateHint), /export\/import/)
+  assert.match(String(dictionaries.zh!.vaultCreateHint), /导出\/导入/)
+  for (const removed of ['vaultRemove', 'dreamErrorText']) {
+    assert.equal(Object.hasOwn(dictionaries.en!, removed), false, `${removed} is removed`)
+    assert.equal(Object.hasOwn(dictionaries.zh!, removed), false, `${removed} is removed`)
+  }
 
   // Every literal `t('key')` used by the client must exist in the dictionary
   // (keys passed through variables are listed explicitly above).
@@ -1392,7 +1412,7 @@ test('pin forces L1 and restores an archived memory while unpin keeps the tier',
     const pinAudit = fixture.db
       .prepare("SELECT action, detail FROM audit_log WHERE memory_id = ? AND action = 'pin'")
       .get(ids.archivedId) as { action: string; detail: string }
-    assert.deepEqual(JSON.parse(pinAudit.detail), { tier: 1, unarchived: true })
+    assert.deepEqual(JSON.parse(pinAudit.detail), { from: 2, to: 1, unarchived: true })
 
     assert.deepEqual(await fixture.remote.pin({ id: ids.archivedId, pinned: false }), {
       ok: true,
@@ -1401,6 +1421,10 @@ test('pin forces L1 and restores an archived memory while unpin keeps the tier',
     const released = getMemory(fixture.db, ids.archivedId)!
     assert.equal(released.pinned, false)
     assert.equal(released.tier, 1, 'unpin keeps the manual tier')
+    const unpinAudit = fixture.db
+      .prepare("SELECT detail FROM audit_log WHERE memory_id = ? AND action = 'unpin'")
+      .get(ids.archivedId) as { detail: string }
+    assert.deepEqual(JSON.parse(unpinAudit.detail), { from: 1, to: 1 })
 
     await assert.rejects(
       () => fixture.remote.pin({ id: 'missing-id', pinned: true }),
@@ -1410,6 +1434,37 @@ test('pin forces L1 and restores an archived memory while unpin keeps the tier',
       () => fixture.remote.pin({ id: ids.globalId, pinned: 'yes' }),
       (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
     )
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('an archived memory is listable, restorable through pin and shown as L3 -> L1', async () => {
+  const fixture = makeFixture()
+  try {
+    const ids = seed(fixture)
+    fixture.db.prepare('UPDATE memories SET tier = 3 WHERE id = ?').run(ids.archivedId)
+    const archived = await fixture.remote.listMemories({ status: 'archived', limit: 50 })
+    assert.ok(archived.items.some((item) => item.id === ids.archivedId))
+
+    assert.deepEqual(await fixture.remote.pin({ id: ids.archivedId, pinned: true }), {
+      ok: true,
+      pinned: true,
+    })
+    const restored = getMemory(fixture.db, ids.archivedId)!
+    assert.equal(restored.status, 'active')
+    assert.equal(restored.tier, 1)
+    const active = await fixture.remote.listMemories({ status: 'active', limit: 50 })
+    assert.ok(active.items.some((item) => item.id === ids.archivedId))
+
+    // The audit trail carries the real jump, not just a bare "pinned" row.
+    const board = await fixture.remote.tierBoard({})
+    const change = board.recentChanges.find(
+      (item) => item.id === ids.archivedId && item.reason === 'pin',
+    )
+    assert.ok(change, 'the restore is visible on the tier board')
+    assert.equal(change!.from, 3)
+    assert.equal(change!.to, 1)
   } finally {
     fixture.db.close()
   }
@@ -1545,6 +1600,107 @@ test('vaultAdd, vaultRotate and vaultRemove manage entries without returning the
   }
 })
 
+test('vaultAdd rolls the entry back when its audit row cannot be written', async () => {
+  const fixture = makeFixture({ unlocked: true, initialized: true })
+  try {
+    fixture.db.exec(
+      `CREATE TRIGGER fail_vault_add_audit BEFORE INSERT ON audit_log
+         WHEN NEW.action = 'vault_add'
+       BEGIN SELECT RAISE(ABORT, 'audit boom'); END`,
+    )
+    await assert.rejects(
+      () => fixture.remote.vaultAdd({ label: 'atomic', secret: 'sk-live-atomic' }),
+      (error: unknown) =>
+        error instanceof RemoteError && error.code === 'vault-protector-failed',
+    )
+    assert.equal(
+      (await fixture.remote.vaultList()).items.length,
+      0,
+      'the ciphertext row rolled back with the failed audit',
+    )
+    fixture.db.exec('DROP TRIGGER fail_vault_add_audit')
+    const added = await fixture.remote.vaultAdd({ label: 'atomic', secret: 'sk-live-atomic' })
+    assert.equal((await fixture.remote.vaultList()).items[0]!.id, added.id)
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('a throwing vault status probe degrades to disabled instead of failing the page', async () => {
+  const session = makeFakeVaultSession({ initialized: true, unlocked: true })
+  Object.defineProperty(session, 'status', {
+    value: () => {
+      throw new Error('probe down')
+    },
+  })
+  const fixture = makeFixture({ session })
+  try {
+    const status = await fixture.remote.vaultStatus()
+    assert.deepEqual(status, {
+      enabled: false,
+      initialized: false,
+      unlocked: false,
+      entryCount: 0,
+      lostKeyfile: false,
+    })
+    assert.deepEqual(await fixture.remote.vaultList(), { unlocked: false, items: [] })
+    await assert.rejects(
+      () => fixture.remote.vaultAdd({ label: 'x', secret: 'y' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'vault-disabled',
+    )
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('vaultSetAllowlist normalizes hosts, audits old/new counts and returns no secret', async () => {
+  const fixture = makeFixture({ unlocked: true, initialized: true })
+  try {
+    const secret = 'sk-live-task17-allowlist-secret'
+    const added = await fixture.remote.vaultAdd({ label: 'API key', secret })
+    const updated = await fixture.remote.vaultSetAllowlist({
+      id: added.id,
+      hosts: [' API.Example.COM ', 'api.example.com:8443', 'second.test', 'API.example.com', ''],
+    })
+    assert.deepEqual(updated, {
+      ok: true,
+      id: added.id,
+      allowlist: ['api.example.com', 'api.example.com:8443', 'second.test'],
+    })
+    assert.equal(JSON.stringify(updated).includes(secret), false, 'the secret never returns')
+    const listed = await fixture.remote.vaultList()
+    assert.deepEqual(listed.items[0]!.allowlist, updated.allowlist)
+
+    const audit = fixture.db
+      .prepare("SELECT detail FROM audit_log WHERE action = 'vault_allowlist'")
+      .get() as { detail: string }
+    assert.deepEqual(JSON.parse(audit.detail), { id: added.id, before: 0, after: 3 })
+
+    // A second edit records the previous count instead of the previous values.
+    await fixture.remote.vaultSetAllowlist({ id: added.id, hosts: ['second.test'] })
+    const secondAudit = fixture.db
+      .prepare("SELECT detail FROM audit_log WHERE action = 'vault_allowlist' ORDER BY id DESC LIMIT 1")
+      .get() as { detail: string }
+    assert.deepEqual(JSON.parse(secondAudit.detail), { id: added.id, before: 3, after: 1 })
+
+    const tooMany = Array.from({ length: 21 }, (_value, index) => `host${index}.test`)
+    await assert.rejects(
+      () => fixture.remote.vaultSetAllowlist({ id: added.id, hosts: tooMany }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+    await assert.rejects(
+      () => fixture.remote.vaultSetAllowlist({ id: added.id, hosts: 'example.com' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+    await assert.rejects(
+      () => fixture.remote.vaultSetAllowlist({ id: 'missing-id', hosts: ['example.com'] }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'vault-not-found',
+    )
+  } finally {
+    fixture.db.close()
+  }
+})
+
 test('vault entry operations report vault-locked while the session is locked', async () => {
   const fixture = makeFixture({ unlocked: true, initialized: true })
   try {
@@ -1617,6 +1773,9 @@ test('vaultUnlock initializes an empty vault on the first call', async () => {
          VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, '[]', 0)`,
       )
       .run('kept-entry', 'kept', Buffer.from('sealed:kept'), Buffer.alloc(12, 1), Buffer.alloc(16, 2), 1, 1)
+    const status = await protectedFixture.remote.vaultStatus()
+    assert.equal(status.entryCount, 1)
+    assert.equal(status.lostKeyfile, true, 'an absent key file over existing entries is reported')
     await assert.rejects(
       () => protectedFixture.remote.vaultUnlock({ passphrase: FAKE_PASSPHRASE }),
       (error: unknown) =>
@@ -1626,6 +1785,47 @@ test('vaultUnlock initializes an empty vault on the first call', async () => {
     assert.equal(protectedFixture.session.unlockCalls, 0)
   } finally {
     protectedFixture.db.close()
+  }
+
+  // A fresh, empty vault is not "lost": the Create form is allowed.
+  const emptyFixture = makeFixture({ initialized: false, unlocked: false })
+  try {
+    const status = await emptyFixture.remote.vaultStatus()
+    assert.equal(status.entryCount, 0)
+    assert.equal(status.lostKeyfile, false)
+  } finally {
+    emptyFixture.db.close()
+  }
+})
+
+test('vaultUnlock fails closed when the vault entry count cannot be read', async () => {
+  const session = makeFakeVaultSession({ initialized: false, unlocked: false })
+  const fixture = makeFixture({ session })
+  const original = fixture.db.prepare.bind(fixture.db)
+  try {
+    // Simulate a locked/corrupt store: the safety count throws, which must be
+    // treated exactly like "entries exist" - never as "the vault is empty".
+    fixture.db.prepare = ((sql: string) => {
+      if (sql.includes('COUNT(*)') && sql.includes('FROM vault_entries')) {
+        throw new Error('database is locked')
+      }
+      return original(sql)
+    }) as typeof fixture.db.prepare
+
+    await assert.rejects(
+      () => fixture.remote.vaultUnlock({ passphrase: FAKE_PASSPHRASE }),
+      (error: unknown) =>
+        error instanceof RemoteError && error.code === 'vault-not-initialized',
+    )
+    assert.equal(session.initializeCalls, 0, 'initialize must never run after a failed count')
+    assert.equal(session.unlockCalls, 0)
+
+    const status = await fixture.remote.vaultStatus()
+    assert.equal(status.entryCount, 0)
+    assert.equal(status.lostKeyfile, true, 'an unknown count with no key file fails closed')
+  } finally {
+    fixture.db.prepare = original
+    fixture.db.close()
   }
 })
 
@@ -1707,7 +1907,7 @@ test('vaultAudit lists vault rows with redacted, bounded details', async () => {
         'vault',
         'vault_use',
         null,
-        JSON.stringify({ host: 'api.example.test', token: 'ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }),
+        '{"host":"api.example.test","token":"ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","__proto__":{"polluted":true},"constructor":{"x":1},"prototype":"p"}',
       )
     const audit = await fixture.remote.vaultAudit({ limit: 50 })
     assert.ok(audit.items.length >= 2)
@@ -1716,6 +1916,15 @@ test('vaultAudit lists vault rows with redacted, bounded details', async () => {
     const wire = JSON.stringify(audit)
     assert.equal(wire.includes(secret), false)
     assert.equal(wire.includes('ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), false)
+    // A hand-edited audit row cannot smuggle prototype keys into the response.
+    assert.equal(wire.includes('polluted'), false)
+    assert.equal(wire.includes('"__proto__"'), false)
+    assert.equal(wire.includes('"prototype"'), false)
+    assert.equal(
+      ({} as Record<string, unknown>).polluted,
+      undefined,
+      'the global Object prototype is untouched',
+    )
     assert.equal((await fixture.remote.vaultAudit({ limit: 0 })).items.length, 1)
   } finally {
     fixture.db.close()
@@ -1761,6 +1970,49 @@ test('dreamRun invokes the injected scheduler once and reports its stats', async
       forgotten: 1,
       hitsPruned: 3,
     })
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('dreamRun bounds warning counts in the returned stats copy', async () => {
+  const warning = (index: number): string => `warning ${index}`
+  const stats: DreamStats = {
+    ranAt: 1_800_000_000_500,
+    tierChanges: 0,
+    forgotten: 0,
+    hitsPruned: 0,
+    vacuumed: false,
+    warnings: Array.from({ length: 9 }, (_value, index) => warning(index)),
+    semantic: {
+      merges: 0,
+      superseded: 0,
+      summarized: 0,
+      llmCalls: 0,
+      errors: Array.from({ length: 8 }, (_value, index) => `error ${index}`),
+      warnings: Array.from({ length: 8 }, (_value, index) => warning(index)),
+      warningsTruncated: 0,
+      projectIndexed: 0,
+      aborted: false,
+      truncated: false,
+    },
+  }
+  const fixture = makeFixture({
+    scheduler: {
+      isRunning: () => false,
+      async runNow() {
+        return stats
+      },
+    },
+  })
+  try {
+    const result = await fixture.remote.dreamRun({ trigger: 'manual' })
+    assert.equal(result.ok, true)
+    assert.equal(result.stats!.warnings.length, 5)
+    assert.equal(result.stats!.semantic!.warnings.length, 5)
+    assert.equal(result.stats!.semantic!.errors.length, 5)
+    // The scheduler's own object is not mutated.
+    assert.equal(stats.warnings.length, 9)
   } finally {
     fixture.db.close()
   }
@@ -1908,14 +2160,19 @@ test('dreamHistory returns bounded run reports with a stats summary', async () =
   }
 })
 
-test('health reports database, count, vault, dream and provider state', async () => {
+test('health reports database, count, vault, dream, provider, alert and hit state', async () => {
   const fixture = makeFixture()
   try {
-    seed(fixture)
+    const ids = seed(fixture)
     addMemory(fixture, 'Indexed project file', { kind: 'project_index', scope: 'project', projectKey: '/work/beta' })
     fixture.db
       .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger, stats) VALUES (?, ?, ?, ?)')
       .run(5000, 5100, 'manual', '{}')
+    // Hits on active memories make the recent-hit list; the archived row's hit
+    // must stay out of the health view.
+    recordHit(fixture.db, ids.globalId, 'tool', { now: 6000 })
+    recordHit(fixture.db, ids.projectId, 'inject', { now: 7000 })
+    recordHit(fixture.db, ids.archivedId, 'tool', { now: 8000 })
 
     const health = await fixture.remote.health()
     assert.ok(health.dbBytes > 0)
@@ -1929,6 +2186,7 @@ test('health reports database, count, vault, dream and provider state', async ()
     assert.equal(health.vault.initialized, false)
     assert.equal(health.vault.unlocked, false)
     assert.equal(health.vault.entryCount, 0)
+    assert.equal(health.vault.lostKeyfile, false)
     assert.deepEqual(health.dream.lastRun, {
       at: 5000,
       trigger: 'manual',
@@ -1940,6 +2198,17 @@ test('health reports database, count, vault, dream and provider state', async ()
       rerank: { configured: false },
       extraction: { configured: true },
     })
+    assert.deepEqual(
+      health.alerts.map((alert) => [alert.code, alert.severity]),
+      [
+        ['embedding-not-configured', 'warn'],
+        ['rerank-not-configured', 'warn'],
+      ],
+    )
+    assert.deepEqual(health.recentHits, [
+      { id: ids.projectId, l0: 'Beta project decision', at: 7000, kind: 'inject' },
+      { id: ids.globalId, l0: 'Alpha global fact', at: 6000, kind: 'tool' },
+    ])
   } finally {
     fixture.db.close()
   }
@@ -1955,13 +2224,189 @@ test('health reports database, count, vault, dream and provider state', async ()
     }),
   })
   try {
-    assert.deepEqual((await configured.remote.health()).providers, {
+    const healthy = await configured.remote.health()
+    assert.deepEqual(healthy.providers, {
       embedding: { configured: true },
       rerank: { configured: true },
       extraction: { configured: true },
     })
+    assert.deepEqual(healthy.alerts, [], 'a fully configured healthy store has no alert')
+    assert.deepEqual(healthy.recentHits, [])
   } finally {
     configured.db.close()
+  }
+
+  // Degraded store: lost keyfile over an entry, a failed dream run and both
+  // size thresholds crossed. The WAL file is made sparse in a directory that
+  // only serves the size probe, so the live database is untouched.
+  const dataDir = makeDataDir()
+  const probeDir = makeDataDir()
+  const degraded = makeFixture({ dir: dataDir, config: Config({ dataDir: probeDir, embedding: { enabled: true, baseURL: 'https://example.invalid/v1', model: 'embed-1' }, rerank: { enabled: true, baseURL: 'https://example.invalid/rerank', protocol: 'tei' } }) })
+  const original = degraded.db.prepare.bind(degraded.db)
+  try {
+    degraded.db
+      .prepare(
+        `INSERT INTO vault_entries
+           (id, name, ciphertext, nonce, tag, created_at, updated_at, last_used_at, uses, meta, fingerprint, allowlist, auto)
+         VALUES ('lost-entry', 'lost', X'00', X'00', X'00', 1, 1, NULL, 0, NULL, NULL, '[]', 0)`,
+      )
+      .run()
+    degraded.db
+      .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger, errors) VALUES (?, ?, ?, ?)')
+      .run(9000, 9100, 'daily', JSON.stringify({ message: 'dream boom' }))
+    const walPath = join(probeDir, 'memory.db-wal')
+    writeFileSync(walPath, '')
+    truncateSync(walPath, 65 * 1024 * 1024)
+    degraded.db.prepare = ((sql: string) => {
+      if (sql === 'PRAGMA page_count') return { get: () => ({ page_count: 60_000 }) }
+      if (sql === 'PRAGMA page_size') return { get: () => ({ page_size: 4096 }) }
+      return original(sql)
+    }) as typeof degraded.db.prepare
+
+    const health = await degraded.remote.health()
+    assert.ok(health.dbBytes > 200 * 1024 * 1024)
+    assert.ok(health.walBytes > 64 * 1024 * 1024)
+    assert.deepEqual(
+      health.alerts.map((alert) => [alert.code, alert.severity]),
+      [
+        ['vault-lost-keyfile', 'error'],
+        ['dream-last-failed', 'warn'],
+        ['db-too-large', 'warn'],
+        ['wal-too-large', 'warn'],
+      ],
+    )
+    assert.equal(health.alerts[0]!.detail, '1')
+    assert.equal(health.alerts[2]!.detail, String(health.dbBytes))
+    assert.equal(health.alerts[3]!.detail, String(health.walBytes))
+    assert.equal(JSON.stringify(health).includes('lost-entry'), false, 'no vault entry field leaks')
+  } finally {
+    degraded.db.prepare = original
+    degraded.db.close()
+  }
+})
+
+test('health caps recent hits at the ten newest active rows', async () => {
+  const fixture = makeFixture()
+  try {
+    const ids = seed(fixture)
+    for (let index = 1; index <= 12; index += 1) {
+      recordHit(fixture.db, ids.globalId, 'tool', { now: index * 1000 })
+    }
+    const health = await fixture.remote.health()
+    assert.equal(health.recentHits.length, 10)
+    assert.equal(health.recentHits[0]!.at, 12_000)
+    assert.equal(health.recentHits[9]!.at, 3000)
+    assert.ok(health.recentHits.every((hit) => hit.id === ids.globalId))
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('health omits hits recorded on archived memories', async () => {
+  const fixture = makeFixture()
+  try {
+    const ids = seed(fixture)
+    recordHit(fixture.db, ids.archivedId, 'tool', { now: 5000 })
+    const health = await fixture.remote.health()
+    assert.deepEqual(health.recentHits, [])
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('health reports a degraded vault protector as a warning alert', async () => {
+  const session = makeFakeVaultSession({ initialized: true, unlocked: true })
+  Object.defineProperty(session, 'status', {
+    value: () => ({
+      enabled: true,
+      initialized: true,
+      unlocked: true,
+      protectorKind: 'passphrase',
+      degradation: {
+        code: 'protector-fallback',
+        requested: 'dpapi',
+        effective: 'passphrase',
+        message: 'degraded',
+      },
+    }),
+  })
+  const fixture = makeFixture({ session })
+  try {
+    const health = await fixture.remote.health()
+    const alert = health.alerts.find((item) => item.code === 'vault-degraded')
+    assert.ok(alert, 'the degradation is surfaced as an alert')
+    assert.equal(alert!.severity, 'warn')
+    assert.equal(alert!.detail, undefined)
+    assert.equal(health.vault.lostKeyfile, false)
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('vaultStatus reports lostKeyfile only when the key file is absent', async () => {
+  const present = makeFixture({ initialized: true, unlocked: true })
+  try {
+    present.db
+      .prepare(
+        `INSERT INTO vault_entries
+           (id, name, ciphertext, nonce, tag, created_at, updated_at, last_used_at, uses, meta, fingerprint, allowlist, auto)
+         VALUES ('present-entry', 'present', X'00', X'00', X'00', 1, 1, NULL, 0, NULL, NULL, '[]', 0)`,
+      )
+      .run()
+    const status = await present.remote.vaultStatus()
+    assert.equal(status.entryCount, 1)
+    assert.equal(status.lostKeyfile, false, 'a present key file is never "lost"')
+  } finally {
+    present.db.close()
+  }
+
+  const absent = makeFixture({ initialized: true, unlocked: false })
+  try {
+    // Hide the key file from the session while the store still holds an entry.
+    Object.defineProperty(absent.session, 'status', {
+      value: () => ({ enabled: true, initialized: false, unlocked: false }),
+    })
+    absent.db
+      .prepare(
+        `INSERT INTO vault_entries
+           (id, name, ciphertext, nonce, tag, created_at, updated_at, last_used_at, uses, meta, fingerprint, allowlist, auto)
+         VALUES ('absent-entry', 'absent', X'00', X'00', X'00', 1, 1, NULL, 0, NULL, NULL, '[]', 0)`,
+      )
+      .run()
+    const status = await absent.remote.vaultStatus()
+    assert.equal(status.entryCount, 1)
+    assert.equal(status.lostKeyfile, true)
+  } finally {
+    absent.db.close()
+  }
+})
+
+test('vaultSetAllowlist rejects malformed hosts with a validation failure', async () => {
+  const fixture = makeFixture({ unlocked: true, initialized: true })
+  try {
+    const added = await fixture.remote.vaultAdd({ label: 'Hosts', secret: 'sk-live-hosts' })
+    for (const hosts of [['bad host'], [42], ['example.com', null]]) {
+      await assert.rejects(
+        () => fixture.remote.vaultSetAllowlist({ id: added.id, hosts }),
+        (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+      )
+    }
+    // Nothing was written by the rejected calls.
+    assert.deepEqual((await fixture.remote.vaultList()).items[0]!.allowlist, [])
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('vaultSetAllowlist reports vault-disabled without touching the store', async () => {
+  const fixture = makeFixture({ session: makeFakeVaultSession({ enabled: false }) })
+  try {
+    await assert.rejects(
+      () => fixture.remote.vaultSetAllowlist({ id: 'anything', hosts: ['example.com'] }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'vault-disabled',
+    )
+  } finally {
+    fixture.db.close()
   }
 })
 
@@ -2055,6 +2500,146 @@ test('apply mounts the memory remote over the shared vault runtime and a real da
       rerank: { configured: false },
       extraction: { configured: false },
     })
+  } finally {
+    await fiber.dispose()
+  }
+})
+
+/** Wait until the vault lists at least `minimum` entries (auto-capture is async). */
+async function waitForVaultEntries(
+  remote: MemoryRemote,
+  minimum: number,
+): Promise<Awaited<ReturnType<MemoryRemote['vaultList']>>> {
+  const deadline = Date.now() + 5000
+  for (;;) {
+    const list = await remote.vaultList()
+    if (list.items.length >= minimum) return list
+    if (Date.now() > deadline) throw new Error('timed out waiting for a captured vault entry')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
+/** Cheap scrypt cost for tests that exercise the real passphrase keyguard. */
+const FAST_SCRYPT = { N: 16384, r: 8, p: 1 }
+
+test('apply drives the real passphrase keyguard and auto-capture shares its session', async () => {
+  const dir = makeDataDir()
+  const ctx = new Context()
+  const tools = new Map<string, { name: string; execute(args: unknown, exec: unknown): Promise<unknown> }>()
+  ctx.provide('tools', {
+    register(tool: { name: string; execute(args: unknown, exec: unknown): Promise<unknown> }) {
+      tools.set(tool.name, tool)
+      return () => tools.delete(tool.name)
+    },
+  })
+  ctx.provide('systemPrompt', { section: () => () => {} })
+  ctx.provide('agentDefaultModel', {
+    currentSelection: () => ({ provider: 'fake-provider', model: 'fake-model' }),
+  })
+  ctx.provide('llm', {
+    async *stream() {
+      yield { type: 'text-delta', index: 0, text: '{"memories":[]}' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  })
+  const fiber = ctx.plugin({
+    apply: (child: Context) =>
+      apply(
+        child,
+        Config({
+          dataDir: dir,
+          dream: { enabled: false },
+          embedding: { enabled: false },
+          rerank: { enabled: false },
+          project: { enabled: false },
+          extraction: { debounceMs: 5 },
+          vault: { keyProtector: 'passphrase', autoCapture: true, autoLockMinutes: 0 },
+        }),
+        { vaultScrypt: FAST_SCRYPT },
+      ),
+  })
+  const passphrase = 'task 17 production passphrase'
+  const keyFile = join(dir, 'vault-key.json')
+  try {
+    await fiber
+    const remote = (ctx as unknown as { get(name: string): unknown }).get('memory') as
+      | MemoryRemote
+      | undefined
+    assert.ok(remote, 'apply registered the memory remote service')
+
+    // First unlock initializes the real keyguard and writes the key file.
+    const first = await remote.vaultUnlock({ passphrase })
+    assert.deepEqual(first, { ok: true, initialized: true, protectorKind: 'passphrase' })
+    assert.equal(existsSync(keyFile), true, 'the first unlock writes the key file')
+
+    // Lock, then a wrong passphrase, then the correct one: the whole production
+    // path runs against the real passphrase protector.
+    await remote.vaultLock()
+    assert.equal((await remote.vaultStatus()).unlocked, false)
+    await assert.rejects(
+      () => remote.vaultUnlock({ passphrase: 'definitely wrong' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'vault-wrong-passphrase',
+    )
+    const second = await remote.vaultUnlock({ passphrase })
+    assert.equal(second.ok, true)
+    assert.equal(second.initialized, true)
+    assert.equal((await remote.vaultStatus()).unlocked, true)
+
+    // Automatic capture uses the same unlocked session: a finished turn that
+    // quotes a credential creates an auto-captured entry.
+    const secret = 'ghp_task17AutoCaptureSecret0123456789'
+    const message = (id: string, role: string, text: string): unknown => ({
+      id,
+      role,
+      content: [{ type: 'text', text }],
+    })
+    const agent = {
+      id: 'agent-1',
+      session: {
+        id: 'session-vault',
+        header: {},
+        deriveMessages: () => [
+          message('m1', 'user', `here is my token ${secret}`),
+          message('m2', 'assistant', 'noted'),
+        ],
+      },
+    }
+    ;(ctx as unknown as { emit(event: string, payload: unknown): void }).emit(
+      'agent/turn-stopping',
+      { agent, turn: 1, signal: new AbortController().signal },
+    )
+    const list = await waitForVaultEntries(remote, 1)
+    assert.equal(list.items.length, 1)
+    assert.equal(list.items[0]!.auto, true, 'the entry came from auto-capture')
+    assert.equal(JSON.stringify(list).includes(secret), false)
+
+    // The captured entry opens under the same session (a second keyguard
+    // instance would still be locked here).
+    const capturedId = list.items[0]!.id
+    assert.deepEqual(await remote.vaultRotate({ id: capturedId }), { ok: true, id: capturedId })
+
+    // Lost key file over an existing entry: the production path must refuse to
+    // initialize and must not write a replacement key file.
+    await remote.vaultLock()
+    rmSync(keyFile)
+    assert.equal((await remote.vaultStatus()).lostKeyfile, true)
+    await assert.rejects(
+      () => remote.vaultUnlock({ passphrase }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'vault-not-initialized',
+    )
+    assert.equal(existsSync(keyFile), false, 'no replacement key file was written')
+    const stored = openDb(dir)
+    try {
+      assert.equal(
+        (stored.prepare('SELECT COUNT(*) AS total FROM vault_entries').get() as { total: number })
+          .total,
+        1,
+        'the ciphertext survived the refused re-initialization',
+      )
+    } finally {
+      stored.close()
+    }
+    assert.equal(typeof tools.get('memory_save'), 'object')
   } finally {
     await fiber.dispose()
   }
@@ -2158,7 +2743,12 @@ test('advanced pages expose localization and formatting helpers', async () => {
   for (const [reason, key] of Object.entries(reasons)) {
     assert.equal(pages.tiers.reasonKey(reason), key)
   }
+  assert.equal(pages.tiers.reasonKey('manual'), 'tierReasonManual')
   assert.equal(pages.tiers.reasonKey('unknown-action'), null)
+  const idT = (key: string): string => key
+  assert.equal(pages.tiers.tierLabel(idT, 1), 'tierL1')
+  assert.equal(pages.tiers.tierLabel(idT, 3), 'tierL3')
+  assert.equal(pages.tiers.tierLabel(idT, 9), 'L9')
 
   const vaultErrors: Record<string, string> = {
     'vault-wrong-passphrase': 'vaultErrorWrongPassphrase',
@@ -2168,11 +2758,36 @@ test('advanced pages expose localization and formatting helpers', async () => {
     'vault-protector-failed': 'vaultErrorProtectorFailed',
     'vault-locked': 'vaultErrorLocked',
     'vault-not-found': 'vaultErrorNotFound',
+    'memory/invalid-input': 'invalidInput',
   }
   for (const [code, key] of Object.entries(vaultErrors)) {
     assert.equal(pages.vault.vaultErrorKey(code), key)
   }
   assert.equal(pages.vault.vaultErrorKey('something-else'), null)
+
+  const alerts: Record<string, string> = {
+    'vault-degraded': 'alertVaultDegraded',
+    'vault-lost-keyfile': 'alertVaultLostKeyfile',
+    'embedding-not-configured': 'alertEmbeddingNotConfigured',
+    'rerank-not-configured': 'alertRerankNotConfigured',
+    'extraction-not-configured': 'alertExtractionNotConfigured',
+    'dream-last-failed': 'alertDreamLastFailed',
+    'db-too-large': 'alertDbTooLarge',
+    'wal-too-large': 'alertWalTooLarge',
+  }
+  for (const [code, key] of Object.entries(alerts)) {
+    assert.equal(pages.dream.alertKey(code), key)
+  }
+  assert.equal(pages.dream.alertKey('something-else'), null)
+  assert.equal(
+    pages.dream.alertDetail(idT, { code: 'db-too-large', severity: 'warn', detail: String(2 * 1024 * 1024) }),
+    ' · 2.0 MB',
+  )
+  assert.equal(
+    pages.dream.alertDetail(idT, { code: 'vault-lost-keyfile', severity: 'error', detail: '3' }),
+    ' · vaultEntryCount: 3',
+  )
+  assert.equal(pages.dream.alertDetail(idT, { code: 'embedding-not-configured', severity: 'warn' }), '')
 
   assert.equal(pages.dream.formatBytes(0), '0 B')
   assert.equal(pages.dream.formatBytes(999), '999 B')

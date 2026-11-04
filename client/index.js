@@ -63,6 +63,7 @@ window.__ModuleLoader__.load({
       { method: 'vaultList', parameters: [] },
       { method: 'vaultAdd', parameters: ['input'] },
       { method: 'vaultRotate', parameters: ['input'] },
+      { method: 'vaultSetAllowlist', parameters: ['input'] },
       { method: 'vaultRemove', parameters: ['input'] },
       { method: 'vaultAudit', parameters: ['input'] },
       { method: 'dreamRun', parameters: ['input'] },

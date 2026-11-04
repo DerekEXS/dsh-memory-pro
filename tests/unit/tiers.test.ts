@@ -402,7 +402,7 @@ test('pinMemory restores an archived memory to active', () => {
       audit.map((row) => [row.actor, row.action]),
       [['manual', 'pin']],
     )
-    assert.deepEqual(JSON.parse(audit[0].detail!), { tier: 1, unarchived: true })
+    assert.deepEqual(JSON.parse(audit[0].detail!), { from: 3, to: 1, unarchived: true })
   })
 })
 
@@ -444,18 +444,22 @@ test('pinMemory forces tier 1, records audit and unpinMemory releases it', () =>
       auditRows(db, id).map((row) => [row.actor, row.action]),
       [['manual', 'pin']],
     )
+    const pinAudit = auditRows(db, id)[0]!
+    assert.deepEqual(JSON.parse(pinAudit.detail!), { from: 3, to: 1 })
 
     assert.equal(unpinMemory(db, id, NOW), true)
     const released = getMemory(db, id)!
     assert.equal(released.pinned, false)
     assert.equal(released.tier, 1, 'unpin keeps the manual tier until the next evaluation')
+    const audits = auditRows(db, id)
     assert.deepEqual(
-      auditRows(db, id).map((row) => [row.actor, row.action]),
+      audits.map((row) => [row.actor, row.action]),
       [
         ['manual', 'pin'],
         ['manual', 'unpin'],
       ],
     )
+    assert.deepEqual(JSON.parse(audits[1]!.detail!), { from: 1, to: 1 })
 
     assert.equal(pinMemory(db, 'missing-id', NOW), false)
     assert.equal(unpinMemory(db, 'missing-id', NOW), false)

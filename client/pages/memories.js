@@ -103,6 +103,8 @@ function MemoryDetail(props) {
   const [notice, setNotice] = React.useState(null)
   const [confirming, setConfirming] = React.useState(false)
   const [deleting, setDeleting] = React.useState(false)
+  const [confirmingRestore, setConfirmingRestore] = React.useState(false)
+  const [restoring, setRestoring] = React.useState(false)
 
   React.useEffect(() => {
     if (data === undefined) return
@@ -170,6 +172,26 @@ function MemoryDetail(props) {
       setDeleting(false)
     }
   }
+  /**
+   * Restore an archived memory through `pin`, which is the Host's only manual
+   * unarchive path: it sets `status = 'active'`, tier L1 and the pin flag.
+   */
+  const onRestore = async () => {
+    setRestoring(true)
+    setFailure(null)
+    setNotice(null)
+    try {
+      await callRemote(remote, ready, 'pin', [{ id, pinned: true }], t)
+      setNotice(t('memoryRestored'))
+      setConfirmingRestore(false)
+      reload()
+      props.onChanged()
+    } catch (restoreFailure) {
+      setFailure(restoreFailure)
+    } finally {
+      setRestoring(false)
+    }
+  }
   const patch = (field, value) => setDraft(Object.assign({}, draft, { [field]: value }))
 
   const footer = h(
@@ -186,12 +208,30 @@ function MemoryDetail(props) {
     confirming
       ? h(Button, { label: t('cancel'), disabled: deleting, onClick: () => setConfirming(false) })
       : null,
-    !confirming && editing
+    confirmingRestore
+      ? h(Button, {
+          label: restoring ? t('restoring') : t('confirmRestore'),
+          variant: 'primary',
+          disabled: restoring,
+          onClick: onRestore,
+        })
+      : null,
+    confirmingRestore
+      ? h(Button, {
+          label: t('cancel'),
+          disabled: restoring,
+          onClick: () => setConfirmingRestore(false),
+        })
+      : null,
+    !confirming && !confirmingRestore && editing
       ? h(Button, { label: saving ? t('saving') : t('save'), variant: 'primary', disabled: saving, onClick: onSave })
       : null,
-    !confirming && editing ? h(Button, { label: t('cancel'), disabled: saving, onClick: cancelEdit }) : null,
-    !confirming && !editing ? h(Button, { label: t('edit'), variant: 'primary', onClick: startEdit }) : null,
-    !confirming && !editing
+    !confirming && !confirmingRestore && editing ? h(Button, { label: t('cancel'), disabled: saving, onClick: cancelEdit }) : null,
+    !confirming && !confirmingRestore && !editing ? h(Button, { label: t('edit'), variant: 'primary', onClick: startEdit }) : null,
+    !confirming && !confirmingRestore && !editing && data !== undefined && data.status === 'archived'
+      ? h(Button, { label: t('restore'), onClick: () => setConfirmingRestore(true) })
+      : null,
+    !confirming && !confirmingRestore && !editing
       ? h(Button, { label: t('delete'), variant: 'danger', onClick: () => setConfirming(true) })
       : null,
     h(Button, { label: t('close'), onClick: props.onClose }),
@@ -309,6 +349,9 @@ function MemoryDetail(props) {
     },
     confirming
       ? h('div', { style: styles.warning }, t('confirmDeleteHint'))
+      : null,
+    confirmingRestore
+      ? h('div', { style: styles.warning }, t('confirmRestoreHint'))
       : null,
     failure === null ? null : h(ErrorBox, { t, error: failure }),
     notice === null ? null : h('div', { style: styles.notice }, notice),

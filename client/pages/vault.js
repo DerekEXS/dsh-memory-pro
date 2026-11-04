@@ -42,6 +42,10 @@ const VAULT_ERROR_LABEL = {
   'vault-protector-failed': 'vaultErrorProtectorFailed',
   'vault-locked': 'vaultErrorLocked',
   'vault-not-found': 'vaultErrorNotFound',
+  // Generic Host validation failure (empty input, a bad allowlist, …); the raw
+  // English Host message is replaced by localized copy while the code stays on
+  // the error for support.
+  'memory/invalid-input': 'invalidInput',
 }
 
 /**
@@ -124,6 +128,8 @@ function VaultPage(props) {
   const [busy, setBusy] = React.useState(null)
   const [actionError, setActionError] = React.useState(null)
   const [confirmingId, setConfirmingId] = React.useState(null)
+  const [allowlistEditId, setAllowlistEditId] = React.useState(null)
+  const [allowlistDraft, setAllowlistDraft] = React.useState('')
   const [toast, setToast] = React.useState(null)
 
   const call = React.useCallback(async () => {
@@ -205,6 +211,12 @@ function VaultPage(props) {
   }
 
   const onAdd = async () => {
+    // Validate locally first: an empty form is a UI state, not a Host failure,
+    // and letting it through only produced an unlocalized English error.
+    if (entryLabel.trim() === '' || entrySecret.trim() === '') {
+      setActionError(new Error(t('vaultEntryRequired')))
+      return
+    }
     setBusy('add')
     setActionError(null)
     try {
@@ -227,6 +239,21 @@ function VaultPage(props) {
     }
   }
 
+  const onSaveAllowlist = async (id) => {
+    const hosts = allowlistDraft
+      .split(',')
+      .map((host) => host.trim())
+      .filter((host) => host !== '')
+    await run(
+      `allowlist:${id}`,
+      async () => {
+        await callRemote(remote, ready, 'vaultSetAllowlist', [{ id, hosts }], t)
+        setAllowlistEditId(null)
+      },
+      'vaultAllowlistSaved',
+    )
+  }
+
   const status = data === undefined ? null : data.status
   const entries = data === undefined ? [] : data.list.items
 
@@ -241,7 +268,43 @@ function VaultPage(props) {
       key: 'allowlist',
       label: t('vaultColAllowlist'),
       render: (row) =>
-        row.allowlist.length === 0 ? t('vaultAllowlistEmpty') : row.allowlist.join(', '),
+        allowlistEditId === row.id
+          ? h(
+              'div',
+              { style: styles.toolbar },
+              h(TextInput, {
+                value: allowlistDraft,
+                placeholder: t('vaultAllowlistPlaceholder'),
+                onChange: setAllowlistDraft,
+              }),
+              h(SmallButton, {
+                label: busy === `allowlist:${row.id}` ? t('saving') : t('save'),
+                disabled: busy !== null,
+                onClick: () => onSaveAllowlist(row.id),
+              }),
+              h(SmallButton, {
+                label: t('cancel'),
+                disabled: busy !== null,
+                onClick: () => setAllowlistEditId(null),
+              }),
+            )
+          : h(
+              'div',
+              { style: styles.toolbar },
+              h(
+                'span',
+                null,
+                row.allowlist.length === 0 ? t('vaultAllowlistEmpty') : row.allowlist.join(', '),
+              ),
+              h(SmallButton, {
+                label: t('vaultAllowlistEdit'),
+                disabled: busy !== null,
+                onClick: () => {
+                  setAllowlistDraft(row.allowlist.join(', '))
+                  setAllowlistEditId(row.id)
+                },
+              }),
+            ),
     },
     { key: 'uses', label: t('vaultColUses'), render: (row) => formatCount(row.uses) },
     {
@@ -316,6 +379,14 @@ function VaultPage(props) {
   let body
   if (status !== null && status.enabled === false) {
     body = h('div', { style: styles.notice }, t('vaultDisabledHint'))
+  } else if (status !== null && status.lostKeyfile === true) {
+    // A missing key file over existing ciphertext is not a first run: showing
+    // the Create form here could permanently destroy the stored secrets.
+    body = h(
+      Section,
+      { title: t('vaultLostKeyfileTitle'), hint: t('vaultLostKeyfileHint') },
+      h('div', { style: styles.warning }, t('vaultLostKeyfileBody')),
+    )
   } else if (status !== null && status.initialized !== true) {
     body = h(
       Section,

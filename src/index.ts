@@ -1145,7 +1145,7 @@ export interface ApplyDeps {
   vaultRuntime?: VaultRuntime
   /** Fetch implementation for `vault_use`; tests inject a fake. */
   vaultFetchImpl?: typeof fetch
-  /** Test-only scrypt cost override for `vault_export`/`vault_import`. */
+  /** Test-only scrypt cost override for keyguard init/unlock and vault export/import. */
   vaultScrypt?: Pick<ScryptParams, 'N' | 'r' | 'p'>
   /**
    * Timer primitives for the dream scheduler. Production resolves the host
@@ -1194,6 +1194,9 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       keyguardVault = createVault(dataDir, vaultConfig, {
         // Keyfile loss must never silently re-initialize a vault that holds data.
         hasEntries: () => countVaultEntries(db) > 0,
+        // The production cost is N=2^17; the test seam keeps the real keyguard
+        // path cheap to exercise end to end.
+        ...(deps.vaultScrypt === undefined ? {} : { scrypt: deps.vaultScrypt }),
         logger: {
           warn(message: string) {
             warnExtraction(ctx, message)

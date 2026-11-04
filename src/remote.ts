@@ -46,6 +46,7 @@ import {
   findByFingerprint,
   getVaultEntry,
   listVaultEntries,
+  setVaultAllowlist,
   touchVaultEntry,
   updateVaultEntry,
 } from './store/vault.ts'
@@ -101,6 +102,18 @@ export interface VaultStatusView {
     effective: string
     message: string
   }
+}
+
+/**
+ * Vault state plus the store-derived facts the Vault page needs.
+ *
+ * `lostKeyfile` is the dangerous ambiguous state: the key file is absent while
+ * ciphertext rows still exist, so initializing would make every stored secret
+ * undecryptable. The page shows a warning instead of the Create form.
+ */
+export interface VaultStateView extends VaultStatusView {
+  entryCount: number
+  lostKeyfile: boolean
 }
 
 /** One sealed vault blob, structurally equal to the store's ciphertext columns. */
@@ -237,6 +250,33 @@ export interface DreamRunView {
   errors: string | null
 }
 
+/** Stable health-alert codes; the client owns the localized copy. */
+export type MemoryHealthAlertCode =
+  | 'vault-degraded'
+  | 'vault-lost-keyfile'
+  | 'embedding-not-configured'
+  | 'rerank-not-configured'
+  | 'extraction-not-configured'
+  | 'dream-last-failed'
+  | 'db-too-large'
+  | 'wal-too-large'
+
+/** One warning derived from the current store or configuration. */
+export interface MemoryHealthAlert {
+  code: MemoryHealthAlertCode
+  severity: 'warn' | 'error'
+  /** Machine-readable extra (an entry count or a byte size), never UI copy. */
+  detail?: string
+}
+
+/** One recent hit joined with the active memory it belongs to. */
+export interface MemoryHealthHit {
+  id: string
+  l0: string
+  at: number
+  kind: string
+}
+
 /** Store, vault and provider health summary. */
 export interface MemoryHealthView {
   dbBytes: number
@@ -247,7 +287,7 @@ export interface MemoryHealthView {
     byStatus: Record<string, number>
     projectIndex: number
   }
-  vault: VaultStatusView & { entryCount: number }
+  vault: VaultStateView
   dream: {
     lastRun: { at: number; trigger: string; ok: boolean; durationMs: number | null } | null
   }
@@ -256,6 +296,8 @@ export interface MemoryHealthView {
     rerank: { configured: boolean }
     extraction: { configured: boolean }
   }
+  alerts: MemoryHealthAlert[]
+  recentHits: MemoryHealthHit[]
 }
 
 /**
@@ -474,6 +516,21 @@ const MAX_RUN_TEXT_CHARS = 300
 /** Most warning strings returned from one stored dream report. */
 const MAX_RUN_WARNINGS = 5
 
+/** Most hosts one user-authorized allowlist may carry. */
+const MAX_ALLOWLIST_HOSTS = 20
+
+/** Newest hits shown by the health summary. */
+const HEALTH_RECENT_HITS = 10
+
+/** Database size above which `health` reports a warning (200 MiB). */
+const HEALTH_DB_WARN_BYTES = 200 * 1024 * 1024
+
+/** WAL size above which `health` reports a warning (64 MiB). */
+const HEALTH_WAL_WARN_BYTES = 64 * 1024 * 1024
+
+/** Keys a sanitized audit detail must never copy (prototype pollution). */
+const FORBIDDEN_DETAIL_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
+
 /** Tier transitions `tierBoard.recentChanges` reads from the audit trail. */
 const TIER_CHANGE_ACTIONS = [
   'promote',
@@ -506,6 +563,7 @@ export const REMOTE_METHOD_NAMES = [
   'vaultList',
   'vaultAdd',
   'vaultRotate',
+  'vaultSetAllowlist',
   'vaultRemove',
   'vaultAudit',
   'dreamRun',
@@ -643,6 +701,44 @@ function requiredPassphrase(value: unknown): string {
   return value
 }
 
+/**
+ * Canonicalize a user-authorized vault host allowlist.
+ *
+ * R17b: only the user reaches this path (`vaultSetAllowlist` is a Remote
+ * method, never a model tool). Each entry is parsed as an HTTPS authority so
+ * `Example.COM:443`, `example.com/path` and `example.com` collapse to the same
+ * lowercase `host` (with an explicit port preserved), blanks are dropped and
+ * duplicates are collapsed. The normalized list is capped so one call cannot
+ * write an unbounded JSON column.
+ *
+ * @param value Raw `hosts` field.
+ * @returns Trimmed, lowercase, deduplicated hosts in input order.
+ */
+function allowlistHosts(value: unknown): string[] {
+  if (!Array.isArray(value)) throw invalidInput('hosts', 'must be a list of strings')
+  const hosts: string[] = []
+  const seen = new Set<string>()
+  for (const entry of value) {
+    if (typeof entry !== 'string') throw invalidInput('hosts', 'must be a list of strings')
+    const raw = entry.trim()
+    if (raw === '') continue
+    let host: string
+    try {
+      host = new URL(`https://${raw}`).host.toLowerCase()
+    } catch {
+      throw invalidInput('hosts', 'must contain valid host names')
+    }
+    if (host === '') throw invalidInput('hosts', 'must contain valid host names')
+    if (seen.has(host)) continue
+    seen.add(host)
+    hosts.push(host)
+  }
+  if (hosts.length > MAX_ALLOWLIST_HOSTS) {
+    throw invalidInput('hosts', `must contain at most ${MAX_ALLOWLIST_HOSTS} hosts`)
+  }
+  return hosts
+}
+
 /** Build the audit-safe label of one vault entry. */
 function auditLabel(label: string): string {
   const cleaned = redactSecrets(label.replace(/[\u0000-\u001f\u007f]/g, ' ')).trim()
@@ -720,10 +816,13 @@ function sanitizeDetail(value: unknown, depth = 0): unknown {
     return value.slice(0, 20).map((entry) => sanitizeDetail(entry, depth + 1))
   }
   if (typeof value === 'object') {
-    const result: Record<string, unknown> = {}
+    // A null prototype plus a reserved-key denylist: a hand-edited audit row
+    // must never turn into a prototype-pollution gadget on the client.
+    const result: Record<string, unknown> = Object.create(null) as Record<string, unknown>
     let kept = 0
     for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
       if (kept >= 20) break
+      if (FORBIDDEN_DETAIL_KEYS.has(key)) continue
       result[key.slice(0, 64)] = sanitizeDetail(entry, depth + 1)
       kept += 1
     }
@@ -1556,11 +1655,39 @@ export class MemoryRemote extends TypertRemoteService {
 
   /** Public vault state, falling back to the injected probe. */
   private sessionStatus(): VaultStatusView {
-    if (this.deps.vaultSession !== undefined) return this.deps.vaultSession.status()
     try {
+      if (this.deps.vaultSession !== undefined) return this.deps.vaultSession.status()
       return this.deps.vaultStatus()
     } catch {
+      // A status read is observability, not a mutation: an unavailable probe
+      // must not take the whole page down.
       return { enabled: false, initialized: false, unlocked: false }
+    }
+  }
+
+  /** Vault entries in the store, or `null` when the count cannot be read. */
+  private vaultEntryCount(): number | null {
+    try {
+      return countVaultEntries(this.deps.db)
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Vault session state plus the store-derived facts the Vault page needs.
+   *
+   * An unreadable entry count is treated as "may hold entries": the caller must
+   * never offer initialization (and the page must never show the Create form)
+   * when the absence of ciphertext rows cannot be proven.
+   */
+  private vaultState(): VaultStateView {
+    const status = this.sessionStatus()
+    const count = this.vaultEntryCount()
+    return {
+      ...status,
+      entryCount: count ?? 0,
+      lostKeyfile: status.initialized !== true && (count === null || count > 0),
     }
   }
 
@@ -1760,20 +1887,16 @@ export class MemoryRemote extends TypertRemoteService {
   }
 
   /**
-   * Public vault state plus the entry count (no key material, no secret).
+   * Public vault state plus the entry count and the lost-keyfile flag (no key
+   * material, no secret).
    *
    * @param signal Caller cancellation.
-   * @returns Enabled/initialized/unlocked flags, protector kind and entry count.
+   * @returns Status flags, protector kind, entry count and whether the key file
+   * is missing while entries still exist.
    */
-  async vaultStatus(signal?: AbortSignal): Promise<VaultStatusView & { entryCount: number }> {
+  async vaultStatus(signal?: AbortSignal): Promise<VaultStateView> {
     throwIfAborted(signal)
-    let entryCount = 0
-    try {
-      entryCount = countVaultEntries(this.deps.db)
-    } catch {
-      entryCount = 0
-    }
-    return { ...this.sessionStatus(), entryCount }
+    return this.vaultState()
   }
 
   /**
@@ -1804,18 +1927,14 @@ export class MemoryRemote extends TypertRemoteService {
     }
     const firstRun = before.initialized !== true
     if (firstRun) {
-      let entries = 0
-      try {
-        entries = countVaultEntries(this.deps.db)
-      } catch {
-        entries = 0
-      }
-      if (entries > 0) {
-        // The key file is gone but the ciphertext rows are not: initializing
-        // would make every stored secret undecryptable.
+      const entries = this.vaultEntryCount()
+      // Fail closed: a count failure is indistinguishable from "the key file is
+      // gone and ciphertext rows remain", and initializing in that state would
+      // permanently make every stored secret undecryptable.
+      if (entries === null || entries > 0) {
         const failure = new RemoteError(
           'vault-not-initialized',
-          'the vault key file is missing but the vault still holds entries; restore the key file',
+          'the vault key file is missing but the vault may still hold entries; restore the key file',
           {},
         )
         this.audit({
@@ -1927,45 +2046,49 @@ export class MemoryRemote extends TypertRemoteService {
     } catch (error) {
       throw vaultFailure(error)
     }
-    if (fingerprint !== null) {
-      const existing = findByFingerprint(db, fingerprint)
-      if (existing !== null) {
-        touchVaultEntry(db, existing.id, at)
+    // The row and its audit entry commit together: a crash between them must
+    // not leave a stored secret with no trail (or an audit row with no row).
+    try {
+      return this.inTransaction(() => {
+        if (fingerprint !== null) {
+          const existing = findByFingerprint(db, fingerprint)
+          if (existing !== null) {
+            touchVaultEntry(db, existing.id, at)
+            this.audit({
+              actor: 'ui',
+              action: 'vault_add',
+              memoryId: existing.id,
+              detail: { id: existing.id, label, deduplicated: true },
+            })
+            return { ok: true, id: existing.id, placeholder: makePlaceholder(existing.id) }
+          }
+        }
+        const id = newVaultId()
+        const blob = session.sealEntry(secret, vaultEntryAad(id))
+        addVaultEntry(db, {
+          id,
+          name: label,
+          ciphertext: blob.ciphertext,
+          nonce: blob.nonce,
+          tag: blob.tag,
+          allowlist: [],
+          auto: false,
+          fingerprint,
+          meta: { source: 'ui' },
+          createdAt: at,
+          updatedAt: at,
+        })
         this.audit({
           actor: 'ui',
           action: 'vault_add',
-          memoryId: existing.id,
-          detail: { id: existing.id, label, deduplicated: true },
+          memoryId: id,
+          detail: { id, label, deduplicated: false },
         })
-        return { ok: true, id: existing.id, placeholder: makePlaceholder(existing.id) }
-      }
-    }
-    const id = newVaultId()
-    try {
-      const blob = session.sealEntry(secret, vaultEntryAad(id))
-      addVaultEntry(db, {
-        id,
-        name: label,
-        ciphertext: blob.ciphertext,
-        nonce: blob.nonce,
-        tag: blob.tag,
-        allowlist: [],
-        auto: false,
-        fingerprint,
-        meta: { source: 'ui' },
-        createdAt: at,
-        updatedAt: at,
+        return { ok: true, id, placeholder: makePlaceholder(id) }
       })
     } catch (error) {
       throw vaultFailure(error)
     }
-    this.audit({
-      actor: 'ui',
-      action: 'vault_add',
-      memoryId: id,
-      detail: { id, label, deduplicated: false },
-    })
-    return { ok: true, id, placeholder: makePlaceholder(id) }
   }
 
   /**
@@ -2001,6 +2124,50 @@ export class MemoryRemote extends TypertRemoteService {
     }
     this.audit({ actor: 'ui', action: 'vault_rotate', memoryId: id, detail: { id } })
     return { ok: true, id }
+  }
+
+  /**
+   * Replace the host allowlist of one entry as the user (R17b).
+   *
+   * This is a user-authorized Remote action, never a model tool: a
+   * model-created entry starts with `[]`, which refuses every host until the
+   * user fills the list from this page. Hosts are parsed as HTTPS authorities,
+   * lowercased, deduplicated and capped at {@link MAX_ALLOWLIST_HOSTS}; an
+   * invalid list is a validation failure rather than a silent truncation. The
+   * old and new counts are audited (never the values' secrets, which they are
+   * not). Editing metadata does not require an unlocked vault.
+   *
+   * @param input `{ id, hosts }`.
+   * @param signal Caller cancellation.
+   * @returns `{ ok, id, allowlist }` with the normalized host list.
+   */
+  async vaultSetAllowlist(
+    input: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; id: string; allowlist: string[] }> {
+    throwIfAborted(signal)
+    if (!this.sessionStatus().enabled) {
+      throw new RemoteError('vault-disabled', 'the vault is disabled in the plugin configuration', {})
+    }
+    const record = recordOf(input, 'input')
+    const id = requiredId(record.id)
+    const hosts = allowlistHosts(record.hosts)
+    return this.inTransaction(() => {
+      const row = getVaultEntry(this.deps.db, id)
+      if (row === null) {
+        throw new RemoteError('vault-not-found', `vault entry ${id} does not exist`, {})
+      }
+      if (!setVaultAllowlist(this.deps.db, id, hosts)) {
+        throw new RemoteError('vault-not-found', `vault entry ${id} does not exist`, {})
+      }
+      this.audit({
+        actor: 'ui',
+        action: 'vault_allowlist',
+        memoryId: id,
+        detail: { id, before: row.allowlist.length, after: hosts.length },
+      })
+      return { ok: true, id, allowlist: hosts }
+    })
   }
 
   /**
@@ -2058,6 +2225,10 @@ export class MemoryRemote extends TypertRemoteService {
    *
    * Failures are reported in-band (`busy`, `error`) because a busy scheduler or
    * a disabled schedule is a normal UI state, not an exceptional one.
+   *
+   * `trigger` is audit metadata only: it labels the `dream.run` audit row and
+   * never changes what the run does (the scheduler's own schedule decides the
+   * real trigger). Callers may pass `manual`, `daily` or `idle`.
    *
    * @param input `{ trigger? }`; the trigger labels the audit row.
    * @param signal Caller cancellation.
@@ -2130,8 +2301,14 @@ export class MemoryRemote extends TypertRemoteService {
   /**
    * Store, vault and provider health summary for the dream/health page.
    *
+   * Besides sizes and counts, the response carries the derived warning list
+   * (vault degradation/lost key file, unconfigured providers, last failed dream,
+   * oversized database/WAL) and the newest hits on active memories. Neither
+   * list contains memory body text or any vault secret.
+   *
    * @param signal Caller cancellation.
-   * @returns Sizes, counts, vault state, last run and provider configuration.
+   * @returns Sizes, counts, vault state, last run, provider configuration,
+   * alerts and recent hits.
    */
   async health(signal?: AbortSignal): Promise<MemoryHealthView> {
     throwIfAborted(signal)
@@ -2158,23 +2335,20 @@ export class MemoryRemote extends TypertRemoteService {
     } catch {
       walBytes = 0
     }
-    let entryCount = 0
-    try {
-      entryCount = countVaultEntries(db)
-    } catch {
-      entryCount = 0
-    }
+    const vault = this.vaultState()
     const dreamRow = db
       .prepare(
         'SELECT started_at, finished_at, trigger, errors FROM dream_runs ORDER BY id DESC LIMIT 1',
       )
       .get() as Record<string, unknown> | undefined
     let lastRun: MemoryHealthView['dream']['lastRun'] = null
+    let lastRunFailed = false
     if (dreamRow !== undefined) {
       const startedAt = nullableNumber(dreamRow.started_at)
       const finishedAt = nullableNumber(dreamRow.finished_at)
       const errors = dreamRow.errors
       const ok = finishedAt !== null && (errors === null || errors === undefined)
+      lastRunFailed = finishedAt !== null && !ok
       lastRun = {
         at: startedAt ?? 0,
         trigger: String(dreamRow.trigger ?? ''),
@@ -2183,6 +2357,64 @@ export class MemoryRemote extends TypertRemoteService {
           startedAt !== null && finishedAt !== null ? Math.max(0, finishedAt - startedAt) : null,
       }
     }
+    const providers: MemoryHealthView['providers'] = {
+      embedding: {
+        configured:
+          config.embedding.enabled === true &&
+          config.embedding.baseURL.trim() !== '' &&
+          config.embedding.model.trim() !== '',
+      },
+      rerank: {
+        configured:
+          config.rerank.enabled === true &&
+          config.rerank.baseURL.trim() !== '' &&
+          (config.rerank.protocol === 'tei' || config.rerank.model.trim() !== ''),
+      },
+      extraction: {
+        configured:
+          config.extraction.enabled === true &&
+          (config.extraction.model.trim() === 'session' ||
+            (config.extraction.provider.trim() !== '' &&
+              config.extraction.model.trim() !== '')),
+      },
+    }
+    const alerts: MemoryHealthAlert[] = []
+    if (vault.degradation !== undefined) {
+      alerts.push({ code: 'vault-degraded', severity: 'warn' })
+    }
+    if (vault.lostKeyfile) {
+      alerts.push({
+        code: 'vault-lost-keyfile',
+        severity: 'error',
+        detail: String(vault.entryCount),
+      })
+    }
+    if (!providers.embedding.configured) {
+      alerts.push({ code: 'embedding-not-configured', severity: 'warn' })
+    }
+    if (!providers.rerank.configured) {
+      alerts.push({ code: 'rerank-not-configured', severity: 'warn' })
+    }
+    if (!providers.extraction.configured) {
+      alerts.push({ code: 'extraction-not-configured', severity: 'warn' })
+    }
+    if (lastRunFailed) alerts.push({ code: 'dream-last-failed', severity: 'warn' })
+    if (dbBytes > HEALTH_DB_WARN_BYTES) {
+      alerts.push({ code: 'db-too-large', severity: 'warn', detail: String(dbBytes) })
+    }
+    if (walBytes > HEALTH_WAL_WARN_BYTES) {
+      alerts.push({ code: 'wal-too-large', severity: 'warn', detail: String(walBytes) })
+    }
+    const recentHits = db
+      .prepare(
+        `SELECT h.memory_id AS id, m.l0 AS l0, h.at AS at, h.kind AS kind
+           FROM memory_hits h
+           JOIN memories m ON m.id = h.memory_id
+          WHERE m.status = 'active'
+          ORDER BY h.at DESC, h.id DESC
+          LIMIT ?`,
+      )
+      .all(HEALTH_RECENT_HITS) as Array<Record<string, unknown>>
     return {
       dbBytes,
       walBytes,
@@ -2192,29 +2424,16 @@ export class MemoryRemote extends TypertRemoteService {
         byStatus,
         projectIndex: count("SELECT COUNT(*) AS total FROM memories WHERE kind = 'project_index'"),
       },
-      vault: { ...this.sessionStatus(), entryCount },
+      vault,
       dream: { lastRun },
-      providers: {
-        embedding: {
-          configured:
-            config.embedding.enabled === true &&
-            config.embedding.baseURL.trim() !== '' &&
-            config.embedding.model.trim() !== '',
-        },
-        rerank: {
-          configured:
-            config.rerank.enabled === true &&
-            config.rerank.baseURL.trim() !== '' &&
-            (config.rerank.protocol === 'tei' || config.rerank.model.trim() !== ''),
-        },
-        extraction: {
-          configured:
-            config.extraction.enabled === true &&
-            (config.extraction.model.trim() === 'session' ||
-              (config.extraction.provider.trim() !== '' &&
-                config.extraction.model.trim() !== '')),
-        },
-      },
+      providers,
+      alerts,
+      recentHits: recentHits.map((row) => ({
+        id: String(row.id ?? ''),
+        l0: String(row.l0 ?? ''),
+        at: finiteNumber(row.at, 0),
+        kind: String(row.kind ?? ''),
+      })),
     }
   }
 }
@@ -2284,16 +2503,16 @@ function dreamTrigger(value: unknown): 'manual' | 'daily' | 'idle' {
 function boundedDreamStats(stats: DreamStats): DreamStats {
   const bounded: DreamStats = {
     ...stats,
-    warnings: stats.warnings.map((warning) => runText(warning) ?? '').filter((line) => line !== ''),
+    // Count-bounded as well as text-bounded: a report with thousands of warning
+    // strings must not travel over the wire.
+    warnings: runTextList(stats.warnings),
   }
   const semantic = stats.semantic
   if (semantic !== undefined) {
     bounded.semantic = {
       ...semantic,
-      warnings: semantic.warnings
-        .map((warning) => runText(warning) ?? '')
-        .filter((line) => line !== ''),
-      errors: semantic.errors.map((error) => runText(error) ?? '').filter((line) => line !== ''),
+      warnings: runTextList(semantic.warnings),
+      errors: runTextList(semantic.errors),
     }
   }
   return bounded

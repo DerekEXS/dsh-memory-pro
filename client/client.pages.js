@@ -318,7 +318,6 @@ window.__ModuleLoader__.load({
             cursor: 'pointer',
             fontFamily: 'inherit',
           },
-          mono: { fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace', fontSize: 11.5 },
           toast: {
             position: 'fixed',
             left: '50%',
@@ -1399,6 +1398,8 @@ window.__ModuleLoader__.load({
           const [notice, setNotice] = React.useState(null)
           const [confirming, setConfirming] = React.useState(false)
           const [deleting, setDeleting] = React.useState(false)
+          const [confirmingRestore, setConfirmingRestore] = React.useState(false)
+          const [restoring, setRestoring] = React.useState(false)
 
           React.useEffect(() => {
             if (data === undefined) return
@@ -1466,6 +1467,26 @@ window.__ModuleLoader__.load({
               setDeleting(false)
             }
           }
+          /**
+           * Restore an archived memory through `pin`, which is the Host's only manual
+           * unarchive path: it sets `status = 'active'`, tier L1 and the pin flag.
+           */
+          const onRestore = async () => {
+            setRestoring(true)
+            setFailure(null)
+            setNotice(null)
+            try {
+              await callRemote(remote, ready, 'pin', [{ id, pinned: true }], t)
+              setNotice(t('memoryRestored'))
+              setConfirmingRestore(false)
+              reload()
+              props.onChanged()
+            } catch (restoreFailure) {
+              setFailure(restoreFailure)
+            } finally {
+              setRestoring(false)
+            }
+          }
           const patch = (field, value) => setDraft(Object.assign({}, draft, { [field]: value }))
 
           const footer = h(
@@ -1482,12 +1503,30 @@ window.__ModuleLoader__.load({
             confirming
               ? h(Button, { label: t('cancel'), disabled: deleting, onClick: () => setConfirming(false) })
               : null,
-            !confirming && editing
+            confirmingRestore
+              ? h(Button, {
+                  label: restoring ? t('restoring') : t('confirmRestore'),
+                  variant: 'primary',
+                  disabled: restoring,
+                  onClick: onRestore,
+                })
+              : null,
+            confirmingRestore
+              ? h(Button, {
+                  label: t('cancel'),
+                  disabled: restoring,
+                  onClick: () => setConfirmingRestore(false),
+                })
+              : null,
+            !confirming && !confirmingRestore && editing
               ? h(Button, { label: saving ? t('saving') : t('save'), variant: 'primary', disabled: saving, onClick: onSave })
               : null,
-            !confirming && editing ? h(Button, { label: t('cancel'), disabled: saving, onClick: cancelEdit }) : null,
-            !confirming && !editing ? h(Button, { label: t('edit'), variant: 'primary', onClick: startEdit }) : null,
-            !confirming && !editing
+            !confirming && !confirmingRestore && editing ? h(Button, { label: t('cancel'), disabled: saving, onClick: cancelEdit }) : null,
+            !confirming && !confirmingRestore && !editing ? h(Button, { label: t('edit'), variant: 'primary', onClick: startEdit }) : null,
+            !confirming && !confirmingRestore && !editing && data !== undefined && data.status === 'archived'
+              ? h(Button, { label: t('restore'), onClick: () => setConfirmingRestore(true) })
+              : null,
+            !confirming && !confirmingRestore && !editing
               ? h(Button, { label: t('delete'), variant: 'danger', onClick: () => setConfirming(true) })
               : null,
             h(Button, { label: t('close'), onClick: props.onClose }),
@@ -1605,6 +1644,9 @@ window.__ModuleLoader__.load({
             },
             confirming
               ? h('div', { style: styles.warning }, t('confirmDeleteHint'))
+              : null,
+            confirmingRestore
+              ? h('div', { style: styles.warning }, t('confirmRestoreHint'))
               : null,
             failure === null ? null : h(ErrorBox, { t, error: failure }),
             notice === null ? null : h('div', { style: styles.notice }, notice),
@@ -1977,6 +2019,7 @@ window.__ModuleLoader__.load({
           forget: 'tierReasonForget',
           pin: 'tierReasonPin',
           unpin: 'tierReasonUnpin',
+          manual: 'tierReasonManual',
         }
 
         /**
@@ -2138,7 +2181,10 @@ window.__ModuleLoader__.load({
             {
               key: 'change',
               label: t('colChange'),
-              render: (row) => (row.from === row.to ? `L${row.from}` : `L${row.from} → L${row.to}`),
+              render: (row) =>
+                row.from === row.to
+                  ? tierLabel(t, row.from)
+                  : `${tierLabel(t, row.from)} → ${tierLabel(t, row.to)}`,
             },
             {
               key: 'reason',
@@ -2237,7 +2283,7 @@ window.__ModuleLoader__.load({
           )
         }
 
-        module.exports = { TiersPage, reasonKey }
+        module.exports = { TiersPage, reasonKey, tierLabel }
       })(module, module.exports, localRequire)
       return module.exports
     })()
@@ -2294,6 +2340,10 @@ window.__ModuleLoader__.load({
           'vault-protector-failed': 'vaultErrorProtectorFailed',
           'vault-locked': 'vaultErrorLocked',
           'vault-not-found': 'vaultErrorNotFound',
+          // Generic Host validation failure (empty input, a bad allowlist, …); the raw
+          // English Host message is replaced by localized copy while the code stays on
+          // the error for support.
+          'memory/invalid-input': 'invalidInput',
         }
 
         /**
@@ -2376,6 +2426,8 @@ window.__ModuleLoader__.load({
           const [busy, setBusy] = React.useState(null)
           const [actionError, setActionError] = React.useState(null)
           const [confirmingId, setConfirmingId] = React.useState(null)
+          const [allowlistEditId, setAllowlistEditId] = React.useState(null)
+          const [allowlistDraft, setAllowlistDraft] = React.useState('')
           const [toast, setToast] = React.useState(null)
 
           const call = React.useCallback(async () => {
@@ -2457,6 +2509,12 @@ window.__ModuleLoader__.load({
           }
 
           const onAdd = async () => {
+            // Validate locally first: an empty form is a UI state, not a Host failure,
+            // and letting it through only produced an unlocalized English error.
+            if (entryLabel.trim() === '' || entrySecret.trim() === '') {
+              setActionError(new Error(t('vaultEntryRequired')))
+              return
+            }
             setBusy('add')
             setActionError(null)
             try {
@@ -2479,6 +2537,21 @@ window.__ModuleLoader__.load({
             }
           }
 
+          const onSaveAllowlist = async (id) => {
+            const hosts = allowlistDraft
+              .split(',')
+              .map((host) => host.trim())
+              .filter((host) => host !== '')
+            await run(
+              `allowlist:${id}`,
+              async () => {
+                await callRemote(remote, ready, 'vaultSetAllowlist', [{ id, hosts }], t)
+                setAllowlistEditId(null)
+              },
+              'vaultAllowlistSaved',
+            )
+          }
+
           const status = data === undefined ? null : data.status
           const entries = data === undefined ? [] : data.list.items
 
@@ -2493,7 +2566,43 @@ window.__ModuleLoader__.load({
               key: 'allowlist',
               label: t('vaultColAllowlist'),
               render: (row) =>
-                row.allowlist.length === 0 ? t('vaultAllowlistEmpty') : row.allowlist.join(', '),
+                allowlistEditId === row.id
+                  ? h(
+                      'div',
+                      { style: styles.toolbar },
+                      h(TextInput, {
+                        value: allowlistDraft,
+                        placeholder: t('vaultAllowlistPlaceholder'),
+                        onChange: setAllowlistDraft,
+                      }),
+                      h(SmallButton, {
+                        label: busy === `allowlist:${row.id}` ? t('saving') : t('save'),
+                        disabled: busy !== null,
+                        onClick: () => onSaveAllowlist(row.id),
+                      }),
+                      h(SmallButton, {
+                        label: t('cancel'),
+                        disabled: busy !== null,
+                        onClick: () => setAllowlistEditId(null),
+                      }),
+                    )
+                  : h(
+                      'div',
+                      { style: styles.toolbar },
+                      h(
+                        'span',
+                        null,
+                        row.allowlist.length === 0 ? t('vaultAllowlistEmpty') : row.allowlist.join(', '),
+                      ),
+                      h(SmallButton, {
+                        label: t('vaultAllowlistEdit'),
+                        disabled: busy !== null,
+                        onClick: () => {
+                          setAllowlistDraft(row.allowlist.join(', '))
+                          setAllowlistEditId(row.id)
+                        },
+                      }),
+                    ),
             },
             { key: 'uses', label: t('vaultColUses'), render: (row) => formatCount(row.uses) },
             {
@@ -2568,6 +2677,14 @@ window.__ModuleLoader__.load({
           let body
           if (status !== null && status.enabled === false) {
             body = h('div', { style: styles.notice }, t('vaultDisabledHint'))
+          } else if (status !== null && status.lostKeyfile === true) {
+            // A missing key file over existing ciphertext is not a first run: showing
+            // the Create form here could permanently destroy the stored secrets.
+            body = h(
+              Section,
+              { title: t('vaultLostKeyfileTitle'), hint: t('vaultLostKeyfileHint') },
+              h('div', { style: styles.warning }, t('vaultLostKeyfileBody')),
+            )
           } else if (status !== null && status.initialized !== true) {
             body = h(
               Section,
@@ -2777,6 +2894,51 @@ window.__ModuleLoader__.load({
           idle: 'dreamTriggerIdle',
         }
 
+        /** Locale key of each hit kind. */
+        const HIT_LABEL = { inject: 'hitInject', tool: 'hitTool', manual: 'hitManual' }
+
+        /** Locale key of each stable health-alert code. */
+        const ALERT_LABEL = {
+          'vault-degraded': 'alertVaultDegraded',
+          'vault-lost-keyfile': 'alertVaultLostKeyfile',
+          'embedding-not-configured': 'alertEmbeddingNotConfigured',
+          'rerank-not-configured': 'alertRerankNotConfigured',
+          'extraction-not-configured': 'alertExtractionNotConfigured',
+          'dream-last-failed': 'alertDreamLastFailed',
+          'db-too-large': 'alertDbTooLarge',
+          'wal-too-large': 'alertWalTooLarge',
+        }
+
+        /**
+         * Locale key of one health-alert code, or `null` for an unknown code.
+         *
+         * @param {string} code Host alert code.
+         * @returns {string|null} A `memory.*` locale key.
+         */
+        function alertKey(code) {
+          return Object.prototype.hasOwnProperty.call(ALERT_LABEL, code)
+            ? ALERT_LABEL[code]
+            : null
+        }
+
+        /** Localized hit-kind label with a raw fallback. */
+        function hitLabel(t, kind) {
+          const key = HIT_LABEL[kind]
+          return key === undefined ? kind : t(key)
+        }
+
+        /** Localized detail suffix of one alert (`detail` is data, not UI copy). */
+        function alertDetail(t, alert) {
+          if (typeof alert.detail !== 'string' || alert.detail === '') return ''
+          if (alert.code === 'db-too-large' || alert.code === 'wal-too-large') {
+            return ` · ${formatBytes(Number(alert.detail))}`
+          }
+          if (alert.code === 'vault-lost-keyfile') {
+            return ` · ${t('vaultEntryCount')}: ${formatCount(Number(alert.detail))}`
+          }
+          return ` · ${alert.detail}`
+        }
+
         /** Format a byte count with binary units; unknown values read as an em dash. */
         function formatBytes(value) {
           if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '—'
@@ -2911,6 +3073,15 @@ window.__ModuleLoader__.load({
           ]
 
           const healthView = health.data
+          const alerts =
+            healthView === undefined || !Array.isArray(healthView.alerts) ? [] : healthView.alerts
+          const recentHits =
+            healthView === undefined || !Array.isArray(healthView.recentHits) ? [] : healthView.recentHits
+          const recentHitColumns = [
+            { key: 'at', label: t('colTime'), render: (row) => formatTime(row.at, t('none')) },
+            { key: 'l0', label: t('colMemory'), render: (row) => row.l0 || t('none') },
+            { key: 'kind', label: t('colKind'), render: (row) => hitLabel(t, row.kind) },
+          ]
           const healthEntries =
             healthView === undefined
               ? []
@@ -3006,9 +3177,44 @@ window.__ModuleLoader__.load({
               : health.loading || healthView === undefined
                 ? h(Loading, { t })
                 : h(
-                    Section,
-                    { title: t('healthTitle'), hint: t('healthHint') },
-                    h('div', { style: styles.grid }, h(KeyValues, { entries: healthEntries })),
+                    React.Fragment,
+                    null,
+                    h(
+                      Section,
+                      { title: t('healthTitle'), hint: t('healthHint') },
+                      h('div', { style: styles.grid }, h(KeyValues, { entries: healthEntries })),
+                    ),
+                    h(
+                      Section,
+                      { title: t('healthAlertsTitle'), hint: t('healthAlertsHint') },
+                      alerts.length === 0
+                        ? h('p', { style: styles.hint }, t('noHealthAlerts'))
+                        : h(
+                            'div',
+                            { style: styles.scrollList },
+                            alerts.map((alert, index) => {
+                              const key = alertKey(alert.code)
+                              return h(
+                                'div',
+                                {
+                                  key: `${alert.code}:${index}`,
+                                  style: alert.severity === 'error' ? styles.error : styles.warning,
+                                },
+                                `${key === null ? alert.code : t(key)}${alertDetail(t, alert)}`,
+                              )
+                            }),
+                          ),
+                    ),
+                    h(
+                      Section,
+                      { title: t('healthRecentHitsTitle'), hint: t('healthRecentHitsHint') },
+                      h(DataTable, {
+                        columns: recentHitColumns,
+                        rows: recentHits,
+                        rowKey: (row) => `${row.at}-${row.id}-${row.kind}`,
+                        emptyLabel: t('noRecentHits'),
+                      }),
+                    ),
                   ),
 
             h(
@@ -3039,7 +3245,7 @@ window.__ModuleLoader__.load({
           )
         }
 
-        module.exports = { DreamPage, formatBytes }
+        module.exports = { DreamPage, formatBytes, alertKey, alertDetail }
       })(module, module.exports, localRequire)
       return module.exports
     })()
@@ -3162,6 +3368,11 @@ window.__ModuleLoader__.load({
         "hitManual": "Manual",
         "delete": "Delete",
         "deleting": "Deleting…",
+        "restore": "Restore",
+        "restoring": "Restoring…",
+        "confirmRestore": "Confirm restore",
+        "confirmRestoreHint": "Restoring unarchives this memory, pins it to L1 and makes it injectable again.",
+        "memoryRestored": "Memory restored.",
         "confirmDelete": "Confirm delete",
         "confirmDeleteHint": "This permanently removes the memory, its hit history, its links and its search index entry. This cannot be undone.",
         "save": "Save",
@@ -3216,6 +3427,7 @@ window.__ModuleLoader__.load({
         "colReason": "Reason",
         "tierReasonPromote": "Promoted",
         "tierReasonDemote": "Demoted manually",
+        "tierReasonManual": "Manual",
         "tierReasonL1Idle": "L1 idle",
         "tierReasonL2Idle": "L2 idle",
         "tierReasonRevive": "Revived from L3",
@@ -3232,9 +3444,12 @@ window.__ModuleLoader__.load({
         "vaultEntryCount": "Entries",
         "vaultSecretsNote": "Secrets are never displayed here or returned to this page; only labels, allowlists and audit metadata are shown.",
         "vaultCreateTitle": "Create the vault",
-        "vaultCreateHint": "The vault is not initialized yet. Choose a passphrase to create it; the passphrase is required on another machine and after the key file is lost.",
+        "vaultCreateHint": "The vault is not initialized yet. Choose a passphrase to create it. The passphrase protects the key file stored on this machine: if that key file is lost, the stored entries cannot be decrypted again. Moving a vault to another machine requires export/import, not the passphrase alone.",
         "vaultCreateAction": "Create vault",
         "vaultCreating": "Creating…",
+        "vaultLostKeyfileTitle": "Vault key file missing",
+        "vaultLostKeyfileHint": "The vault key file is missing while entries still exist. Creating a new vault now would make every stored secret undecryptable, so the Create form is disabled.",
+        "vaultLostKeyfileBody": "Restore the vault key file (or a backup of it) to unlock the existing entries. Export/import is the only supported way to move a vault from another machine.",
         "vaultPassphrase": "Passphrase",
         "vaultPassphraseConfirm": "Confirm passphrase",
         "vaultPassphraseRequired": "Enter the vault passphrase.",
@@ -3260,15 +3475,18 @@ window.__ModuleLoader__.load({
         "vaultColActions": "Actions",
         "vaultAuto": "Auto-captured",
         "vaultAllowlistEmpty": "No host allowed",
+        "vaultAllowlistEdit": "Edit allowlist",
+        "vaultAllowlistPlaceholder": "api.example.com, api.other.test:8443",
+        "vaultAllowlistSaved": "Allowlist saved.",
         "vaultAddTitle": "Add an entry",
         "vaultAddHint": "The secret is encrypted before it is stored and is not shown again.",
         "vaultLabel": "Label",
         "vaultSecret": "Secret",
         "vaultSecretHint": "Cleared after submit",
+        "vaultEntryRequired": "Enter both a label and a secret.",
         "vaultAdd": "Add entry",
         "vaultAdding": "Adding…",
         "vaultRotate": "Rotate",
-        "vaultRemove": "Remove entry",
         "vaultRotating": "Rotating…",
         "vaultEntryAdded": "Entry added.",
         "vaultEntryRotated": "Entry re-encrypted.",
@@ -3285,6 +3503,7 @@ window.__ModuleLoader__.load({
         "vaultErrorProtectorFailed": "The vault key could not be protected or read.",
         "vaultErrorLocked": "Unlock the vault first.",
         "vaultErrorNotFound": "That vault entry does not exist.",
+        "invalidInput": "The request was rejected as invalid.",
         "dreamPageTitle": "Dream and health",
         "dreamPageIntro": "Store, vault and provider health plus the stored dream-run history. Manual runs use the same maintenance path as the schedule.",
         "healthTitle": "Health",
@@ -3301,6 +3520,20 @@ window.__ModuleLoader__.load({
         "healthProviderExtraction": "Extraction",
         "configured": "Configured",
         "notConfigured": "Not configured",
+        "healthAlertsTitle": "Health alerts",
+        "healthAlertsHint": "Warnings derived from the current store and configuration.",
+        "noHealthAlerts": "No health alerts.",
+        "alertVaultDegraded": "Vault key protection is degraded.",
+        "alertVaultLostKeyfile": "The vault key file is missing while entries still exist.",
+        "alertEmbeddingNotConfigured": "Embedding is not configured; search falls back to keywords.",
+        "alertRerankNotConfigured": "Rerank is not configured; results keep their fused score.",
+        "alertExtractionNotConfigured": "Memory extraction is not configured; only manual saves are stored.",
+        "alertDreamLastFailed": "The last dream run failed.",
+        "alertDbTooLarge": "The memory database is larger than 200 MB.",
+        "alertWalTooLarge": "The SQLite WAL is larger than 64 MB.",
+        "healthRecentHitsTitle": "Recent hits",
+        "healthRecentHitsHint": "Newest retrieval and injection hits across active memories.",
+        "noRecentHits": "No hits recorded yet.",
         "dreamLastRun": "Last run",
         "dreamHistoryTitle": "Dream runs",
         "dreamHistoryHint": "Newest runs first; stats and errors are truncated by the Host.",
@@ -3311,7 +3544,6 @@ window.__ModuleLoader__.load({
         "dreamColStatus": "Result",
         "dreamColStats": "Stats",
         "dreamColErrors": "Errors",
-        "dreamErrorText": "The run reported an error.",
         "dreamTriggerManual": "Manual",
         "dreamTriggerDaily": "Daily",
         "dreamTriggerIdle": "Idle",
@@ -3440,6 +3672,11 @@ window.__ModuleLoader__.load({
         "hitManual": "手动",
         "delete": "删除",
         "deleting": "删除中…",
+        "restore": "恢复",
+        "restoring": "恢复中…",
+        "confirmRestore": "确认恢复",
+        "confirmRestoreHint": "恢复会取消归档、固定到 L1，并使其重新可注入。",
+        "memoryRestored": "记忆已恢复。",
         "confirmDelete": "确认删除",
         "confirmDeleteHint": "这会永久删除该记忆、其命中历史、关联关系及搜索索引条目，且无法撤销。",
         "save": "保存",
@@ -3492,8 +3729,9 @@ window.__ModuleLoader__.load({
         "colTime": "时间",
         "colChange": "变化",
         "colReason": "原因",
-        "tierReasonPromote": "自动升级",
+        "tierReasonPromote": "升级",
         "tierReasonDemote": "手动降级",
+        "tierReasonManual": "手动",
         "tierReasonL1Idle": "L1 空闲",
         "tierReasonL2Idle": "L2 空闲",
         "tierReasonRevive": "从 L3 复活",
@@ -3510,9 +3748,12 @@ window.__ModuleLoader__.load({
         "vaultEntryCount": "条目数",
         "vaultSecretsNote": "本页永远不显示密钥，也不会接收到密钥；只展示标签、白名单与审计元数据。",
         "vaultCreateTitle": "创建保险库",
-        "vaultCreateHint": "保险库尚未初始化。设置口令即可创建；换机或密钥文件丢失后需要该口令恢复。",
+        "vaultCreateHint": "保险库尚未初始化。设置口令即可创建。口令用于保护保存在本机的密钥文件：密钥文件一旦丢失，已存条目将无法再解密。把保险库迁移到另一台机器需要使用导出/导入，而不是只靠口令。",
         "vaultCreateAction": "创建保险库",
         "vaultCreating": "创建中…",
+        "vaultLostKeyfileTitle": "保险库密钥文件缺失",
+        "vaultLostKeyfileHint": "密钥文件缺失，但保险库中仍有条目。此时创建新保险库会让所有已存密钥永久无法解密，因此已禁用创建表单。",
+        "vaultLostKeyfileBody": "请恢复该密钥文件（或其备份）以解锁已有条目。跨机器迁移保险库只能使用导出/导入。",
         "vaultPassphrase": "口令",
         "vaultPassphraseConfirm": "确认口令",
         "vaultPassphraseRequired": "请输入保险库口令。",
@@ -3538,15 +3779,18 @@ window.__ModuleLoader__.load({
         "vaultColActions": "操作",
         "vaultAuto": "自动捕获",
         "vaultAllowlistEmpty": "未允许任何域名",
+        "vaultAllowlistEdit": "编辑白名单",
+        "vaultAllowlistPlaceholder": "api.example.com, api.other.test:8443",
+        "vaultAllowlistSaved": "白名单已保存。",
         "vaultAddTitle": "新增条目",
         "vaultAddHint": "密钥在入库前加密，之后不会再次显示。",
         "vaultLabel": "标签",
         "vaultSecret": "密钥",
         "vaultSecretHint": "提交后清空",
+        "vaultEntryRequired": "请输入标签和密钥。",
         "vaultAdd": "新增条目",
         "vaultAdding": "新增中…",
         "vaultRotate": "轮换",
-        "vaultRemove": "删除条目",
         "vaultRotating": "轮换中…",
         "vaultEntryAdded": "条目已新增。",
         "vaultEntryRotated": "条目已重新加密。",
@@ -3563,6 +3807,7 @@ window.__ModuleLoader__.load({
         "vaultErrorProtectorFailed": "保险库密钥无法被保护或读取。",
         "vaultErrorLocked": "请先解锁保险库。",
         "vaultErrorNotFound": "该保险库条目不存在。",
+        "invalidInput": "请求参数无效。",
         "dreamPageTitle": "梦境与健康",
         "dreamPageIntro": "存储、保险库与模型配置的健康摘要，以及已保存的梦境运行历史。手动运行与定时任务走同一维护路径。",
         "healthTitle": "健康",
@@ -3579,6 +3824,20 @@ window.__ModuleLoader__.load({
         "healthProviderExtraction": "记忆抽取",
         "configured": "已配置",
         "notConfigured": "未配置",
+        "healthAlertsTitle": "健康告警",
+        "healthAlertsHint": "根据当前存储与配置推导出的告警。",
+        "noHealthAlerts": "暂无健康告警。",
+        "alertVaultDegraded": "保险库密钥保护已降级。",
+        "alertVaultLostKeyfile": "密钥文件缺失，但保险库中仍有条目。",
+        "alertEmbeddingNotConfigured": "未配置向量嵌入；检索退化为关键词。",
+        "alertRerankNotConfigured": "未配置重排序；结果保留融合分数。",
+        "alertExtractionNotConfigured": "未配置记忆抽取；只保存手动写入的记忆。",
+        "alertDreamLastFailed": "上次梦境运行失败。",
+        "alertDbTooLarge": "记忆数据库已超过 200 MB。",
+        "alertWalTooLarge": "SQLite WAL 已超过 64 MB。",
+        "healthRecentHitsTitle": "最近命中",
+        "healthRecentHitsHint": "活跃记忆上最新的检索与注入命中。",
+        "noRecentHits": "暂无命中记录。",
         "dreamLastRun": "上次运行",
         "dreamHistoryTitle": "梦境运行记录",
         "dreamHistoryHint": "最新在前；统计与错误信息由 Host 截断。",
@@ -3589,7 +3848,6 @@ window.__ModuleLoader__.load({
         "dreamColStatus": "结果",
         "dreamColStats": "统计",
         "dreamColErrors": "错误",
-        "dreamErrorText": "运行报告了错误。",
         "dreamTriggerManual": "手动",
         "dreamTriggerDaily": "每日",
         "dreamTriggerIdle": "空闲",

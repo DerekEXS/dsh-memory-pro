@@ -43,6 +43,7 @@ const REASON_LABEL = {
   forget: 'tierReasonForget',
   pin: 'tierReasonPin',
   unpin: 'tierReasonUnpin',
+  manual: 'tierReasonManual',
 }
 
 /**
@@ -204,7 +205,10 @@ function TiersPage(props) {
     {
       key: 'change',
       label: t('colChange'),
-      render: (row) => (row.from === row.to ? `L${row.from}` : `L${row.from} → L${row.to}`),
+      render: (row) =>
+        row.from === row.to
+          ? tierLabel(t, row.from)
+          : `${tierLabel(t, row.from)} → ${tierLabel(t, row.to)}`,
     },
     {
       key: 'reason',
@@ -303,4 +307,4 @@ function TiersPage(props) {
   )
 }
 
-module.exports = { TiersPage, reasonKey }
+module.exports = { TiersPage, reasonKey, tierLabel }

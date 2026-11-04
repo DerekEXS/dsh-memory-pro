@@ -303,7 +303,6 @@ const styles = {
     cursor: 'pointer',
     fontFamily: 'inherit',
   },
-  mono: { fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace', fontSize: 11.5 },
   toast: {
     position: 'fixed',
     left: '50%',

@@ -36,6 +36,51 @@ const TRIGGER_LABEL = {
   idle: 'dreamTriggerIdle',
 }
 
+/** Locale key of each hit kind. */
+const HIT_LABEL = { inject: 'hitInject', tool: 'hitTool', manual: 'hitManual' }
+
+/** Locale key of each stable health-alert code. */
+const ALERT_LABEL = {
+  'vault-degraded': 'alertVaultDegraded',
+  'vault-lost-keyfile': 'alertVaultLostKeyfile',
+  'embedding-not-configured': 'alertEmbeddingNotConfigured',
+  'rerank-not-configured': 'alertRerankNotConfigured',
+  'extraction-not-configured': 'alertExtractionNotConfigured',
+  'dream-last-failed': 'alertDreamLastFailed',
+  'db-too-large': 'alertDbTooLarge',
+  'wal-too-large': 'alertWalTooLarge',
+}
+
+/**
+ * Locale key of one health-alert code, or `null` for an unknown code.
+ *
+ * @param {string} code Host alert code.
+ * @returns {string|null} A `memory.*` locale key.
+ */
+function alertKey(code) {
+  return Object.prototype.hasOwnProperty.call(ALERT_LABEL, code)
+    ? ALERT_LABEL[code]
+    : null
+}
+
+/** Localized hit-kind label with a raw fallback. */
+function hitLabel(t, kind) {
+  const key = HIT_LABEL[kind]
+  return key === undefined ? kind : t(key)
+}
+
+/** Localized detail suffix of one alert (`detail` is data, not UI copy). */
+function alertDetail(t, alert) {
+  if (typeof alert.detail !== 'string' || alert.detail === '') return ''
+  if (alert.code === 'db-too-large' || alert.code === 'wal-too-large') {
+    return ` · ${formatBytes(Number(alert.detail))}`
+  }
+  if (alert.code === 'vault-lost-keyfile') {
+    return ` · ${t('vaultEntryCount')}: ${formatCount(Number(alert.detail))}`
+  }
+  return ` · ${alert.detail}`
+}
+
 /** Format a byte count with binary units; unknown values read as an em dash. */
 function formatBytes(value) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '—'
@@ -170,6 +215,15 @@ function DreamPage(props) {
   ]
 
   const healthView = health.data
+  const alerts =
+    healthView === undefined || !Array.isArray(healthView.alerts) ? [] : healthView.alerts
+  const recentHits =
+    healthView === undefined || !Array.isArray(healthView.recentHits) ? [] : healthView.recentHits
+  const recentHitColumns = [
+    { key: 'at', label: t('colTime'), render: (row) => formatTime(row.at, t('none')) },
+    { key: 'l0', label: t('colMemory'), render: (row) => row.l0 || t('none') },
+    { key: 'kind', label: t('colKind'), render: (row) => hitLabel(t, row.kind) },
+  ]
   const healthEntries =
     healthView === undefined
       ? []
@@ -265,9 +319,44 @@ function DreamPage(props) {
       : health.loading || healthView === undefined
         ? h(Loading, { t })
         : h(
-            Section,
-            { title: t('healthTitle'), hint: t('healthHint') },
-            h('div', { style: styles.grid }, h(KeyValues, { entries: healthEntries })),
+            React.Fragment,
+            null,
+            h(
+              Section,
+              { title: t('healthTitle'), hint: t('healthHint') },
+              h('div', { style: styles.grid }, h(KeyValues, { entries: healthEntries })),
+            ),
+            h(
+              Section,
+              { title: t('healthAlertsTitle'), hint: t('healthAlertsHint') },
+              alerts.length === 0
+                ? h('p', { style: styles.hint }, t('noHealthAlerts'))
+                : h(
+                    'div',
+                    { style: styles.scrollList },
+                    alerts.map((alert, index) => {
+                      const key = alertKey(alert.code)
+                      return h(
+                        'div',
+                        {
+                          key: `${alert.code}:${index}`,
+                          style: alert.severity === 'error' ? styles.error : styles.warning,
+                        },
+                        `${key === null ? alert.code : t(key)}${alertDetail(t, alert)}`,
+                      )
+                    }),
+                  ),
+            ),
+            h(
+              Section,
+              { title: t('healthRecentHitsTitle'), hint: t('healthRecentHitsHint') },
+              h(DataTable, {
+                columns: recentHitColumns,
+                rows: recentHits,
+                rowKey: (row) => `${row.at}-${row.id}-${row.kind}`,
+                emptyLabel: t('noRecentHits'),
+              }),
+            ),
           ),
 
     h(
@@ -298,4 +387,4 @@ function DreamPage(props) {
   )
 }
 
-module.exports = { DreamPage, formatBytes }
+module.exports = { DreamPage, formatBytes, alertKey, alertDetail }
