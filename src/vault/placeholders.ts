@@ -25,18 +25,29 @@ const SOURCE = String.raw`\{\{vault:[A-Za-z0-9_-]{1,64}\}\}`
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/
 
 /**
- * Global placeholder matcher, exported for callers that scan text themselves.
+ * A fresh global placeholder matcher.
  *
- * The regex is stateful because of the `g` flag; prefer the helpers in this
- * module, which always start from a fresh matcher.
+ * The regex is stateful with the `g` flag, so handing out one shared instance
+ * would let a caller's `lastIndex` leak into another caller's scan. Every call
+ * returns a new matcher; the helpers in this module do the same internally.
+ *
+ * @returns A new `g`-flagged matcher over `{{vault:<id>}}`.
  */
-export const PLACEHOLDER_RE = new RegExp(SOURCE, 'g')
+export function placeholderRegex(): RegExp {
+  return new RegExp(SOURCE, 'g')
+}
 
 /** A fixed-anchor matcher: the whole string must be exactly one placeholder. */
 const EXACT_RE = new RegExp(`^${SOURCE}$`)
 
 function freshMatcher(): RegExp {
   return new RegExp(SOURCE, 'g')
+}
+
+function assertText(text: unknown): asserts text is string {
+  if (typeof text !== 'string') {
+    throw new TypeError('vault placeholder text must be a string')
+  }
 }
 
 function idOf(match: string): string {
@@ -68,6 +79,7 @@ export function makePlaceholder(id: string): string {
  * @returns Entry ids; duplicates are preserved.
  */
 export function findPlaceholders(text: string): string[] {
+  assertText(text)
   const ids: string[] = []
   for (const match of text.matchAll(freshMatcher())) ids.push(idOf(match[0]))
   return ids
@@ -88,6 +100,10 @@ export function replacePlaceholders(
   text: string,
   resolve: (id: string) => string | undefined,
 ): string {
+  assertText(text)
+  if (typeof resolve !== 'function') {
+    throw new TypeError('vault placeholder resolver must be a function')
+  }
   return text.replace(freshMatcher(), (match: string) => {
     const replacement = resolve(idOf(match))
     return replacement === undefined ? match : replacement

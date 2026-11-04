@@ -156,7 +156,10 @@ export const Config = z.object({
       keyProtector: z
         .union(VAULT_KEY_PROTECTORS.map((protector) => z.const(protector)))
         .default('auto'),
-      /** Idle minutes before an unlocked vault locks itself; 0 disables it. */
+      /**
+       * Idle minutes before an unlocked vault locks itself; 0 disables it.
+       * Sealing or opening a vault entry restarts the idle countdown.
+       */
       autoLockMinutes: z.natural().default(15),
       /** Largest secret one vault entry accepts, in bytes. */
       maxEntryBytes: z.natural().default(65536),

@@ -1,38 +1,60 @@
 /**
  * Vault key lifecycle: initialization, unlock, auto-lock and key-file format
- * (design §11.2, Q1=B "machine binding + passphrase").
+ * (design §11.2, Q1=B "machine binding + passphrase"; R15b/R15d/R15e).
  *
- * Key hierarchy:
+ * Key hierarchy (key-file format `scrypt-hkdf-v1`):
  *
  * ```text
  * MK        random 32 B master key; encrypts every vault entry
  * R         random 32 B recovery key; wrapped by the KeyProtector
- * P_key     scrypt(passphrase, kdf_params)           (N=2^15, r=8, p=1)
- * KW        HKDF-SHA256(ikm = P_key, salt = R, info = 'dsh-memory-vault-v1')
- * MK_cipher seal(KW, MK, aad = 'mk:v1')
+ * P_key     scrypt(passphrase, kdf_params)           (N=2^17, r=8, p=1)
+ * KW        HKDF-SHA256(ikm = R || P_key,
+ *                       salt = bytes('<device_binding.source>:<device_binding.id>'),
+ *                       info = 'dsh-memory-pro/v1')
+ * MK_cipher encryptMK(KW, MK)                        (AES-256-GCM, aad 'mk:v1')
  * R_cipher  keyProtector.protect(R)                  (DPAPI ... or passphrase KEK)
  * ```
  *
  * `vault-key.json` stores only `R_cipher` and `MK_cipher`, the KDF parameters and
- * a device binding. Unlocking therefore needs both this machine (DPAPI unwrap or
- * the binding tag) and the passphrase; a stolen file or a swapped disk cannot be
- * decrypted on its own. `MK` lives only in this closure and is zeroized by
- * {@link Vault.lock}.
+ * a device binding. The binding records both the digest (`id`) and how it was
+ * derived (`source`): a fallback initialization must be checked against the same
+ * fallback later, otherwise a transient registry failure would make the vault
+ * unreadable on its own machine.
  *
  * The file also records the protector kind so a key file written with the
  * passphrase fallback is unlocked through the passphrase protector even when the
- * current configuration asks for DPAPI (and vice versa).
+ * current configuration asks for DPAPI (and vice versa). When DPAPI is requested
+ * but unavailable, initialization degrades to the passphrase protector and
+ * exposes that through {@link Vault.degradation} and one value-free log line.
+ *
+ * A missing key file is ambiguous: on a first run it means "initialize", but for
+ * a vault that already holds entries it means the key file was lost and silent
+ * re-initialization would make every stored secret undecryptable. `unlock`
+ * therefore consults an injected {@link CreateVaultDeps.hasEntries} callback and
+ * reports `not-initialized` when data exists; {@link Vault.initialize} is the
+ * explicit, user-confirmed escape hatch. Concurrent first unlocks are serialized
+ * with the cross-process file lock from `src/util/lock.ts`.
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
+import { LockBusyError, acquireFileLock } from '../util/lock.ts'
+import type { FileLock } from '../util/lock.ts'
 import {
   AES_ALG,
   DEFAULT_SCRYPT_N,
   DEFAULT_SCRYPT_P,
   DEFAULT_SCRYPT_R,
   VaultCryptoError,
-  deviceSecret,
+  deviceIdentity,
+  deviceIdentityForSource,
   hkdf,
   open,
   randomBytes,
@@ -40,33 +62,51 @@ import {
   seal,
   zeroize,
 } from './crypto.ts'
-import type { ScryptParams, SealedBlob } from './crypto.ts'
+import type {
+  DeviceBindingSource,
+  DeviceIdentity,
+  ScryptParams,
+  SealedBlob,
+} from './crypto.ts'
 import {
+  PROTECTED_BLOB_LAYOUT,
   VaultProtectorError,
   dpapiProtector,
   memoryProtector,
   passphraseProtector,
-  PROTECTED_BLOB_LAYOUT,
 } from './keyprotector.ts'
 import type { KeyProtector } from './keyprotector.ts'
 
 /** Name of the vault key file inside the memory data directory. */
 export const VAULT_KEY_FILE = 'vault-key.json'
 
+/** Name of the cross-process initialization lock inside the data directory. */
+export const VAULT_KEY_LOCK_FILE = 'vault-key.lock'
+
 /** On-disk format version of `vault-key.json`. */
 const KEY_FILE_VERSION = 1
 
-/** KDF name written to the key file. */
-const KDF_NAME = 'scrypt'
+/** KDF construction written to the key file (R15b). */
+const KDF_NAME = 'scrypt-hkdf-v1'
 
-/** HKDF domain separation label of the wrapping key. */
-const KDF_INFO = 'dsh-memory-vault-v1'
+/** HKDF domain separation label of the wrapping key (design §11.2, R15b). */
+const KDF_INFO = 'dsh-memory-pro/v1'
 
 /** AAD that binds the wrapped master key to its purpose. */
 const MK_AAD = Buffer.from('mk:v1', 'utf8')
 
 /** Default idle minutes before an unlocked vault locks itself. */
 const DEFAULT_AUTO_LOCK_MINUTES = 15
+
+/** How long a first initialization waits for another process to finish. */
+const INIT_LOCK_TIMEOUT_MS = 15_000
+
+/** Delay between attempts while another process holds the initialization lock. */
+const INIT_LOCK_RETRY_MS = 50
+
+/** Operator-facing message emitted when DPAPI degrades to the passphrase. */
+const DEGRADATION_MESSAGE =
+  'vault key protection degraded: DPAPI is unavailable, so the passphrase protector is used instead'
 
 /** Kinds of protector the key file can record. */
 type ProtectorKind = 'dpapi' | 'passphrase' | 'memory'
@@ -80,7 +120,11 @@ type ProtectorKind = 'dpapi' | 'passphrase' | 'memory'
 export interface VaultConfig {
   /** Protector to use when initializing a key file. */
   keyProtector: 'dpapi' | 'passphrase' | 'memory'
-  /** Idle minutes before the vault locks itself; 0 disables auto-lock. */
+  /**
+   * Idle minutes before the vault locks itself; 0 disables auto-lock. The timer
+   * restarts whenever an entry is sealed or opened. Fractional values are valid
+   * (tests use them to exercise the short-timeout path).
+   */
   autoLockMinutes?: number
 }
 
@@ -123,7 +167,28 @@ function defaultVaultMessage(code: VaultErrorCode): string {
 }
 
 /**
- * The unlocked vault facade. Only `unlock` and `lock` change state.
+ * A recorded, operator-visible safety downgrade of the effective key
+ * protection. It never contains key material or the passphrase.
+ */
+export interface VaultDegradation {
+  /** Classification of the downgrade. */
+  code: 'protector-fallback'
+  /** Protector the configuration asked for. */
+  requested: 'dpapi'
+  /** Protector actually in use after the fallback. */
+  effective: 'passphrase'
+  /** Value-free explanation suitable for a log line or a settings page. */
+  message: string
+}
+
+/** Optional logger seam; the plugin passes `ctx.logger` (or a wrapper). */
+export interface VaultLogger {
+  /** Log one value-free warning. Implementations must not throw. */
+  warn(message: string): void
+}
+
+/**
+ * The unlocked vault facade.
  *
  * `sealEntry`/`openEntry` are the convenience layer T15 uses to encrypt stored
  * entries while `MK` never leaves this closure; when locked they throw
@@ -131,17 +196,30 @@ function defaultVaultMessage(code: VaultErrorCode): string {
  */
 export interface Vault {
   /**
-   * Unlock the vault, or initialize a new key file when none exists yet.
+   * Explicitly initialize a new vault, or unlock an existing key file.
    *
-   * With no `vault-key.json`, the passphrase initializes the vault: fresh `MK`,
-   * `R`, salt and KDF parameters are generated, `R` is wrapped by the configured
-   * protector and the key file is written. With an existing file, DPAPI (or the
-   * passphrase protector) recovers `R`, the passphrase derives `KW` and `KW`
-   * opens `MK`.
+   * This is the user-confirmed escape hatch after `unlock` reported
+   * `not-initialized`. It is idempotent and safe: an existing `vault-key.json`
+   * is unlocked, never overwritten.
+   *
+   * @param passphrase User passphrase for the new or existing key file.
+   * @throws {VaultError} any unlock error, or `protector-failed` when the key
+   *   file cannot be created.
+   */
+  initialize(passphrase: string): Promise<void>
+  /**
+   * Unlock the vault, initializing an empty one when no key file exists yet.
+   *
+   * With no `vault-key.json` and an empty vault (the injected
+   * {@link CreateVaultDeps.hasEntries} reports false), the passphrase initializes
+   * the vault: fresh `MK`, `R`, salt and KDF parameters are generated, `R` is
+   * wrapped by the configured protector and the key file is written (with one log
+   * line). With existing vault data the missing key file means the data cannot be
+   * recovered silently, so `not-initialized` is reported and nothing is written.
    *
    * @param passphrase User passphrase.
-   * @throws {VaultError} `corrupt-keyfile`, `device-mismatch`, `wrong-passphrase`
-   *   or `protector-failed`.
+   * @throws {VaultError} `corrupt-keyfile`, `device-mismatch`, `wrong-passphrase`,
+   *   `not-initialized` or `protector-failed`.
    */
   unlock(passphrase: string): Promise<void>
   /** Drop the in-memory master key, zeroize it and cancel the auto-lock timer. */
@@ -152,6 +230,8 @@ export interface Vault {
   isInitialized(): boolean
   /** Effective protector kind, once known; `undefined` while unresolved. */
   readonly protectorKind?: 'dpapi' | 'passphrase' | 'memory'
+  /** Init-time safety downgrade, if this instance recorded one. */
+  readonly degradation?: VaultDegradation
   /** Seal a vault entry secret with the in-memory master key. */
   sealEntry(secret: string, aad: Buffer): SealedBlob
   /** Open a sealed vault entry secret with the in-memory master key. */
@@ -160,12 +240,26 @@ export interface Vault {
 
 /** Optional seams of {@link createVault}. */
 export interface CreateVaultDeps {
-  /** Machine identity override; defaults to `deviceSecret()`. */
-  machineSecret?: Buffer
+  /**
+   * Fixed machine identity (tests and platform adapters). Production code leaves
+   * it unset so `deviceIdentity()`/`deviceIdentityForSource()` read the OS.
+   */
+  device?: DeviceIdentity
   /** Key protector override, mainly for tests and platform adapters. */
   protector?: KeyProtector
-  /** Clock seam reserved for callers that schedule lock deadlines themselves. */
-  now?: () => number
+  /**
+   * Test-only KDF cost override; the salt is always random. Production code
+   * leaves it unset so the design default (N=2^17, r=8, p=1) is used.
+   */
+  scrypt?: Pick<ScryptParams, 'N' | 'r' | 'p'>
+  /**
+   * Whether the database already owns vault entries. `unlock` refuses to
+   * re-initialize a missing key file when this reports true. A throwing callback
+   * is treated as "has entries" so uncertainty never destroys stored secrets.
+   */
+  hasEntries?: () => boolean
+  /** Logger for the first-run initialization line and the DPAPI downgrade. */
+  logger?: VaultLogger
 }
 
 /** JSON shape of one stored ciphertext section. */
@@ -183,13 +277,14 @@ interface KeyFileJson {
   kdf_params: { N: number; r: number; p: number; salt: string }
   R_cipher: CipherJson
   MK_cipher: CipherJson
-  device_binding: { kind: ProtectorKind; id: string }
+  device_binding: { kind: ProtectorKind; source: DeviceBindingSource; id: string }
 }
 
 /** A parsed, format-validated key file with its ciphertexts decoded. */
 interface ParsedKeyFile {
   params: ScryptParams
   bindingKind: ProtectorKind
+  bindingSource: DeviceBindingSource
   bindingId: string
   /** Protector blob that wraps `R`, in the protector's own wire layout. */
   recoveryCipher: Buffer
@@ -309,6 +404,8 @@ function parseKeyFile(raw: string): ParsedKeyFile {
   if (!isRecord(binding)) throw corruptKeyFile()
   const kind = binding.kind
   if (kind !== 'dpapi' && kind !== 'passphrase' && kind !== 'memory') throw corruptKeyFile()
+  const source = binding.source
+  if (source !== 'machine-guid' && source !== 'host-fallback') throw corruptKeyFile()
   if (typeof binding.id !== 'string' || !/^[0-9a-f]{16}$/.test(binding.id)) {
     throw corruptKeyFile()
   }
@@ -316,6 +413,7 @@ function parseKeyFile(raw: string): ParsedKeyFile {
   return {
     params: parseScryptParams(parsed.kdf_params),
     bindingKind: kind,
+    bindingSource: source,
     bindingId: binding.id,
     recoveryCipher: decodeProtected(kind, parsed.R_cipher),
     masterCipher: parseSealed(parsed.MK_cipher),
@@ -356,6 +454,49 @@ function bindingId(machineSecret: Buffer): string {
 }
 
 /**
+ * HKDF salt of the documented v1 formula: the persisted binding source and id as
+ * bytes. Keeping the source in the salt is what makes the binding reproducible.
+ */
+function bindingBytes(source: DeviceBindingSource, id: string): Buffer {
+  return Buffer.from(`${source}:${id}`, 'utf8')
+}
+
+/**
+ * Wrap the master key under the wrapping key (internal use only).
+ *
+ * Thin, named wrapper around the AEAD call so the key-file formula is readable
+ * and reviewable. T15 needs only `Vault.sealEntry/openEntry`; this export exists
+ * to match the task interface and to make the wrapping step testable.
+ *
+ * @param wrappingKey 32-byte `KW` derived from the passphrase, `R` and binding.
+ * @param masterKey 32-byte vault master key.
+ * @returns The sealed master key stored as `MK_cipher`.
+ */
+export function encryptMK(wrappingKey: Buffer, masterKey: Buffer): SealedBlob {
+  if (!Buffer.isBuffer(masterKey) || masterKey.length !== 32) {
+    throw new VaultCryptoError('invalid-params', 'the vault master key must be a 32-byte buffer')
+  }
+  return seal(wrappingKey, masterKey, MK_AAD)
+}
+
+/**
+ * Open the wrapped master key (internal use only).
+ *
+ * @param wrappingKey 32-byte `KW`.
+ * @param blob `MK_cipher` from the key file.
+ * @returns The 32-byte master key.
+ * @throws {VaultCryptoError} `auth-failed` on a wrong wrapping key.
+ */
+export function decryptMK(wrappingKey: Buffer, blob: SealedBlob): Buffer {
+  const masterKey = open(wrappingKey, blob, MK_AAD)
+  if (masterKey.length !== 32) {
+    zeroize(masterKey)
+    throw new VaultCryptoError('invalid-params', 'the sealed vault master key has the wrong size')
+  }
+  return masterKey
+}
+
+/**
  * Seal a vault entry secret with the master key.
  *
  * @param mk 32-byte master key.
@@ -364,7 +505,12 @@ function bindingId(machineSecret: Buffer): string {
  * @returns The sealed blob stored in `vault_entries`.
  */
 export function sealEntry(mk: Buffer, secret: string, aad: Buffer): SealedBlob {
-  return seal(mk, Buffer.from(secret, 'utf8'), aad)
+  const plaintext = Buffer.from(secret, 'utf8')
+  try {
+    return seal(mk, plaintext, aad)
+  } finally {
+    zeroize(plaintext)
+  }
 }
 
 /**
@@ -377,24 +523,58 @@ export function sealEntry(mk: Buffer, secret: string, aad: Buffer): SealedBlob {
  * @throws {VaultCryptoError} `auth-failed` when the key or AAD does not match.
  */
 export function openEntry(mk: Buffer, blob: SealedBlob, aad: Buffer): string {
-  return open(mk, blob, aad).toString('utf8')
+  const plaintext = open(mk, blob, aad)
+  try {
+    return plaintext.toString('utf8')
+  } finally {
+    zeroize(plaintext)
+  }
+}
+
+/**
+ * Validate one secret against the configured size ceiling.
+ *
+ * T15 calls this before `sealEntry` so an oversized `vault_add` fails with a
+ * readable error instead of filling a row with an unbounded blob.
+ *
+ * @param secret Secret text or bytes about to be sealed.
+ * @param maxEntryBytes Configured maximum (`config.vault.maxEntryBytes`).
+ * @returns The secret's UTF-8 byte length.
+ * @throws {TypeError} when `secret` is neither a string nor a buffer.
+ * @throws {RangeError} when the maximum is invalid or the secret exceeds it.
+ */
+export function assertEntrySize(secret: string | Buffer, maxEntryBytes: number): number {
+  if (typeof secret !== 'string' && !Buffer.isBuffer(secret)) {
+    throw new TypeError('a vault entry must be a string or a buffer')
+  }
+  if (!Number.isInteger(maxEntryBytes) || maxEntryBytes < 0) {
+    throw new RangeError('maxEntryBytes must be a non-negative integer')
+  }
+  const bytes = typeof secret === 'string' ? Buffer.byteLength(secret, 'utf8') : secret.length
+  if (bytes > maxEntryBytes) {
+    throw new RangeError(
+      `the vault entry is ${bytes} bytes, exceeding the configured maximum of ${maxEntryBytes} bytes`,
+    )
+  }
+  return bytes
 }
 
 /**
  * Create the vault facade for one data directory.
  *
- * Nothing happens until {@link Vault.unlock} is called: initialization writes the
- * key file, unlocking reads it. A key file records the protector that wrapped
- * `R`, so later unlock attempts follow the file rather than the current
- * configuration; only initialization consults `cfg.keyProtector`.
+ * Nothing happens until {@link Vault.unlock}/{@link Vault.initialize} is called.
+ * A key file records the protector and the machine-binding source, so later
+ * unlock attempts follow the file rather than the current configuration; only
+ * initialization consults `cfg.keyProtector` and `deps.device`.
  *
  * @param dataDir Directory that holds `vault-key.json` (the memory data directory).
  * @param cfg Protector and auto-lock configuration.
- * @param deps Optional machine-secret and protector overrides.
+ * @param deps Optional machine-identity, protector, size-guard and log seams.
  * @returns The vault facade.
  */
 export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVaultDeps = {}): Vault {
   const keyPath = join(dataDir, VAULT_KEY_FILE)
+  const lockPath = join(dataDir, VAULT_KEY_LOCK_FILE)
   const configuredAutoLock = cfg.autoLockMinutes
   const autoLockMinutes =
     typeof configuredAutoLock === 'number' && Number.isFinite(configuredAutoLock)
@@ -402,19 +582,34 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
       : DEFAULT_AUTO_LOCK_MINUTES
   const autoLockMs = autoLockMinutes > 0 ? autoLockMinutes * 60_000 : 0
 
-  let resolvedMachineSecret: Buffer | undefined =
-    deps.machineSecret === undefined ? undefined : Buffer.from(deps.machineSecret)
+  /** Fixed identity for tests/adapters; production resolves the OS identity. */
+  const fixedDevice: DeviceIdentity | undefined =
+    deps.device === undefined
+      ? undefined
+      : { source: deps.device.source, secret: Buffer.from(deps.device.secret) }
+
+  /**
+   * The protector object reused across lock/unlock. Only needed for injected
+   * protectors and the test-only memory protector (its token map lives in the
+   * instance); passphrase/DPAPI protectors are recreated from the file each time.
+   */
+  const configuredProtector: KeyProtector | undefined =
+    deps.protector ?? (cfg.keyProtector === 'memory' ? memoryProtector() : undefined)
+
   let masterKey: Buffer | undefined
-  let activeProtector: KeyProtector | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let effectiveKind: ProtectorKind | undefined =
     cfg.keyProtector === 'passphrase' || cfg.keyProtector === 'memory'
       ? cfg.keyProtector
       : undefined
+  let degradation: VaultDegradation | undefined
 
-  function machineBinding(): string {
-    resolvedMachineSecret ??= deviceSecret()
-    return bindingId(resolvedMachineSecret)
+  function warn(message: string): void {
+    try {
+      deps.logger?.warn(message)
+    } catch {
+      // Logging must never become the failure it reports.
+    }
   }
 
   function clearTimer(): void {
@@ -428,8 +623,10 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
     clearTimer()
     zeroize(masterKey)
     masterKey = undefined
-    // R, KW and the derived KEK never outlive their use, so MK is the only
-    // long-lived key material to clear here.
+    // The protector (and, for the passphrase protector, its passphrase closure)
+    // is local to initialize/unlock and is not retained after the master key is
+    // derived, so this drops the only long-lived secret state. Callers that
+    // injected `deps.protector` own that object themselves.
   }
 
   function armAutoLock(): void {
@@ -444,10 +641,102 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
     timer = pending
   }
 
+  /** Entry activity counts as vault activity: restart the idle countdown. */
+  function touch(): void {
+    if (masterKey === undefined) return
+    armAutoLock()
+  }
+
+  function ensureDataDir(): void {
+    try {
+      mkdirSync(dataDir, { recursive: true })
+    } catch {
+      throw new VaultError('protector-failed', 'the vault data directory cannot be created')
+    }
+  }
+
+  async function delay(ms: number): Promise<void> {
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, ms)
+    })
+  }
+
+  /**
+   * Serialize first-time initialization across processes with the shared file
+   * lock. A concurrent initializer that loses the race re-reads the key file and
+   * unlocks it instead of writing a second one.
+   */
+  async function withInitLock<T>(task: () => Promise<T>): Promise<T> {
+    const deadline = Date.now() + INIT_LOCK_TIMEOUT_MS
+    for (;;) {
+      let handle: FileLock
+      try {
+        handle = await acquireFileLock(lockPath)
+      } catch (error) {
+        if (error instanceof LockBusyError && Date.now() < deadline) {
+          await delay(INIT_LOCK_RETRY_MS)
+          continue
+        }
+        throw new VaultError(
+          'protector-failed',
+          'the vault initialization lock could not be acquired',
+        )
+      }
+      try {
+        return await task()
+      } finally {
+        try {
+          await handle.release()
+        } catch {
+          // Stale reclamation (pid/mtime) cleans up a lock release we could not do.
+        }
+      }
+    }
+  }
+
+  function initIdentity(): DeviceIdentity {
+    if (fixedDevice !== undefined) {
+      return { source: fixedDevice.source, secret: Buffer.from(fixedDevice.secret) }
+    }
+    return deviceIdentity()
+  }
+
+  function unlockIdentity(file: ParsedKeyFile): DeviceIdentity {
+    if (fixedDevice !== undefined) {
+      return { source: fixedDevice.source, secret: Buffer.from(fixedDevice.secret) }
+    }
+    const identity = deviceIdentityForSource(file.bindingSource)
+    if (identity === undefined) {
+      throw new VaultError(
+        'device-mismatch',
+        "the vault key file is bound to this machine's MachineGuid, which cannot be read right now; retry when the registry is available",
+      )
+    }
+    return identity
+  }
+
+  function hasExistingEntries(): boolean {
+    if (deps.hasEntries === undefined) return false
+    try {
+      return deps.hasEntries() === true
+    } catch {
+      // Uncertainty must not trigger a silent re-initialization.
+      return true
+    }
+  }
+
+  function initialParams(): ScryptParams {
+    return {
+      N: deps.scrypt?.N ?? DEFAULT_SCRYPT_N,
+      r: deps.scrypt?.r ?? DEFAULT_SCRYPT_R,
+      p: deps.scrypt?.p ?? DEFAULT_SCRYPT_P,
+      salt: randomBytes(32),
+    }
+  }
+
   function protectorFromConfig(passphrase: string, params: ScryptParams): KeyProtector {
-    if (deps.protector !== undefined) return deps.protector
+    if (configuredProtector !== undefined) return configuredProtector
     if (cfg.keyProtector === 'passphrase') return passphraseProtector(passphrase, params)
-    if (cfg.keyProtector === 'memory') return memoryProtector()
     return dpapiProtector()
   }
 
@@ -457,127 +746,164 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
     params: ScryptParams,
   ): KeyProtector {
     if (kind === 'passphrase') return passphraseProtector(passphrase, params)
-    if (deps.protector !== undefined && deps.protector.kind === kind) return deps.protector
+    if (configuredProtector !== undefined && configuredProtector.kind === kind) {
+      return configuredProtector
+    }
     if (kind === 'dpapi') return dpapiProtector()
     // The test-only memory protector can only unwrap tokens of its own instance.
-    return activeProtector?.kind === 'memory' ? activeProtector : memoryProtector()
+    return memoryProtector()
   }
 
-  async function initialize(passphrase: string): Promise<void> {
-    const params: ScryptParams = {
-      N: DEFAULT_SCRYPT_N,
-      r: DEFAULT_SCRYPT_R,
-      p: DEFAULT_SCRYPT_P,
-      salt: randomBytes(32),
-    }
+  /** Write a fresh key file; caller holds the initialization lock. */
+  async function createKeyFile(passphrase: string): Promise<void> {
+    const params = initialParams()
+    const identity = initIdentity()
+    const id = bindingId(identity.secret)
     const mk = randomBytes(32)
     const recovery = randomBytes(32)
-    const binding = machineBinding()
-    let protector = protectorFromConfig(passphrase, params)
-    if (
-      protector.kind !== 'dpapi' &&
-      protector.kind !== 'passphrase' &&
-      protector.kind !== 'memory'
-    ) {
-      zeroize(mk)
-      zeroize(recovery)
-      throw new VaultError(
-        'protector-failed',
-        'this build supports the dpapi, passphrase and memory key protectors only',
-      )
-    }
-    let kind: ProtectorKind = protector.kind
+    let degraded = false
 
-    let recoveryCipher: Buffer
     try {
-      recoveryCipher = await protector.protect(recovery)
-    } catch (error) {
-      const unavailable =
-        kind === 'dpapi' &&
-        error instanceof VaultProtectorError &&
-        error.code === 'unavailable'
-      if (!unavailable) {
-        zeroize(mk)
-        zeroize(recovery)
-        throw new VaultError('protector-failed')
+      const chosen = protectorFromConfig(passphrase, params)
+      if (chosen.kind !== 'dpapi' && chosen.kind !== 'passphrase' && chosen.kind !== 'memory') {
+        throw new VaultError(
+          'protector-failed',
+          'this build supports the dpapi, passphrase and memory key protectors only',
+        )
       }
-      // DPAPI is not usable here (not Windows, no pwsh, no ProtectedData):
-      // degrade to the pure-JS passphrase protector and record that kind.
-      protector = passphraseProtector(passphrase, params)
-      kind = 'passphrase'
+      let protector: KeyProtector = chosen
+      let protectorKind: ProtectorKind = chosen.kind
+      let recoveryCipher: Buffer
       try {
-        recoveryCipher = await protector.protect(recovery)
-      } catch {
-        zeroize(mk)
-        zeroize(recovery)
-        throw new VaultError('protector-failed')
+        recoveryCipher = await chosen.protect(recovery)
+      } catch (error) {
+        const unavailable =
+          chosen.kind === 'dpapi' &&
+          error instanceof VaultProtectorError &&
+          error.code === 'unavailable'
+        if (!unavailable) throw new VaultError('protector-failed')
+        // DPAPI is not usable here (no PowerShell helper, no ProtectedData):
+        // degrade to the pure-JS passphrase protector, record that kind and
+        // expose the downgrade instead of pretending OS protection happened.
+        protector = passphraseProtector(passphrase, params)
+        protectorKind = 'passphrase'
+        degraded = true
+        try {
+          recoveryCipher = await protector.protect(recovery)
+        } catch {
+          throw new VaultError('protector-failed')
+        }
       }
-    }
 
-    let wrappingKey: Buffer | undefined
-    try {
-      wrappingKey = hkdf(scryptKey(passphrase, params), recovery, KDF_INFO)
-      const masterCipher = seal(wrappingKey, mk, MK_AAD)
-      const file: KeyFileJson = {
-        version: KEY_FILE_VERSION,
-        kdf: KDF_NAME,
-        kdf_params: {
-          N: params.N,
-          r: params.r,
-          p: params.p,
-          salt: base64(params.salt),
-        },
-        R_cipher: encodeProtected(kind, recoveryCipher),
-        MK_cipher: encodeSealed(masterCipher),
-        device_binding: { kind, id: binding },
+      let pKey: Buffer | undefined
+      let ikm: Buffer | undefined
+      let wrappingKey: Buffer | undefined
+      try {
+        pKey = scryptKey(passphrase, params)
+        ikm = Buffer.concat([recovery, pKey])
+        wrappingKey = hkdf(ikm, bindingBytes(identity.source, id), KDF_INFO)
+        const masterCipher = encryptMK(wrappingKey, mk)
+        const file: KeyFileJson = {
+          version: KEY_FILE_VERSION,
+          kdf: KDF_NAME,
+          kdf_params: {
+            N: params.N,
+            r: params.r,
+            p: params.p,
+            salt: base64(params.salt),
+          },
+          R_cipher: encodeProtected(protectorKind, recoveryCipher),
+          MK_cipher: encodeSealed(masterCipher),
+          device_binding: { kind: protectorKind, source: identity.source, id },
+        }
+        writeKeyFile(keyPath, file)
+      } catch (error) {
+        if (error instanceof VaultError) throw error
+        if (error instanceof VaultCryptoError && error.code === 'invalid-params') {
+          throw new VaultError(
+            'protector-failed',
+            'the configured scrypt parameters are invalid for this platform',
+          )
+        }
+        throw new VaultError('protector-failed')
+      } finally {
+        zeroize(pKey)
+        zeroize(ikm)
+        zeroize(wrappingKey)
       }
-      mkdirSync(dataDir, { recursive: true })
-      writeKeyFile(keyPath, file)
+
+      // Ownership of mk moves into the closure; everything else is zeroized.
+      masterKey = mk
+      effectiveKind = protectorKind
+      if (degraded) {
+        degradation = {
+          code: 'protector-fallback',
+          requested: 'dpapi',
+          effective: 'passphrase',
+          message: DEGRADATION_MESSAGE,
+        }
+        warn(DEGRADATION_MESSAGE)
+      }
+      armAutoLock()
     } catch (error) {
       zeroize(mk)
-      zeroize(recovery)
-      if (error instanceof VaultError) throw error
-      throw new VaultError('protector-failed')
+      throw error instanceof VaultError ? error : new VaultError('protector-failed')
     } finally {
-      zeroize(wrappingKey)
       zeroize(recovery)
     }
-
-    masterKey = mk
-    activeProtector = protector
-    effectiveKind = kind
-    armAutoLock()
   }
 
-  async function unlock(passphrase: string): Promise<void> {
+  /**
+   * Initialize while holding the cross-process lock. Returns `true` when this
+   * call wrote the key file, `false` when another process (or an earlier call)
+   * already had one, which is then unlocked with the same passphrase.
+   */
+  async function initializeInternal(passphrase: string): Promise<boolean> {
     lock()
-    const file = readKeyFile(keyPath)
-    if (file === undefined) {
-      await initialize(passphrase)
-      return
-    }
+    ensureDataDir()
+    return withInitLock(async () => {
+      const existing = readKeyFile(keyPath)
+      if (existing !== undefined) {
+        await unlockFile(existing, passphrase)
+        return false
+      }
+      await createKeyFile(passphrase)
+      return true
+    })
+  }
 
-    if (file.bindingId !== machineBinding()) {
+  /** Unlock from an already parsed key file; the in-memory state is replaced. */
+  async function unlockFile(file: ParsedKeyFile, passphrase: string): Promise<void> {
+    const identity = unlockIdentity(file)
+    if (bindingId(identity.secret) !== file.bindingId) {
       throw new VaultError('device-mismatch')
     }
 
     const protector = protectorForUnlock(file.bindingKind, passphrase, file.params)
-    let recovery: Buffer
+    let recovery: Buffer | undefined
     try {
       recovery = await protector.unprotect(file.recoveryCipher)
     } catch {
       // The passphrase protector encodes the passphrase check itself, so a
       // failure there means a wrong passphrase. OS protectors fail when the
-      // machine/user changed.
+      // machine/user changed or the OS key store is unavailable.
       if (file.bindingKind === 'passphrase') throw new VaultError('wrong-passphrase')
-      throw new VaultError('device-mismatch')
+      throw new VaultError(
+        'device-mismatch',
+        'the operating-system key protector could not unwrap the vault recovery key',
+      )
     }
+    if (recovery === undefined) throw new VaultError('device-mismatch')
 
+    let mk: Buffer | undefined
+    let pKey: Buffer | undefined
+    let ikm: Buffer | undefined
     let wrappingKey: Buffer | undefined
-    let mk: Buffer
     try {
-      wrappingKey = hkdf(scryptKey(passphrase, file.params), recovery, KDF_INFO)
-      mk = open(wrappingKey, file.masterCipher, MK_AAD)
+      pKey = scryptKey(passphrase, file.params)
+      ikm = Buffer.concat([recovery, pKey])
+      wrappingKey = hkdf(ikm, bindingBytes(file.bindingSource, file.bindingId), KDF_INFO)
+      mk = decryptMK(wrappingKey, file.masterCipher)
     } catch (error) {
       if (error instanceof VaultError) throw error
       // The file's KDF parameters were validated when parsed, so an invalid
@@ -588,14 +914,50 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
       }
       throw new VaultError('wrong-passphrase')
     } finally {
+      zeroize(pKey)
+      zeroize(ikm)
       zeroize(wrappingKey)
       zeroize(recovery)
     }
+    if (mk === undefined) throw new VaultError('wrong-passphrase')
 
     masterKey = mk
-    activeProtector = protector
     effectiveKind = file.bindingKind
     armAutoLock()
+  }
+
+  async function initialize(passphrase: string): Promise<void> {
+    await initializeInternal(passphrase)
+  }
+
+  async function unlock(passphrase: string): Promise<void> {
+    lock()
+    const file = readKeyFile(keyPath)
+    if (file !== undefined) {
+      await unlockFile(file, passphrase)
+      return
+    }
+
+    if (hasExistingEntries()) {
+      // Another process may have initialized between our read and this check;
+      // re-read once before declaring the vault uninitialized.
+      const appeared = readKeyFile(keyPath)
+      if (appeared !== undefined) {
+        await unlockFile(appeared, passphrase)
+        return
+      }
+      throw new VaultError(
+        'not-initialized',
+        'the vault key file is missing but the vault already holds entries; restore the key file or initialize explicitly',
+      )
+    }
+
+    const created = await initializeInternal(passphrase)
+    if (created) {
+      warn(
+        'the vault key file was missing and the vault was empty; a new empty vault was initialized',
+      )
+    }
   }
 
   function requireMasterKey(): Buffer {
@@ -604,6 +966,7 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
   }
 
   return {
+    initialize,
     unlock,
     lock,
     isUnlocked: () => masterKey !== undefined,
@@ -611,11 +974,18 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
     get protectorKind() {
       return effectiveKind
     },
+    get degradation() {
+      return degradation
+    },
     sealEntry(secret: string, aad: Buffer): SealedBlob {
-      return sealEntry(requireMasterKey(), secret, aad)
+      const blob = sealEntry(requireMasterKey(), secret, aad)
+      touch()
+      return blob
     },
     openEntry(blob: SealedBlob, aad: Buffer): string {
-      return openEntry(requireMasterKey(), blob, aad)
+      const secret = openEntry(requireMasterKey(), blob, aad)
+      touch()
+      return secret
     },
   }
 }

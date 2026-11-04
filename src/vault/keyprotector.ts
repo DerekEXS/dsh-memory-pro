@@ -8,8 +8,9 @@
  * `node:crypto` scrypt + AES-256-GCM). A test-only in-memory protector keeps the
  * unit suite free of OS calls.
  *
- * The hierarchy is completed in `keyguard.ts`: `KW = HKDF(scrypt(passphrase),
- * R)`, and `KW` wraps the master key that encrypts entries.
+ * The hierarchy is completed in `keyguard.ts`:
+ * `KW = HKDF(R || P_key, salt = device binding, info = 'dsh-memory-pro/v1')`,
+ * and `KW` wraps the master key that encrypts entries.
  *
  * No protector ever returns or logs key material; every failure is reported as a
  * {@link VaultProtectorError} whose message is a static description.
@@ -190,7 +191,7 @@ $ErrorActionPreference = 'Stop'
 ${DPAPI_ADD_TYPES}
 $plain = [Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())
 $sealed = [System.Security.Cryptography.ProtectedData]::Protect(
-  $plain, [byte[]]::new(0), [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+  $plain, [byte[]]@(), [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
 [Console]::Out.Write([Convert]::ToBase64String($sealed))
 `
 
@@ -199,15 +200,30 @@ $ErrorActionPreference = 'Stop'
 ${DPAPI_ADD_TYPES}
 $sealed = [Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())
 $plain = [System.Security.Cryptography.ProtectedData]::Unprotect(
-  $sealed, [byte[]]::new(0), [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+  $sealed, [byte[]]@(), [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
 [Console]::Out.Write([Convert]::ToBase64String($plain))
 `
 
-/** Time a DPAPI helper process may take before it is treated as failed. */
+/** Time one DPAPI helper process may take before it is treated as failed. */
 const DPAPI_TIMEOUT_MS = 5000
 
 /** Exit code the helper uses when the DPAPI type cannot be loaded. */
 const DPAPI_UNAVAILABLE_EXIT = 3
+
+/**
+ * PowerShell executables tried in order. `pwsh` (PowerShell 7) is preferred,
+ * while `powershell.exe` (Windows PowerShell 5.1) is present on every Windows
+ * install, so DPAPI no longer needs PowerShell 7 just to be reachable.
+ */
+const DPAPI_HELPER_COMMANDS = ['pwsh', 'powershell.exe'] as const
+
+/** Arguments shared by both PowerShell hosts. */
+function dpapiArgs(script: string): string[] {
+  return ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script]
+}
+
+/** Failure code used when a helper ran but did not produce a protected blob. */
+type DpapiFailureCode = 'protect-failed' | 'unprotect-failed'
 
 /** The parts of an `execFile` failure the mapper inspects. */
 interface HelperFailure {
@@ -216,23 +232,41 @@ interface HelperFailure {
 }
 
 /**
+ * One helper invocation: spawn `command`, feed raw `input` (the runner is
+ * responsible for the base64 wire format) and resolve the raw helper output.
+ * Tests inject a fake to assert command selection without real DPAPI.
+ */
+export type DpapiRunner = (command: string, args: string[], input: Buffer) => Promise<Buffer>
+
+/** Options of {@link dpapiProtector}; the fields are test-only seams. */
+export interface DpapiProtectorOptions {
+  /** Platform override; defaults to `process.platform`. */
+  platform?: NodeJS.Platform
+  /** Helper override; defaults to spawning the PowerShell process. */
+  run?: DpapiRunner
+}
+
+/**
  * Map a helper-process failure onto a protector error without echoing any output.
  *
- * @param error `execFile` error.
+ * A missing executable, a missing `ProtectedData` type and a timed-out helper
+ * all mean "this device cannot use DPAPI" and become `unavailable`; anything
+ * else means the helper ran and failed.
+ *
+ * @param error `execFile` error (or the runner's proxy error).
  * @param failure Code to use when the failure is not environmental.
  */
-function dpapiFailure(
-  error: HelperFailure,
-  failure: 'protect-failed' | 'unprotect-failed',
-): VaultProtectorError {
+function dpapiFailure(error: HelperFailure, failure: DpapiFailureCode): VaultProtectorError {
+  const timedOut = error.killed === true || error.code === 'ETIMEDOUT'
   if (
     error.code === 'ENOENT' ||
     error.code === 'EACCES' ||
-    error.code === DPAPI_UNAVAILABLE_EXIT
+    error.code === DPAPI_UNAVAILABLE_EXIT ||
+    timedOut
   ) {
     return new VaultProtectorError(
       'unavailable',
-      'DPAPI is unavailable: pwsh or the ProtectedData type could not be loaded',
+      'DPAPI is unavailable: no PowerShell helper could load ProtectedData',
     )
   }
   // Never include the child's stderr or stdout: either may quote the input.
@@ -243,38 +277,32 @@ function dpapiFailure(
 }
 
 /**
- * Run one DPAPI helper and decode its base64 stdout.
+ * Default runner: spawn one PowerShell host and decode its base64 stdout.
  *
- * @param script Helper script (protect or unprotect).
+ * @param command PowerShell executable.
+ * @param args Arguments built by {@link dpapiArgs}.
  * @param input Raw bytes to protect or unprotect.
- * @param failure Error code for a failed run.
  * @returns The helper's decoded output.
  */
-function runDpapi(
-  script: string,
-  input: Buffer,
-  failure: 'protect-failed' | 'unprotect-failed',
-): Promise<Buffer> {
-  if (process.platform !== 'win32') {
-    return Promise.reject(
-      new VaultProtectorError('unavailable', 'DPAPI is only available on Windows'),
-    )
-  }
-
+function spawnDpapiHelper(command: string, args: string[], input: Buffer): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
     const child = execFile(
-      'pwsh',
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+      command,
+      args,
       { timeout: DPAPI_TIMEOUT_MS, windowsHide: true, maxBuffer: 1024 * 1024 },
       (error, stdout) => {
         if (error) {
-          reject(dpapiFailure(error, failure))
+          reject(error)
           return
         }
         const text = String(stdout).trim()
         const decoded = Buffer.from(text, 'base64')
         if (text === '' || decoded.length === 0) {
-          reject(new VaultProtectorError(failure, 'DPAPI returned no usable output'))
+          // The mapper turns this into the caller's failure code; `code` is
+          // deliberately not an `unavailable` classification.
+          reject(Object.assign(new Error('DPAPI helper returned no usable output'), {
+            code: 'EMPTY_OUTPUT',
+          }))
           return
         }
         resolve(decoded)
@@ -288,19 +316,67 @@ function runDpapi(
 }
 
 /**
+ * Run one DPAPI operation, trying each PowerShell host in order.
+ *
+ * A helper that is missing, too slow or cannot load `ProtectedData` yields
+ * `unavailable`; the next helper is still tried (a machine may have
+ * `powershell.exe` only). A genuine DPAPI failure is remembered and reported
+ * when no helper succeeds.
+ *
+ * @param script Helper script (protect or unprotect).
+ * @param input Raw bytes to protect or unprotect.
+ * @param failure Error code for a failed run.
+ * @param options Platform and runner seams.
+ * @returns The helper's decoded output.
+ */
+async function runDpapi(
+  script: string,
+  input: Buffer,
+  failure: DpapiFailureCode,
+  options: DpapiProtectorOptions,
+): Promise<Buffer> {
+  if ((options.platform ?? process.platform) !== 'win32') {
+    throw new VaultProtectorError('unavailable', 'DPAPI is only available on Windows')
+  }
+
+  const run = options.run ?? spawnDpapiHelper
+  let firstFailure: VaultProtectorError | undefined
+  for (const command of DPAPI_HELPER_COMMANDS) {
+    try {
+      return await run(command, dpapiArgs(script), input)
+    } catch (error) {
+      const mapped =
+        error instanceof VaultProtectorError
+          ? error
+          : dpapiFailure(error as HelperFailure, failure)
+      if (mapped.code !== 'unavailable') firstFailure ??= mapped
+    }
+  }
+  throw (
+    firstFailure ??
+    new VaultProtectorError(
+      'unavailable',
+      'DPAPI is unavailable: no PowerShell helper could load ProtectedData',
+    )
+  )
+}
+
+/**
  * DPAPI protector (Windows only): protects the key for the current Windows user
- * by spawning `pwsh` and calling `System.Security.Cryptography.ProtectedData`
- * with `DataProtectionScope.CurrentUser`.
+ * by calling `System.Security.Cryptography.ProtectedData` with
+ * `DataProtectionScope.CurrentUser`.
  *
- * The child receives base64 on stdin and returns base64 on stdout; the raw key
- * never appears in argv or in an error message. Off Windows, or when `pwsh` or
- * the `ProtectedData` type is missing, both methods reject with
- * `VaultProtectorError('unavailable')` so `createVault` can fall back to the
- * passphrase protector (design §19.1-1).
+ * `pwsh` is tried first, then `powershell.exe`. The child receives base64 on
+ * stdin and returns base64 on stdout; the raw key never appears in argv or in an
+ * error message. Off Windows, or when neither host can load the DPAPI type, both
+ * methods reject with `VaultProtectorError('unavailable')` so `createVault` can
+ * fall back to the passphrase protector and expose that degradation (design
+ * §19.1-1).
  *
+ * @param options Platform and runner overrides, used by the unit tests.
  * @returns A DPAPI-backed key protector.
  */
-export function dpapiProtector(): KeyProtector {
+export function dpapiProtector(options: DpapiProtectorOptions = {}): KeyProtector {
   return {
     kind: 'dpapi',
     protect(key: Buffer): Promise<Buffer> {
@@ -309,7 +385,7 @@ export function dpapiProtector(): KeyProtector {
           new VaultProtectorError('protect-failed', 'DPAPI needs a non-empty key'),
         )
       }
-      return runDpapi(DPAPI_PROTECT_SCRIPT, key, 'protect-failed')
+      return runDpapi(DPAPI_PROTECT_SCRIPT, key, 'protect-failed', options)
     },
     unprotect(blob: Buffer): Promise<Buffer> {
       if (!Buffer.isBuffer(blob) || blob.length === 0) {
@@ -317,7 +393,7 @@ export function dpapiProtector(): KeyProtector {
           new VaultProtectorError('unprotect-failed', 'DPAPI needs a non-empty blob'),
         )
       }
-      return runDpapi(DPAPI_UNPROTECT_SCRIPT, blob, 'unprotect-failed')
+      return runDpapi(DPAPI_UNPROTECT_SCRIPT, blob, 'unprotect-failed', options)
     },
   }
 }

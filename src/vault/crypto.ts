@@ -35,8 +35,12 @@ const NONCE_BYTES = 12
 /** GCM authentication tag size in bytes. */
 const TAG_BYTES = 16
 
-/** Default scrypt cost parameter (2^15) when a key file does not say otherwise. */
-export const DEFAULT_SCRYPT_N = 32768
+/**
+ * Default scrypt cost parameter (2^17, design §11.2) when a key file does not
+ * say otherwise. The cost is persisted per key file, so changing this constant
+ * never makes an existing vault unreadable.
+ */
+export const DEFAULT_SCRYPT_N = 131072
 
 /** Default scrypt block-size parameter. */
 export const DEFAULT_SCRYPT_R = 8
@@ -44,7 +48,7 @@ export const DEFAULT_SCRYPT_R = 8
 /** Default scrypt parallelisation parameter. */
 export const DEFAULT_SCRYPT_P = 1
 
-/** Memory ceiling scrypt may use; 2^15/8/1 needs about 32 MiB. */
+/** Memory ceiling scrypt may use; 2^17/8/1 needs about 128 MiB. */
 const SCRYPT_MAXMEM = 256 * 1024 * 1024
 
 /** HKDF output ceiling of SHA-256 (255 * 32 bytes). */
@@ -227,9 +231,10 @@ function assertScryptParams(params: ScryptParams): void {
 /**
  * Derive a 32-byte key from a passphrase with scrypt.
  *
- * The vault uses N=2^15, r=8, p=1 and a 256 MiB `maxmem` ceiling so the default
+ * The vault uses N=2^17, r=8, p=1 and a 256 MiB `maxmem` ceiling so the default
  * parameters fit on every supported platform without native code. The output is
- * used both as the passphrase protector's KEK and as HKDF input for `KW`.
+ * used both as the passphrase protector's KEK and as HKDF input for `KW`, so it
+ * is key material and callers must zeroize it.
  *
  * @param passphrase User passphrase; the empty string is allowed but weak.
  * @param params Cost parameters and salt from the key file.
@@ -277,7 +282,31 @@ export function zeroize(buf: Buffer | undefined): void {
   if (Buffer.isBuffer(buf)) buf.fill(0)
 }
 
-let cachedDeviceSecret: Buffer | undefined
+/**
+ * Where a machine binding came from. The source is persisted in
+ * `vault-key.json` and must be reused at unlock time: a key file initialized
+ * with the portable fallback must never be checked against a later MachineGuid
+ * read (and vice versa), otherwise a transient registry failure would brick the
+ * vault on its own machine.
+ */
+export type DeviceBindingSource = 'machine-guid' | 'host-fallback'
+
+/** A machine identity digest and the source that produced it. */
+export interface DeviceIdentity {
+  /** Source that produced {@link DeviceIdentity.secret}. */
+  source: DeviceBindingSource
+  /** 32-byte sha256 digest of the source value. */
+  secret: Buffer
+}
+
+/** Time one `reg query` MachineGuid read may take. */
+const MACHINE_GUID_TIMEOUT_MS = 5000
+
+/** Attempts of one MachineGuid read; a persisted binding must be reproducible. */
+const MACHINE_GUID_ATTEMPTS = 2
+
+let machineGuidReaderForTests: (() => string | undefined) | undefined
+let cachedMachineGuidSecret: Buffer | undefined
 
 /** Sha256 of a labelled machine identity. */
 function sha256(value: string | Buffer): Buffer {
@@ -293,63 +322,114 @@ function safeRead(read: () => string): string {
 }
 
 /**
- * Best-effort machine identity used for the vault device binding.
+ * Read `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` without a shell.
  *
- * On Windows the value is `sha256(MachineGuid)` read through `reg query` without
- * a shell (2 s timeout). Everywhere else — and whenever that lookup fails — it
- * falls back to `sha256(hostname + username + homedir + platform)`. The result is
- * cached for the process because the machine does not change under us.
- *
- * This is a binding tag, not a secret: it never leaves the device and is only
- * compared inside `vault-key.json`'s `device_binding.id`.
- *
- * @returns A 32-byte machine-bound digest.
+ * @returns The raw GUID, or `undefined` when the registry is unreadable.
  */
-export function deviceSecret(): Buffer {
-  if (cachedDeviceSecret !== undefined) return Buffer.from(cachedDeviceSecret)
-
-  let secret: Buffer | undefined
-  if (process.platform === 'win32') {
-    try {
-      const output = execFileSync(
-        'reg',
-        ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'],
-        {
-          encoding: 'utf8',
-          timeout: 2000,
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'ignore'],
-        },
-      )
-      const match = /MachineGuid\s+REG_SZ\s+(\S+)/i.exec(String(output))
-      if (match?.[1] !== undefined) secret = sha256(match[1])
-    } catch {
-      // No registry access (or no Windows): fall through to the portable digest.
-    }
+function readMachineGuid(): string | undefined {
+  if (process.platform !== 'win32') return undefined
+  try {
+    const output = execFileSync(
+      'reg',
+      ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'],
+      {
+        encoding: 'utf8',
+        timeout: MACHINE_GUID_TIMEOUT_MS,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      },
+    )
+    const match = /MachineGuid\s+REG_SZ\s+(\S+)/i.exec(String(output))
+    return match?.[1]
+  } catch {
+    return undefined
   }
-
-  if (secret === undefined) {
-    const identity = [
-      safeRead(hostname),
-      safeRead(() => userInfo().username),
-      safeRead(homedir),
-      process.platform,
-    ].join('\u0000')
-    secret = sha256(identity)
-  }
-
-  cachedDeviceSecret = secret
-  return Buffer.from(secret)
 }
 
 /**
- * Test-only seam: replace or clear the cached device secret.
+ * Digest of the current Windows MachineGuid, retried once.
  *
- * Production code never calls this. Tests use it to make the machine identity
- * deterministic without touching the registry.
+ * A successful read is cached for the process. Failures are deliberately not
+ * cached: a later unlock may read the registry again.
  *
- * @param secret Buffer to cache, or `null` to drop the cache and re-read.
+ * @returns A 32-byte digest, or `undefined` when the machine GUID is unreadable.
  */
-export function __setDeviceSecretForTests(secret: Buffer | null): void {
-  cachedDeviceSecret = secret === null ? undefined : Buffer.from(secret)
+function machineGuidSecret(): Buffer | undefined {
+  if (cachedMachineGuidSecret !== undefined) return Buffer.from(cachedMachineGuidSecret)
+  const read = machineGuidReaderForTests ?? readMachineGuid
+  for (let attempt = 0; attempt < MACHINE_GUID_ATTEMPTS; attempt += 1) {
+    let guid: string | undefined
+    try {
+      guid = read()
+    } catch {
+      guid = undefined
+    }
+    if (guid !== undefined && guid.length > 0) {
+      cachedMachineGuidSecret = sha256(guid)
+      return Buffer.from(cachedMachineGuidSecret)
+    }
+  }
+  return undefined
+}
+
+/** Digest of the portable host identity used when MachineGuid is unavailable. */
+function hostFallbackSecret(): Buffer {
+  const identity = [
+    safeRead(hostname),
+    safeRead(() => userInfo().username),
+    safeRead(homedir),
+    process.platform,
+  ].join('\u0000')
+  return sha256(identity)
+}
+
+/**
+ * Resolve the machine identity for a **new** key file.
+ *
+ * Prefers `sha256(MachineGuid)` on Windows and falls back to
+ * `sha256(hostname + username + homedir + platform)` when the registry is
+ * unreadable (or on other platforms). The chosen source is persisted, so a
+ * fallback initialization is not a transient decision.
+ *
+ * This is a binding tag, not a secret: it never leaves the device and is only
+ * compared inside `vault-key.json`'s `device_binding`.
+ *
+ * @returns The identity and its source.
+ */
+export function deviceIdentity(): DeviceIdentity {
+  const machine = machineGuidSecret()
+  if (machine !== undefined) return { source: 'machine-guid', secret: machine }
+  return { source: 'host-fallback', secret: hostFallbackSecret() }
+}
+
+/**
+ * Recompute the identity of a **persisted** binding source.
+ *
+ * Never falls back to another source: `machine-guid` returns `undefined` when
+ * the registry cannot be read (retried once), so the caller can report a
+ * readable `device-mismatch` instead of silently comparing a different digest.
+ *
+ * @param source Source recorded in the key file.
+ * @returns The identity, or `undefined` when a machine-guid read failed.
+ */
+export function deviceIdentityForSource(source: DeviceBindingSource): DeviceIdentity | undefined {
+  if (source === 'host-fallback') return { source, secret: hostFallbackSecret() }
+  const secret = machineGuidSecret()
+  return secret === undefined ? undefined : { source: 'machine-guid', secret }
+}
+
+/**
+ * Test-only seam: override or clear the MachineGuid reader.
+ *
+ * Production code never calls this. Tests use it to force a readable GUID, to
+ * simulate a registry failure, or (`null`) to restore the real reader and drop
+ * the cached digest.
+ *
+ * @param reader Reader of the raw GUID, or `null` to restore the real one.
+ */
+export function __setMachineGuidReaderForTests(
+  reader: (() => string | undefined) | null,
+): void {
+  machineGuidReaderForTests = reader ?? undefined
+  cachedMachineGuidSecret = undefined
 }
