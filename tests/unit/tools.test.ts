@@ -1,12 +1,13 @@
-import { after, test } from 'node:test'
+﻿import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { apply, inject, name } from '../../src/index.ts'
 import { Config } from '../../src/config.ts'
 import type { DreamTimer } from '../../src/dream/scheduler.ts'
+import { projectKeyOf, readProjectRoots } from '../../src/project/index.ts'
 import { openDb } from '../../src/store/db.ts'
 
 interface RegisteredTool {
@@ -396,7 +397,7 @@ test('apply arms the dream scheduler through an injected timer and the pre-step 
 
     const results = await harness.emitPreStep()
 
-    assert.deepEqual(results, [{ kind: 'reject' }, { kind: 'reject' }])
+    assert.deepEqual(results, [{ kind: 'reject' }, { kind: 'reject' }, { kind: 'reject' }])
     assert.equal(fake.pending, 2, 'the idle timer was replaced, not duplicated')
     assert.ok(fake.armed.length >= 3, 'the pre-step re-armed the idle timer')
     assert.ok(fake.cleared >= 1, 'the previous idle timer was cleared')
@@ -448,7 +449,7 @@ test('a throwing host timer cannot break plugin load or a pre-step', async () =>
     apply(harness.ctx, Config({ dataDir: makeDataDir() }), { schedulerTimer: throwingTimer })
   })
   try {
-    assert.deepEqual(await harness.emitPreStep(), [{ kind: 'reject' }, { kind: 'reject' }])
+    assert.deepEqual(await harness.emitPreStep(), [{ kind: 'reject' }, { kind: 'reject' }, { kind: 'reject' }])
   } finally {
     harness.dispose()
   }
@@ -509,6 +510,82 @@ test('a search that revives an L3 memory promotes it back to L2', async () => {
       assert.deepEqual(actions, ['revive'])
     } finally {
       verify.close()
+    }
+  } finally {
+    harness.dispose()
+  }
+})
+
+
+test('/memory project refreshes the current agent project index and reports the counts', async () => {
+  const dataDir = makeDataDir()
+  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-cmd-project-'))
+  createdDirs.push(root)
+  writeFileSync(join(root, 'AGENTS.md'), '# Rules\n\nFollow the plan.\n')
+  writeFileSync(join(root, 'README.md'), '# Readme\n\n')
+  const harness = makeHarness({ commands: true })
+  apply(harness.ctx, Config({ dataDir }))
+  try {
+    const command = harness.commands.get('memory')!
+    assert.match(command.input?.hint ?? '', /project/)
+    const agent = { session: { header: { cwd: root } } }
+
+    const first = await command.handler({ rawInput: 'project', agent })
+    assert.equal(first.kind, 'success', first.text)
+    assert.ok(first.text.includes(projectKeyOf(root)), first.text)
+    assert.match(first.text, /added 2/)
+    assert.match(first.text, /updated 0/)
+    assert.match(first.text, /removed 0/)
+    assert.match(first.text, /unchanged 0/)
+    assert.match(first.text, /skipped/)
+
+    const second = await command.handler({ rawInput: 'project', agent })
+    assert.equal(second.kind, 'success', second.text)
+    assert.match(second.text, /added 0/)
+    assert.match(second.text, /unchanged 2/)
+
+    const noAgent = await command.handler({ rawInput: 'project' })
+    assert.equal(noAgent.kind, 'error')
+    assert.match(noAgent.text, /cwd/)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('the pre-step registers the session cwd and refreshes the project index in the background', async () => {
+  const dataDir = makeDataDir()
+  const root = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-bg-project-'))
+  createdDirs.push(root)
+  writeFileSync(join(root, 'AGENTS.md'), '# Rules\n')
+  writeFileSync(join(root, 'src.ts'), 'export const x = 1\n')
+  const harness = makeHarness()
+  apply(harness.ctx, Config({ dataDir }))
+  try {
+    const agent = {
+      id: 'agent-project-background',
+      session: { id: 'session-project-background', header: { cwd: root }, deriveMessages: () => [] },
+    }
+    await harness.emitPreStep({ agent })
+
+    const db = openDb(dataDir)
+    try {
+      const deadline = Date.now() + 5000
+      let rows = 0
+      while (Date.now() < deadline) {
+        rows = Number(
+          (
+            db
+              .prepare("SELECT COUNT(*) AS total FROM memories WHERE kind = 'project_index'")
+              .get() as { total: number }
+          ).total,
+        )
+        if (rows > 0) break
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      assert.ok(rows >= 2, 'the background refresh indexed the session project')
+      assert.deepEqual(readProjectRoots(db), [projectKeyOf(root)])
+    } finally {
+      db.close()
     }
   } finally {
     harness.dispose()

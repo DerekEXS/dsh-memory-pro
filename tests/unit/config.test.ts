@@ -60,6 +60,27 @@ test('Config resolves the design defaults for every group', () => {
   assert.equal(config.retrieval.minVectorSimilarity, 0.2)
   assert.equal(config.retrieval.candidateLimit, 50)
   assert.equal(config.retrieval.topK, 20)
+  assert.equal(config.project.enabled, true)
+  assert.equal(config.project.maxFiles, 500)
+  assert.equal(config.project.maxFileBytes, 524288)
+  assert.equal(config.project.gitignore, true)
+  assert.equal(config.project.projectMaxTokens, 600)
+  assert.equal(config.project.refreshMinutes, 30)
+  assert.deepEqual(config.project.docNames, ['AGENTS.md', 'CLAUDE.md', 'README.md'])
+})
+
+test('Config resolves project overrides while keeping the sibling defaults', () => {
+  const config = Config({
+    project: { maxFiles: 20, gitignore: false, docNames: ['AGENTS.md'] },
+  })
+
+  assert.equal(config.project.maxFiles, 20)
+  assert.equal(config.project.gitignore, false)
+  assert.deepEqual(config.project.docNames, ['AGENTS.md'])
+  assert.equal(config.project.maxFileBytes, 524288)
+  assert.equal(config.project.projectMaxTokens, 600)
+  assert.equal(config.project.refreshMinutes, 30)
+  assert.equal(config.project.enabled, true)
 })
 
 test('Config keeps sibling defaults when one group is partially overridden', () => {

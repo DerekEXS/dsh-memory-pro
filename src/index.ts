@@ -21,6 +21,16 @@ import {
   type LlmJsonGenerator,
 } from './model/extractor.ts'
 import { createReranker } from './model/rerank.ts'
+import { renderProjectBlock, type ProjectBlock } from './project/block.ts'
+import {
+  projectKeyOf,
+  readProjectRoots,
+  refreshProjects,
+  registerProjectRoot,
+  syncProjectIndex,
+  type ProjectSyncStats,
+} from './project/index.ts'
+import { scanProject } from './project/scan.ts'
 import {
   createPipeline,
   type PipelineConfig,
@@ -319,6 +329,8 @@ function warnExtraction(ctx: Context, message: string, error?: unknown): void {
 interface CommandInvocation {
   /** Everything the user typed after `/memory`. */
   rawInput?: string
+  /** Agent that issued the command; `/memory project` reads its session cwd. */
+  agent?: unknown
 }
 
 /** What a command handler returns to the adapter. */
@@ -459,6 +471,57 @@ function dreamSummary(stats: DreamStats, trigger: string): string {
   return `dream (${trigger}) at ${new Date(stats.ranAt).toISOString()}: ${stats.tierChanges} tier change(s), ${stats.forgotten} forgotten, ${stats.hitsPruned} hit(s) pruned, ${
     stats.vacuumed ? 'vacuumed' : 'no vacuum'
   }${warnings}`
+}
+
+/**
+ * One-line project-index report printed by `/memory project`.
+ *
+ * @param projectKey Normalized project key that was refreshed.
+ * @param stats Sync statistics of the refresh.
+ * @returns A compact human-readable summary.
+ */
+function projectSummary(projectKey: string, stats: ProjectSyncStats): string {
+  const notes: string[] = []
+  if (stats.truncated) notes.push('scan truncated at project.maxFiles')
+  const suffix = notes.length === 0 ? '' : ` · ${notes.join(' · ')}`
+  return (
+    `project index ${projectKey}: added ${stats.added}, updated ${stats.updated}, ` +
+    `removed ${stats.removed}, unchanged ${stats.unchanged} · ` +
+    `skipped ${stats.skipped.binary} binary, ${stats.skipped.tooLarge} too large, ` +
+    `${stats.skipped.ignored} ignored${suffix}`
+  )
+}
+
+/**
+ * Session cwd of a live agent or structural test double, when readable.
+ *
+ * @param agent Agent-like value; any shape may arrive from the host or a test.
+ * @returns The trimmed cwd, or `undefined`.
+ */
+function agentCwdOf(agent: unknown): string | undefined {
+  try {
+    const cwd = (
+      agent as { session?: { header?: { cwd?: unknown } | null } | null } | null
+    )?.session?.header?.cwd
+    return typeof cwd === 'string' && cwd.trim() !== '' ? cwd.trim() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Read the agent out of an `agent/pre-step` payload.
+ *
+ * @param payload Waterfall payload.
+ * @returns The live agent, or `undefined` for a foreign payload.
+ */
+function payloadAgentOf(payload: unknown): unknown {
+  try {
+    if (payload === null || typeof payload !== 'object') return undefined
+    return (payload as { agent?: unknown }).agent
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -1080,6 +1143,113 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   const db = openDb(dataDir)
   const lockPath = join(dataDir, 'memory.lock')
 
+  // Project knowledge index (T13, design §10/§19.1-7). Root registration,
+  // background refresh and block rendering live beside the injector because both
+  // the pre-step and `/memory project` need them; none of it touches a model.
+  const projectConfig = config.project
+  const projectEnabled = projectConfig.enabled !== false
+  /** Last refresh attempt per normalized root, for the `refreshMinutes` rule. */
+  const projectLastRefresh = new Map<string, number>()
+
+  /**
+   * Register the project of one agent and report its normalized key.
+   *
+   * @param agent Live agent or structural test double.
+   * @returns The key, or `undefined` when the agent carries no cwd.
+   */
+  const registerAgentProject = (agent: unknown): string | undefined => {
+    const cwd = agentCwdOf(agent)
+    if (cwd === undefined) return undefined
+    try {
+      registerProjectRoot(db, cwd)
+    } catch {
+      // Registration is bookkeeping: the block and the command still work.
+    }
+    return projectKeyOf(cwd)
+  }
+
+  /**
+   * Render the `<project-context>` block of one agent, degrading failures to no block.
+   *
+   * @param agent Live agent or structural test double.
+   * @returns The block, or `null` when disabled, keyless or unindexed.
+   */
+  const projectBlockFor = async (agent: unknown): Promise<ProjectBlock | null> => {
+    if (!projectEnabled || config.injection.includeProjectIndex === false) return null
+    const cwd = agentCwdOf(agent)
+    if (cwd === undefined) return null
+    try {
+      return await renderProjectBlock(db, {
+        projectKey: projectKeyOf(cwd),
+        root: projectKeyOf(cwd),
+        docNames: projectConfig.docNames,
+        maxTokens: projectConfig.projectMaxTokens,
+      })
+    } catch (error) {
+      warnExtraction(ctx, 'project context rendering failed', error)
+      return null
+    }
+  }
+
+  /**
+   * Refresh one set of roots now and stamp the staleness clock.
+   *
+   * @param roots Roots to refresh; normalized and deduplicated.
+   * @param signal Optional cancellation forwarded to the refresh.
+   * @returns Indexed-row and error counts of the refresh.
+   */
+  const refreshProjectRoots = async (
+    roots: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<{ indexed: number; errors: string[] }> => {
+    if (!projectEnabled || roots.length === 0) return { indexed: 0, errors: [] }
+    const normalized = [...new Set(roots.map((root) => projectKeyOf(root)))]
+    const result = await refreshProjects(db, {
+      roots: normalized,
+      scan: scanProject,
+      config: {
+        maxFiles: projectConfig.maxFiles,
+        maxFileBytes: projectConfig.maxFileBytes,
+        gitignore: projectConfig.gitignore,
+      },
+      signal,
+    })
+    const at = nowMs()
+    for (const root of normalized) projectLastRefresh.set(root, at)
+    return result
+  }
+
+  /**
+   * Fire-and-forget refresh of the registered roots whose TTL expired.
+   *
+   * Runs outside the step so a slow scan never delays a turn; failures are one
+   * warning and the next pre-step retries. The refresh stamp is written before
+   * the scan starts so overlapping pre-steps cannot launch a second scan for the
+   * same root.
+   */
+  const scheduleStaleProjectRefresh = (): void => {
+    if (!projectEnabled) return
+    const roots = readProjectRoots(db)
+    if (roots.length === 0) return
+    const now = nowMs()
+    const intervalMs = Math.max(1, Math.floor(projectConfig.refreshMinutes)) * 60_000
+    const stale = roots.filter((root) => {
+      const last = projectLastRefresh.get(root)
+      return last === undefined || now - last >= intervalMs
+    })
+    if (stale.length === 0) return
+    for (const root of stale) projectLastRefresh.set(root, now)
+    void refreshProjectRoots(stale)
+      .then((result) => {
+        if (result.errors.length > 0) {
+          warnExtraction(ctx, `project index refresh degraded: ${redactSecrets(result.errors.join('; '))}`)
+        }
+      })
+      .catch((error) => {
+        warnExtraction(ctx, 'project index refresh failed', error)
+      })
+  }
+
   let runtime: RetrievalRuntime | null = null
   const retrieval = (): RetrievalRuntime => (runtime ??= createRetrievalRuntime(db, config, ctx))
   const search = async (input: SearchInput): Promise<SearchOutput> => {
@@ -1112,6 +1282,9 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         const shared = retrieval()
         return { embedder: shared.embedder, vectorIndex: shared.vectorIndex }
       },
+      // The project segment is rendered from the index rows of the agent cwd;
+      // when the project was never indexed (or is disabled) this is `null`.
+      projectBlock: projectBlockFor,
     },
     config.injection,
   )
@@ -1120,6 +1293,29 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     runtime = null
     db.close()
   }, 'dsh-memory-pro: close memory database')
+
+  // Project roots are learned from live sessions: the first pre-step of a cwd
+  // registers it (bounded registry) and schedules a background refresh when the
+  // root is stale. Registered before the injector so a later turn of this
+  // session finds the index rows; the refresh itself never blocks the step.
+  ctx.effect(
+    () =>
+      ctx.on(
+        'agent/pre-step',
+        (payload: unknown, next: () => Promise<PreStepDecision>) => {
+          try {
+            if (projectEnabled) {
+              const agent = payloadAgentOf(payload)
+              if (registerAgentProject(agent) !== undefined) scheduleStaleProjectRefresh()
+            }
+          } catch {
+            // Root bookkeeping must never disturb a step.
+          }
+          return next()
+        },
+      ),
+    'dsh-memory-pro: register project roots',
+  )
 
   // The host owns the listener's lifetime once the fiber unloads; keeping the
   // disposer in an effect makes that explicit (R11).
@@ -1157,7 +1353,12 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
               db,
               generate: semanticGenerator,
               embedder: similarity?.embedder ?? null,
-              // T13 injects the project-index refresher here.
+              // The semantic phase refreshes every registered project; the
+              // refresh costs no model call and is cancelled by the run signal.
+              projectRefresher: async (signal?: AbortSignal) =>
+                projectEnabled
+                  ? await refreshProjectRoots(readProjectRoots(db), signal)
+                  : { indexed: 0, errors: [] },
               now: nowMs,
               logger: dreamLogger,
             },
@@ -1210,12 +1411,50 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         commands.register({
           name: 'memory',
           description:
-            'Show long-term memory statistics, or run the dream maintenance task now with /memory dream.',
-          input: { hint: '[dream]' },
+            'Show long-term memory statistics, run the dream maintenance task now with /memory dream, or refresh the project knowledge index with /memory project.',
+          input: { hint: '[dream|project]' },
           async handler(invocation: CommandInvocation): Promise<CommandResult> {
             const raw =
               typeof invocation?.rawInput === 'string' ? invocation.rawInput.trim() : ''
             if (raw === '') return { kind: 'success', text: memorySummary(db) }
+            if (raw === 'project') {
+              if (!projectEnabled) {
+                return {
+                  kind: 'error',
+                  text: 'project index is disabled: set project.enabled = true to index this repository',
+                }
+              }
+              const projectKey = registerAgentProject(invocation?.agent)
+              if (projectKey === undefined) {
+                return {
+                  kind: 'error',
+                  text: 'project index needs an agent with a session cwd',
+                }
+              }
+              try {
+                const scanned = await scanProject(projectKey, {
+                  maxFiles: projectConfig.maxFiles,
+                  maxFileBytes: projectConfig.maxFileBytes,
+                  gitignore: projectConfig.gitignore,
+                })
+                const stats = await syncProjectIndex(db, {
+                  projectKey,
+                  root: projectKey,
+                  files: scanned.files,
+                  skipped: scanned.skipped,
+                  truncated: scanned.truncated,
+                })
+                projectLastRefresh.set(projectKey, nowMs())
+                return { kind: 'success', text: projectSummary(projectKey, stats) }
+              } catch (error) {
+                return {
+                  kind: 'error',
+                  text: `project index refresh failed: ${redactSecrets(
+                    error instanceof Error ? error.message : String(error),
+                  )}`,
+                }
+              }
+            }
             if (raw === 'dream') {
               if (!config.dream.enabled) {
                 return {
@@ -1234,7 +1473,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
             }
             return {
               kind: 'error',
-              text: `unknown /memory argument "${raw}" (supported: dream)`,
+              text: `unknown /memory argument "${raw}" (supported: dream, project)`,
             }
           },
         }),

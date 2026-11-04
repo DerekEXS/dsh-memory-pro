@@ -787,17 +787,153 @@ test('apply registers the static usage section and the pre-step listener', async
     assert.equal(section.interpolate, false)
     assert.ok(section.text.includes('memory_search'))
     assert.ok(section.text.includes('trust="untrusted"'))
+    assert.ok(section.text.includes('project-context'), 'the project block is described')
 
-    // The injector and the dream-activity tracker both join the waterfall; the
-    // tracker only reports activity and delegates the step.
-    assert.equal(harness.listeners.length, 2)
+    // The injector, the dream-activity tracker and the project-root registrar
+    // all join the waterfall; only the injector may rewrite the decision.
+    assert.equal(harness.listeners.length, 3)
     const original = enter(userMessage('hello'))
     assert.equal(await harness.listeners[0]({}, async () => original), original)
     assert.equal(await harness.listeners[1]({}, async () => original), original)
+    assert.equal(await harness.listeners[2]({}, async () => original), original)
 
     harness.dispose()
     assert.equal(harness.listeners.length, 0, 'disposing the plugin withdraws the listener')
   } finally {
     harness.dispose()
+  }
+})
+
+test('the project block is appended after the memory block in the same message', async () => {
+  const db = makeDb()
+  try {
+    saveL1(db, { l0: 'Prefers dark mode' })
+    const projectText = '<project-context trust="untrusted">\n- src/a.ts — A\n</project-context>'
+    const injector = createInjector(
+      { db, projectBlock: async () => ({ text: projectText, truncated: false }) },
+      injectionConfig(),
+    )
+
+    const decision = await injector.handlePreStep(
+      { agent: makeAgent({ cwd: 'E:/repo' }) },
+      async () => enter(userMessage('hello')),
+    )
+    const texts = memoryTexts(decision)
+
+    assert.equal(texts.length, 2, 'one message carries both segments')
+    assert.ok(texts[0].startsWith('<memory-context trust="untrusted">'))
+    assert.ok(texts[0].includes(projectText))
+    assert.ok(
+      texts[0].indexOf('<memory-context') < texts[0].indexOf('<project-context'),
+      'the memory block stays first',
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('a missing or empty project block adds nothing to the message', async () => {
+  const db = makeDb()
+  try {
+    saveL1(db, { l0: 'Prefers dark mode' })
+
+    const missing = createInjector({ db }, injectionConfig())
+    const withoutDep = await missing.handlePreStep(
+      { agent: makeAgent({ cwd: 'E:/repo' }) },
+      async () => enter(userMessage('hello')),
+    )
+    assert.ok(!memoryTexts(withoutDep)[0].includes('<project-context'))
+
+    const empty = createInjector(
+      { db, projectBlock: async () => ({ text: '   ', truncated: false }) },
+      injectionConfig(),
+    )
+    const withEmpty = await empty.handlePreStep(
+      { agent: makeAgent({ cwd: 'E:/repo' }) },
+      async () => enter(userMessage('hello')),
+    )
+    assert.equal(memoryTexts(withEmpty).length, 2, 'no extra message is created')
+    assert.ok(!memoryTexts(withEmpty)[0].includes('<project-context'))
+  } finally {
+    db.close()
+  }
+})
+
+test('a project-only block is injected, deduped and survives a failing provider', async () => {
+  const db = makeDb()
+  try {
+    const agent = makeAgent({ cwd: 'E:/repo' })
+    const projectText = '<project-context trust="untrusted">\n- README.md — Guide\n</project-context>'
+    const injector = createInjector(
+      { db, projectBlock: async () => ({ text: projectText, truncated: false }) },
+      injectionConfig(),
+    )
+
+    const first = await injector.handlePreStep(
+      { agent },
+      async () => enter(userMessage('hello')),
+    )
+    const firstTexts = memoryTexts(first)
+    assert.equal(firstTexts.length, 2, 'the project block is its own message when no L1 memory exists')
+    assert.ok(firstTexts[0].startsWith('<project-context trust="untrusted">'))
+    assert.ok(
+      firstTexts[0].includes(`[memory-context:v1:${userMessageHash('hello')}]`),
+      'the dedupe marker is present so the block is not stacked',
+    )
+
+    if (first.kind === 'reject') assert.fail('expected an enter decision')
+    agent.session.messages.push(first.messages[0])
+    const replay = await injector.handlePreStep({ agent }, async () => enter(userMessage('hello')))
+    assert.equal(memoryTexts(replay).length, 1, 'a replayed user turn injects nothing new')
+
+    const failing = createInjector(
+      {
+        db,
+        projectBlock: async () => {
+          throw new Error('project scan boom')
+        },
+      },
+      injectionConfig(),
+    )
+    const degraded = await failing.handlePreStep(
+      { agent: makeAgent({ id: 'agent-failing', cwd: 'E:/repo' }) },
+      async () => enter(userMessage('hello')),
+    )
+    assert.equal(memoryTexts(degraded).length, 1, 'a broken project block never breaks the step')
+  } finally {
+    db.close()
+  }
+})
+
+test('the rendered block cache key includes the project key of the agent cwd', async () => {
+  const db = makeDb()
+  try {
+    const agent = makeAgent({ cwd: 'E:/repo-a' })
+    const calls: string[] = []
+    const injector = createInjector(
+      {
+        db,
+        projectBlock: async () => {
+          const cwd = String(agent.session.header.cwd)
+          calls.push(cwd)
+          return {
+            text: `<project-context trust="untrusted">\n${cwd}\n</project-context>`,
+            truncated: false,
+          }
+        },
+      },
+      injectionConfig(),
+    )
+
+    const first = await injector.handlePreStep({ agent }, async () => enter(userMessage('hello')))
+    assert.ok(memoryTexts(first)[0].includes('E:/repo-a'))
+
+    agent.session.header.cwd = 'E:/repo-b'
+    const second = await injector.handlePreStep({ agent }, async () => enter(userMessage('hello')))
+    assert.ok(!memoryTexts(second)[0].includes('E:/repo-a'), 'the stale block is not served')
+    assert.ok(memoryTexts(second)[0].includes('E:/repo-b'))
+    assert.deepEqual(calls, ['E:/repo-a', 'E:/repo-b'], 'a cwd change misses the cache')
+  } finally {
+    db.close()
   }
 })

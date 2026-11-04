@@ -1,0 +1,370 @@
+/**
+ * Project file scanner (design §6, §10, T13).
+ *
+ * The project knowledge index is a list of pointers, not a copy of the
+ * repository (design §8.2): every file that passes the allowlist becomes one
+ * `project_index` memory whose `l0` is `path — title` and whose `provenance`
+ * carries the content hash. Reading the file itself is always delegated to the
+ * agent's own `read`/`glob` tools, so this module only has to answer three
+ * questions per refresh: which files exist, which are text, and which of them
+ * changed since the last scan.
+ *
+ * Why a hand-written walk instead of a glob dependency: the plugin ships with
+ * zero runtime dependencies, the ignore set is a fixed list of build/VCS
+ * directories, and the gitignore subset is deliberately small (comments,
+ * trailing-slash directories, root anchoring and a single-level `*`). Anything
+ * more would need the real gitignore engine and is out of scope; a pattern the
+ * subset does not understand is simply not applied.
+ *
+ * The scan is bounded and deterministic. `maxFileBytes` is checked before a file
+ * is read, only the first {@link BINARY_SNIFF_BYTES} decide whether a file is
+ * binary, `maxFiles` caps how many files are read at all, and paths are emitted
+ * sorted and posix-style (`/`) so a Windows and a Linux index of the same
+ * repository compare equal.
+ */
+import { createHash } from 'node:crypto'
+import { readdir, readFile, stat } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+
+/** One text file accepted into the project index. */
+export interface ProjectFile {
+  /** Repository-relative path with `/` separators. */
+  path: string
+  /** File size in bytes. */
+  size: number
+  /** Last modification time in epoch milliseconds. */
+  mtime: number
+  /** SHA-256 hex digest of `text`. */
+  hash: string
+  /** Full decoded UTF-8 text. */
+  text: string
+}
+
+/** Counts of the candidates one scan rejected, by reason. */
+export interface ScanSkipped {
+  /** Files whose first bytes contain a NUL byte. */
+  binary: number
+  /** Files larger than `maxFileBytes`. */
+  tooLarge: number
+  /** Files excluded by the root `.gitignore` subset. */
+  ignored: number
+}
+
+/** Result of one project scan. */
+export interface ScanResult {
+  /** Accepted files, sorted by `path`. */
+  files: ProjectFile[]
+  /** Rejected candidate counts. */
+  skipped: ScanSkipped
+  /** Whether `maxFiles` hid further readable files from the scan. */
+  truncated: boolean
+}
+
+/** Options of one scan. */
+export interface ScanProjectOptions {
+  /** Most files returned; further readable files are reported as truncated. */
+  maxFiles: number
+  /** Files above this size are counted as `tooLarge` and never read. */
+  maxFileBytes: number
+  /** Whether the root `.gitignore` subset is applied. */
+  gitignore: boolean
+}
+
+/** Directories never walked, regardless of `.gitignore`. */
+export const IGNORED_DIRECTORIES: ReadonlySet<string> = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  'out',
+  '.next',
+  '.cache',
+  'coverage',
+  'vendor',
+  'tmp',
+  'temp',
+  '.venv',
+  '__pycache__',
+  '.turbo',
+])
+
+/**
+ * Extensions indexed as text.
+ *
+ * The allowlist keeps the index to source and documentation: a repository is
+ * full of binaries with text-like extensions nowhere near their name, and the
+ * scanner cannot afford to open every one of them.
+ */
+export const TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
+  'md',
+  'txt',
+  'ts',
+  'tsx',
+  'js',
+  'jsx',
+  'py',
+  'go',
+  'rs',
+  'java',
+  'kt',
+  'c',
+  'cpp',
+  'h',
+  'hpp',
+  'json',
+  'yaml',
+  'yml',
+  'toml',
+  'sql',
+  'sh',
+  'ps1',
+  'css',
+  'html',
+  'vue',
+  'svelte',
+])
+
+/** How many leading bytes are checked for a NUL byte. */
+const BINARY_SNIFF_BYTES = 8192
+
+/** One candidate file found by the walk, before its text is read. */
+interface Candidate {
+  path: string
+  size: number
+  mtime: number
+}
+
+/** One parsed `.gitignore` line. */
+interface IgnoreRule {
+  /** Match pattern over the candidate path (or its basename). */
+  regex: RegExp
+  /** Whether the pattern contains a `/`, which anchors it below the root. */
+  hasSlash: boolean
+  /** A trailing-slash pattern only matches directories. */
+  directoryOnly: boolean
+}
+
+/**
+ * Turn one glob pattern into an anchored regular expression.
+ *
+ * Only `*` is special: it matches within one path segment. Everything else is
+ * escaped, so a pattern such as `a+b.txt` matches literally.
+ *
+ * @param pattern Pattern without a trailing slash.
+ * @returns A regex that matches a whole path or basename.
+ */
+function globToRegExp(pattern: string): RegExp {
+  let source = ''
+  for (const character of pattern) {
+    if (character === '*') source += '[^/]*'
+    else source += character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  }
+  return new RegExp(`^${source}$`)
+}
+
+/**
+ * Parse the root `.gitignore` subset.
+ *
+ * Supported: blank lines, `#` comments, `/`-anchored patterns, trailing-slash
+ * directory patterns and `*` inside one segment. Negation (`!`) and `**` are not
+ * supported; such lines are ignored rather than misapplied.
+ *
+ * @param text Raw `.gitignore` content.
+ * @returns Parsed rules in file order.
+ */
+export function parseGitignore(text: string): IgnoreRule[] {
+  const rules: IgnoreRule[] = []
+  for (const raw of text.split(/\r?\n/)) {
+    let pattern = raw.trim()
+    if (pattern === '' || pattern.startsWith('#')) continue
+    if (pattern.startsWith('!')) continue
+    const directoryOnly = pattern.endsWith('/')
+    if (directoryOnly) pattern = pattern.slice(0, -1)
+    if (pattern.startsWith('/')) pattern = pattern.slice(1)
+    if (pattern === '') continue
+    const hasSlash = pattern.includes('/')
+    rules.push({ regex: globToRegExp(pattern), hasSlash, directoryOnly })
+  }
+  return rules
+}
+
+/**
+ * Whether one path (or basename) matches an ignore rule.
+ *
+ * @param target Relative path or basename.
+ * @param rule Parsed rule.
+ * @returns `true` when the rule applies.
+ */
+function matchesRule(target: string, rule: IgnoreRule): boolean {
+  const value = rule.hasSlash ? target : (target.split('/').at(-1) ?? target)
+  return rule.regex.test(value)
+}
+
+/**
+ * Whether one file is excluded by the parsed gitignore rules.
+ *
+ * A directory rule (`generated/`) excludes everything below a matching ancestor
+ * directory even if the walk still descended into it; file rules are matched
+ * against the file path (or basename for slash-free patterns).
+ *
+ * @param relativePath Repository-relative posix path.
+ * @param rules Parsed ignore rules.
+ * @returns `true` when the file must be skipped.
+ */
+export function isGitignored(relativePath: string, rules: readonly IgnoreRule[]): boolean {
+  if (rules.length === 0) return false
+  const segments = relativePath.split('/')
+  for (const rule of rules) {
+    if (!rule.directoryOnly) continue
+    for (let depth = 1; depth < segments.length; depth += 1) {
+      if (matchesRule(segments.slice(0, depth).join('/'), rule)) return true
+    }
+  }
+  for (const rule of rules) {
+    if (!rule.directoryOnly && matchesRule(relativePath, rule)) return true
+  }
+  return false
+}
+
+/** Read and parse the root `.gitignore`, treating an absent file as empty. */
+async function readGitignore(root: string): Promise<IgnoreRule[]> {
+  try {
+    const text = await readFile(join(root, '.gitignore'), 'utf8')
+    return parseGitignore(text)
+  } catch {
+    return []
+  }
+}
+
+/** File extension of a relative path, lowercased, without the dot. */
+function extensionOf(path: string): string {
+  const name = path.split('/').at(-1) ?? path
+  const dot = name.lastIndexOf('.')
+  return dot < 0 ? '' : name.slice(dot + 1).toLowerCase()
+}
+
+/**
+ * Walk the project tree and collect candidate text files, without reading them.
+ *
+ * @param root Absolute, resolved project root.
+ * @param rules Parsed gitignore rules.
+ * @param counts Skipped counters mutated by the walk.
+ * @param maxFileBytes Size limit applied here so an oversized file is never read.
+ * @returns Candidate paths in walk order.
+ */
+async function collectCandidates(
+  root: string,
+  rules: readonly IgnoreRule[],
+  counts: ScanSkipped,
+  maxFileBytes: number,
+): Promise<Candidate[]> {
+  const candidates: Candidate[] = []
+
+  /** Walk one directory; `relativeDir` is `''` for the root. */
+  async function visit(relativeDir: string): Promise<void> {
+    const absolute = relativeDir === '' ? root : join(root, ...relativeDir.split('/'))
+    let entries
+    try {
+      entries = await readdir(absolute, { withFileTypes: true })
+    } catch {
+      return
+    }
+    entries.sort((left, right) => left.name.localeCompare(right.name))
+    for (const entry of entries) {
+      const relative = relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`
+      if (entry.isDirectory()) {
+        if (IGNORED_DIRECTORIES.has(entry.name)) continue
+        await visit(relative)
+        continue
+      }
+      if (!entry.isFile()) continue
+      if (isGitignored(relative, rules)) {
+        counts.ignored += 1
+        continue
+      }
+      if (!TEXT_EXTENSIONS.has(extensionOf(relative))) continue
+      let metadata
+      try {
+        metadata = await stat(join(root, ...relative.split('/')))
+      } catch {
+        continue
+      }
+      if (metadata.size > maxFileBytes) {
+        counts.tooLarge += 1
+        continue
+      }
+      candidates.push({ path: relative, size: metadata.size, mtime: metadata.mtimeMs })
+    }
+  }
+
+  await visit('')
+  return candidates
+}
+
+/**
+ * Resolve a scan root the same way on every platform.
+ *
+ * @param root Project root as configured or reported by DSH.
+ * @returns An absolute native path.
+ */
+function resolveRoot(root: string): string {
+  return resolve(root)
+}
+
+/**
+ * Scan one project root for indexable text files.
+ *
+ * The walk reads directory entries only; files are read after the candidates
+ * are sorted, and only until `maxFiles` readable files were accepted, so a huge
+ * repository costs a bounded number of reads. A directory entry or file that
+ * cannot be read is skipped silently (it may be a permission problem or a
+ * transient race with a build): the next refresh retries it.
+ *
+ * @param root Project root, native or slash-separated.
+ * @param opts File-count, byte-size and gitignore limits.
+ * @returns Accepted files sorted by path, rejection counts and the truncation flag.
+ */
+export async function scanProject(root: string, opts: ScanProjectOptions): Promise<ScanResult> {
+  const absoluteRoot = resolveRoot(root)
+  const rules = opts.gitignore ? await readGitignore(absoluteRoot) : []
+  const skipped: ScanSkipped = { binary: 0, tooLarge: 0, ignored: 0 }
+  const candidates = await collectCandidates(
+    absoluteRoot,
+    rules,
+    skipped,
+    opts.maxFileBytes,
+  )
+  candidates.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0))
+
+  const maxFiles =
+    typeof opts.maxFiles === 'number' && Number.isFinite(opts.maxFiles)
+      ? Math.max(0, Math.floor(opts.maxFiles))
+      : 0
+  const files: ProjectFile[] = []
+  let truncated = false
+  for (const candidate of candidates) {
+    if (files.length >= maxFiles) {
+      truncated = true
+      break
+    }
+    let bytes: Buffer
+    try {
+      bytes = await readFile(join(absoluteRoot, ...candidate.path.split('/')))
+    } catch {
+      continue
+    }
+    if (bytes.subarray(0, BINARY_SNIFF_BYTES).includes(0)) {
+      skipped.binary += 1
+      continue
+    }
+    const text = bytes.toString('utf8')
+    files.push({
+      path: candidate.path,
+      size: candidate.size,
+      mtime: candidate.mtime,
+      hash: createHash('sha256').update(text, 'utf8').digest('hex'),
+      text,
+    })
+  }
+  return { files, skipped, truncated }
+}

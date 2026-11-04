@@ -199,6 +199,26 @@ export const Config = z.object({
     })
     .description('Scheduled and idle maintenance ("dream") runs.')
     .default({}),
+
+  project: z
+    .object({
+      /** Master switch of the project knowledge index (T13). */
+      enabled: z.boolean().default(true),
+      /** Most project files one index refresh reads; the rest is truncated. */
+      maxFiles: z.natural().default(500),
+      /** Largest file accepted into the index; bigger files are skipped. */
+      maxFileBytes: z.natural().default(524288),
+      /** Honour the root `.gitignore` (a deliberately simple subset). */
+      gitignore: z.boolean().default(true),
+      /** Token budget of the injected `<project-context>` block. */
+      projectMaxTokens: z.natural().default(600),
+      /** Minutes before the next automatic refresh of a registered root. */
+      refreshMinutes: z.natural().default(30),
+      /** Documentation files whose head is quoted in the injected block. */
+      docNames: z.array(z.string()).default(['AGENTS.md', 'CLAUDE.md', 'README.md']),
+    })
+    .description('Project knowledge index: scan, incremental sync and injection block.')
+    .default({}),
 })
 
 /** Fully resolved configuration handed to `apply`. */
