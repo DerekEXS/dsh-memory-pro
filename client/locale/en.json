@@ -258,6 +258,7 @@
     "backupExport": "Download backup",
     "backupExporting": "Preparing…",
     "backupImportHint": "Choose a backup file to import. The file is read in this tab and sent to the Host once.",
+    "backupFileTooLarge": "That backup file is larger than the 50 MiB limit. Choose a smaller file.",
     "backupExportedNotice": "Backup downloaded.",
     "backupImportedNotice": "Backup imported. Run memory_reindex to restore vector search.",
     "backupWarningLabel": "Warnings",

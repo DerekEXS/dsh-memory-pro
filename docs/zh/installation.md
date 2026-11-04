@@ -135,8 +135,8 @@ provider 示例见 [configuration.md](configuration.md)，完整威胁模型见 
   会以 `path-not-allowed` 拒绝），或 Vault 标签页的备份区块（`exportBackup`/`importBackup`）。
 - **保险库**：带 passphrase 的 `vault_export`（需审批），或在已解锁时用 `memory_export` +
   `includeVault` + passphrase。
-- **在另一台机器导入后**：备份不含向量。关键词（FTS）检索立即可用；运行 `memory_reindex` 为缺少
-  向量的 active 记忆重新生成 embedding（每次默认 100、上限 500；未配置 embedding provider 时返回
-  `degraded`）。
+- **在另一台机器导入后**：备份不含向量。关键词（FTS）检索立即可用；运行 `memory_reindex` 为向量
+  缺失**或由其他 embedding 模型/维度产生**的 active 记忆重新生成 embedding（每次默认 100、上限
+  500；未配置 provider 或调用失败时返回带 `reason` 的 `degraded`）。
 - **整个数据库**：DSH 停止后一起复制 `memory.db`（含 WAL）与 `vault-key.json`。注意：直接复制文件不能
   跨机器使用 Vault（密钥文件与机器绑定），跨机器请用加密导出。

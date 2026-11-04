@@ -120,9 +120,9 @@ reports the referenced ids without touching the vault.
   write their own audit rows.
 - `memory_export`/`exportBackup` are not approval-gated: the model receives only a file path and
   counts, never the document. A tool export is confined to `<dataDir>/exports`: the model supplies a
-  file name, and an absolute path, `~` expansion or `..` escape is refused with `path-not-allowed`, so
-  a tool call cannot overwrite `memory.db`, `vault-key.json` or an arbitrary user file. The UI backup
-  method returns text to the **user's** browser for download.
+  file name, and an absolute path, `~` expansion, `..` escape or a symlink/junction component is
+  refused with `path-not-allowed`, so a tool call cannot overwrite `memory.db`, `vault-key.json` or an
+  arbitrary user file. The UI backup method returns text to the **user's** browser for download.
 
 ## 7. Export and backup
 
@@ -141,15 +141,21 @@ reports the referenced ids without touching the vault.
   passphrase and an unlocked vault. Memory rows are imported first and committed, then the vault
   blob is applied; when the vault is locked or its passphrase is wrong the result is a partial
   import with a `warnings` entry, never a discarded memory import and never a silent success.
-- Export applies the same bounds as import (`l0` 4000 characters, `l1` 100k, `l2` 1M, 64 tags of 128
-  characters, bounded provenance JSON). Oversized values are truncated (an oversized provenance is
-  dropped) and counted in `warnings`, so a document the plugin wrote always passes its own import.
-- Import is strict: unknown properties are ignored, known ones are type-checked, lengths are bounded,
-  numeric ranges are clamped, duplicate ids are rejected, and the file size is capped at 50 MiB.
-  `replace` clears memories, links and hits in one transaction but **never** clears the vault.
+- Export applies the same bounds as import to memories, links and vault metadata (`l0` 4000
+  characters, `l1` 100k, `l2` 1M, 64 tags of 128 characters, bounded provenance JSON, labels at most
+  256 characters, allowlists without blank/duplicate hosts and at most 256 hosts, metadata JSON at
+  most 16 KiB). Oversized values are truncated or dropped and counted in `warnings`, so a document
+  the plugin wrote always passes its own import.
+- Import validates strictly, but repairs fields a newer build bounds: an oversized `provenance` or
+  vault metadata JSON, a too-long label or junk allowlist hosts are dropped or truncated with a
+  `warnings` entry instead of rejecting an old backup. Unknown properties are ignored, known ones are
+  type-checked, lengths are bounded, numeric ranges are clamped, duplicate ids are rejected, and the
+  file size is capped at 50 MiB. `replace` clears memories, links and hits in one transaction but
+  **never** clears the vault.
 - Vectors are never exported. A fresh import has none, keyword (FTS) search works immediately, and
-  `memory_reindex` recomputes embeddings for active memories without one (default 100 per run, 500
-  maximum) and reports `degraded` when no embedding provider is configured.
+  `memory_reindex` recomputes embeddings for active memories whose vector is missing **or was
+  produced by another embedding model/dimension** (default 100 per run, 500 maximum). Without a
+  provider, or when its call fails, it reports `degraded` with a `reason` instead of failing.
 - A metadata-only vault section is informational. It is never turned into `vault_entries` rows,
   because an entry without ciphertext would be permanently unreadable and would look like a lost key
   file.

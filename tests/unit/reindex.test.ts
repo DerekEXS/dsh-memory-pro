@@ -37,6 +37,9 @@ function makeDb(): DatabaseSync {
   return db
 }
 
+/** Signature the scripted embedder reports and therefore the active one. */
+const ACTIVE_SIGNATURE = 'test|fake-embedding|3'
+
 /** A fake embedder that records the texts it was asked to embed. */
 interface FakeEmbedder extends Embedder {
   readonly texts: string[]
@@ -46,7 +49,7 @@ interface FakeEmbedder extends Embedder {
 
 function makeEmbedder(options: { fail?: boolean } = {}): FakeEmbedder {
   const embedder: FakeEmbedder = {
-    signature: 'test|fake-embedding|3',
+    signature: ACTIVE_SIGNATURE,
     texts: [],
     fail: options.fail ?? false,
     calls: 0,
@@ -86,7 +89,7 @@ function seed(db: DatabaseSync): {
   const vectorized = saveMemory(db, { scope: 'global', kind: 'decision', l0: 'Gamma', l1: 'third' })
   const archived = saveMemory(db, { scope: 'global', kind: 'event', l0: 'Delta', l1: 'fourth' })
   db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(archived)
-  setMemoryVector(db, vectorized, encodeVector([0, 1, 0]), 'old|model|3')
+  setMemoryVector(db, vectorized, encodeVector([0, 1, 0]), ACTIVE_SIGNATURE)
   return { missingA, missingB, vectorized, archived }
 }
 
@@ -114,7 +117,11 @@ test('memory_reindex embeds active memories without a vector and reports counts'
     assert.ok(embedder.texts.includes('Beta\nsecond body'))
     assert.equal(vectorSignature(db, ids.missingA), embedder.signature)
     assert.equal(vectorSignature(db, ids.missingB), embedder.signature)
-    assert.equal(vectorSignature(db, ids.vectorized), 'old|model|3', 'an existing vector is left alone')
+    assert.equal(
+      vectorSignature(db, ids.vectorized),
+      embedder.signature,
+      'a vector for the active signature is left alone',
+    )
     assert.equal(vectorSignature(db, ids.archived), null, 'archived memories are never re-embedded')
 
     // A second run has nothing left to embed.
@@ -146,6 +153,30 @@ test('memory_reindex caps one run at the requested limit', async () => {
   }
 })
 
+test('memory_reindex re-embeds vectors produced by a different embedding model or dimension', async () => {
+  const db = makeDb()
+  try {
+    const ids = seed(db)
+    // Simulate an embedding model/dimension change: one row still carries a
+    // vector and a signature from the previous provider.
+    setMemoryVector(db, ids.missingA, encodeVector([0.5, 0.5, 0.5]), 'old-provider|old-model|1536')
+    const embedder = makeEmbedder()
+    const reindex = toolOf(db, makeDataDir(), embedder)
+
+    const result = (await reindex.execute({}, {} as never)) as Record<string, unknown>
+    assert.deepEqual(
+      { embedded: result.embedded, skipped: result.skipped, degraded: result.degraded },
+      { embedded: 2, skipped: 1, degraded: false },
+    )
+    assert.equal(vectorSignature(db, ids.missingA), ACTIVE_SIGNATURE, 'the stale vector is replaced')
+    assert.equal(vectorSignature(db, ids.missingB), ACTIVE_SIGNATURE)
+    assert.equal(vectorSignature(db, ids.vectorized), ACTIVE_SIGNATURE)
+    assert.ok(embedder.texts.includes('Alpha\nfirst body'), 'the stale row is re-embedded from its text')
+  } finally {
+    db.close()
+  }
+})
+
 test('memory_reindex degrades without an embedder instead of failing', async () => {
   const db = makeDb()
   try {
@@ -156,6 +187,7 @@ test('memory_reindex degrades without an embedder instead of failing', async () 
       { ok: result.ok, embedded: result.embedded, degraded: result.degraded },
       { ok: true, embedded: 0, degraded: true },
     )
+    assert.equal(result.reason, 'no-embedding-provider')
   } finally {
     db.close()
   }
@@ -171,6 +203,7 @@ test('memory_reindex degrades when the provider call fails and writes no partial
     assert.equal(result.ok, true)
     assert.equal(result.embedded, 0)
     assert.equal(result.degraded, true)
+    assert.equal(result.reason, 'embedding-failed')
     assert.equal(vectorSignature(db, ids.missingA), null)
     assert.equal(getMemory(db, ids.missingA)?.embeddingSignature, null)
   } finally {

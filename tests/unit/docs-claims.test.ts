@@ -99,6 +99,21 @@ test('user docs describe the backup controls that the Vault page actually has', 
   assert.match(changelog, /Vault (tab|page)/)
 })
 
+test('the Vault backup import refuses an oversized file before reading it (R18f)', () => {
+  const page = read('client/pages/vault.js')
+  assert.match(page, /MAX_BACKUP_FILE_BYTES = 50 \* 1024 \* 1024/, 'the 50 MiB guard exists')
+  assert.match(page, /file\.size > MAX_BACKUP_FILE_BYTES/, 'the chosen file is checked before file.text()')
+  assert.match(page, /backupFileTooLarge/, 'the rejection uses localized copy')
+  for (const locale of ['client/locale/en.json', 'client/locale/zh.json']) {
+    const copy = JSON.parse(read(locale)) as { memory?: Record<string, string> }
+    assert.equal(
+      typeof copy.memory?.backupFileTooLarge,
+      'string',
+      `${locale} defines the oversized-file message`,
+    )
+  }
+})
+
 test('package metadata excludes internal design docs from the published tarball', () => {
   const manifest = JSON.parse(read('package.json')) as { files?: string[] }
   const files = manifest.files ?? []

@@ -2333,6 +2333,14 @@ window.__ModuleLoader__.load({
           jsonText,
         } = require('./shared.js')
 
+        /**
+         * Largest backup file the page reads before sending it to the Host (50 MiB).
+         *
+         * The Host enforces the same cap; checking here avoids reading and serializing
+         * a huge file into the RPC call only to be rejected.
+         */
+        const MAX_BACKUP_FILE_BYTES = 50 * 1024 * 1024
+
         /** Locale key of each stable vault failure code. */
         const VAULT_ERROR_LABEL = {
           'vault-wrong-passphrase': 'vaultErrorWrongPassphrase',
@@ -2608,6 +2616,13 @@ window.__ModuleLoader__.load({
           const onImportBackup = async (event) => {
             const file = event.target.files && event.target.files[0]
             if (!file) return
+            // Local guard: never read or send a file the Host would reject anyway.
+            if (typeof file.size === 'number' && file.size > MAX_BACKUP_FILE_BYTES) {
+              setBackupError(new Error(t('backupFileTooLarge')))
+              setBackupNotice(null)
+              event.target.value = ''
+              return
+            }
             setBackupBusy('import')
             setBackupError(null)
             setBackupNotice(null)
@@ -3660,6 +3675,7 @@ window.__ModuleLoader__.load({
         "backupExport": "Download backup",
         "backupExporting": "Preparing…",
         "backupImportHint": "Choose a backup file to import. The file is read in this tab and sent to the Host once.",
+        "backupFileTooLarge": "That backup file is larger than the 50 MiB limit. Choose a smaller file.",
         "backupExportedNotice": "Backup downloaded.",
         "backupImportedNotice": "Backup imported. Run memory_reindex to restore vector search.",
         "backupWarningLabel": "Warnings",
@@ -3978,6 +3994,7 @@ window.__ModuleLoader__.load({
         "backupExport": "下载备份",
         "backupExporting": "准备中…",
         "backupImportHint": "选择备份文件导入。文件仅在本标签页读取，并发送给 Host 一次。",
+        "backupFileTooLarge": "备份文件超过 50 MiB 上限，请选择更小的文件。",
         "backupExportedNotice": "备份已下载。",
         "backupImportedNotice": "备份已导入。运行 memory_reindex 可恢复向量检索。",
         "backupWarningLabel": "警告",

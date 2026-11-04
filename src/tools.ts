@@ -5,15 +5,17 @@ import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { SearchInput, SearchOutput } from './retrieval/pipeline.ts'
 import { encodeVector } from './retrieval/vectors.ts'
 import type { Embedder } from './model/embedding.ts'
@@ -723,7 +725,7 @@ const MEMORY_EXPORT_OUTPUT = dataToolOutput(
     warnings: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Value-free notes about content truncated to fit the import limits.',
+      description: 'Value-free notes about content truncated or normalized to fit the import limits.',
     },
   },
   ['path', 'bytes', 'memories', 'links', 'vaultEntries', 'encrypted', 'warnings'],
@@ -807,6 +809,58 @@ function isInsideDirectory(directory: string, target: string): boolean {
   return candidate === root || candidate.startsWith(`${root}${sep}`)
 }
 
+/** Whether two absolute paths name the same location (case-insensitive on Windows). */
+function samePath(left: string, right: string): boolean {
+  const caseFold = (value: string): string =>
+    process.platform === 'win32' ? value.toLowerCase() : value
+  return caseFold(left) === caseFold(right)
+}
+
+/**
+ * Create `<dataDir>/exports` and return its real (link-resolved) path.
+ *
+ * R18f: the confinement check has to happen on the filesystem, not only on the
+ * string. Creating the directory first and resolving it means a `..`-free path
+ * can still be rejected when the directory it names is a junction to somewhere
+ * else.
+ */
+function exportDirectoryOf(dataDir: string): string {
+  const directory = resolve(dataDir, 'exports')
+  try {
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    return realpathSync(directory)
+  } catch {
+    throw new ExportPathError('the export directory is unavailable')
+  }
+}
+
+/**
+ * Reject any existing path component that is a symbolic link or junction.
+ *
+ * On Windows a junction is reported by `lstat` as a symbolic link; on POSIX the
+ * same check covers directory symlinks. Components that do not exist yet are
+ * allowed - the caller creates them afterwards and re-checks the resolved
+ * parent.
+ */
+function rejectLinkedComponents(root: string, absolute: string): void {
+  const relativePath = relative(root, absolute)
+  let current = root
+  for (const part of relativePath.split(/[\\/]+/)) {
+    if (part === '' || part === '.') continue
+    current = join(current, part)
+    let info
+    try {
+      info = lstatSync(current)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw new ExportPathError('the export path cannot be resolved')
+    }
+    if (info.isSymbolicLink()) {
+      throw new ExportPathError('the export path must not traverse a symbolic link')
+    }
+  }
+}
+
 /**
  * Resolve one `memory_export` destination inside `<dataDir>/exports`.
  *
@@ -815,10 +869,15 @@ function isInsideDirectory(directory: string, target: string): boolean {
  * overwrite `memory.db`, `vault-key.json` or an arbitrary user file. The
  * default path uses the same directory.
  *
+ * R18f: the lexical check is not enough. The export directory is created and
+ * resolved with `realpathSync`, existing symlink/junction components under it
+ * are refused, and the parent's real location is required to stay inside the
+ * resolved root before the final path is returned.
+ *
  * @param dataDir Resolved plugin data directory.
  * @param requested Model-supplied path.
- * @returns An absolute path guaranteed to be inside `<dataDir>/exports`.
- * @throws {ExportPathError} when the path is empty, absolute or escapes.
+ * @returns An absolute path guaranteed to be inside the real `<dataDir>/exports`.
+ * @throws {ExportPathError} when the path is empty, absolute, linked or escapes.
  */
 function exportPathOf(dataDir: string, requested: string): string {
   const trimmed = requested.trim()
@@ -827,12 +886,30 @@ function exportPathOf(dataDir: string, requested: string): string {
   if (trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\') || isAbsolute(trimmed)) {
     throw new ExportPathError('the export path must be a relative path inside <dataDir>/exports')
   }
-  const directory = resolve(dataDir, 'exports')
-  const target = resolve(directory, trimmed)
-  if (target === directory || !isInsideDirectory(directory, target)) {
+  const root = exportDirectoryOf(dataDir)
+  const target = resolve(root, trimmed)
+  if (samePath(target, root) || !isInsideDirectory(root, target)) {
     throw new ExportPathError('the export path must name a file inside <dataDir>/exports')
   }
-  return target
+  rejectLinkedComponents(root, target)
+  const parent = dirname(target)
+  try {
+    mkdirSync(parent, { recursive: true, mode: 0o700 })
+  } catch {
+    throw new ExportPathError('the export path cannot be created')
+  }
+  // Resolve again after creation: a component swapped for a link between the
+  // first check and the write must not redirect the file outside the root.
+  let realParent: string
+  try {
+    realParent = realpathSync(parent)
+  } catch {
+    throw new ExportPathError('the export path cannot be resolved')
+  }
+  if (!samePath(realParent, parent) || !isInsideDirectory(root, realParent)) {
+    throw new ExportPathError('the export path must not traverse a symbolic link')
+  }
+  return join(realParent, basename(target))
 }
 
 /** Default export path: `<dataDir>/exports/memory-<ISO timestamp>.json`. */
@@ -955,6 +1032,12 @@ const MEMORY_REINDEX_OUTPUT = dataToolOutput(
       type: 'boolean',
       description: 'True when no embedder ran; keyword retrieval keeps working.',
     },
+    reason: {
+      type: 'string',
+      enum: ['no-embedding-provider', 'embedding-failed'],
+      description:
+        'Why the run degraded: no provider is configured or its embedding call failed. Present only with degraded=true.',
+    },
   },
   ['embedded', 'skipped', 'degraded'],
 )
@@ -979,16 +1062,34 @@ function reindexLimit(value: unknown): number {
   return value
 }
 
-/** Count active memories that already carry a vector. */
-function vectorizedActiveCount(db: DatabaseSync): number {
-  const row = db
-    .prepare("SELECT COUNT(*) AS total FROM memories WHERE status = 'active' AND vector IS NOT NULL")
-    .get() as { total?: number } | undefined
+/** Count active memories whose vector is usable for the active signature. */
+function vectorizedActiveCount(db: DatabaseSync, signature: string | null): number {
+  const row =
+    signature === null
+      ? (db
+          .prepare("SELECT COUNT(*) AS total FROM memories WHERE status = 'active' AND vector IS NOT NULL")
+          .get() as { total?: number } | undefined)
+      : (db
+          .prepare(
+            "SELECT COUNT(*) AS total FROM memories WHERE status = 'active' AND vector IS NOT NULL AND embedding_signature = ?",
+          )
+          .get(signature) as { total?: number } | undefined)
   return typeof row?.total === 'number' ? row.total : 0
 }
 
+/** The signature that makes a stored vector usable, when the embedder has one. */
+function activeSignatureOf(embedder: Embedder | null): string | null {
+  const signature = embedder?.signature
+  return typeof signature === 'string' && signature.trim() !== '' ? signature.trim() : null
+}
+
 /**
- * Embed active memories that have no vector (R18e).
+ * Embed active memories whose vector is missing or belongs to another model.
+ *
+ * R18f: the selection is signature-aware. After a model or dimension change,
+ * rows still carry a vector from the previous provider; selecting only
+ * `vector IS NULL` left them permanently unusable (the index filters by the
+ * active signature). Such rows are re-embedded and overwritten here.
  *
  * The whole batch is embedded before the transaction opens, so a provider
  * failure leaves every row untouched instead of a half-updated store. Missing
@@ -998,23 +1099,42 @@ function vectorizedActiveCount(db: DatabaseSync): number {
  * @param db Open memory database.
  * @param limit Maximum rows this run processes.
  * @param embedder Embedding client, or `null` when none is configured.
- * @returns Counts and the degraded flag.
+ * @returns Counts, the degraded flag and its reason.
  */
 async function reindexMemories(
   db: DatabaseSync,
   limit: number,
   embedder: Embedder | null,
-): Promise<{ ok: true; embedded: number; skipped: number; degraded: boolean }> {
-  const skipped = vectorizedActiveCount(db)
-  if (embedder === null) return { ok: true, embedded: 0, skipped, degraded: true }
-  const rows = db
-    .prepare(
-      `SELECT id, l0, l1 FROM memories
-        WHERE status = 'active' AND vector IS NULL
-        ORDER BY updated_at DESC, id ASC
-        LIMIT ?`,
-    )
-    .all(limit) as Array<{ id: unknown; l0: unknown; l1: unknown }>
+): Promise<{
+  ok: true
+  embedded: number
+  skipped: number
+  degraded: boolean
+  reason?: 'no-embedding-provider' | 'embedding-failed'
+}> {
+  const signature = activeSignatureOf(embedder)
+  const skipped = vectorizedActiveCount(db, signature)
+  if (embedder === null) {
+    return { ok: true, embedded: 0, skipped, degraded: true, reason: 'no-embedding-provider' }
+  }
+  const rows =
+    signature === null
+      ? (db
+          .prepare(
+            `SELECT id, l0, l1 FROM memories
+              WHERE status = 'active' AND vector IS NULL
+              ORDER BY updated_at DESC, id ASC
+              LIMIT ?`,
+          )
+          .all(limit) as Array<{ id: unknown; l0: unknown; l1: unknown }>)
+      : (db
+          .prepare(
+            `SELECT id, l0, l1 FROM memories
+              WHERE status = 'active' AND (vector IS NULL OR embedding_signature IS NOT ?)
+              ORDER BY updated_at DESC, id ASC
+              LIMIT ?`,
+          )
+          .all(signature, limit) as Array<{ id: unknown; l0: unknown; l1: unknown }>)
   if (rows.length === 0) return { ok: true, embedded: 0, skipped, degraded: false }
 
   let encoded: Buffer[]
@@ -1030,7 +1150,7 @@ async function reindexMemories(
     // with one malformed vector must not leave a partially embedded batch.
     encoded = result.vectors.map((vector) => encodeVector(vector))
   } catch {
-    return { ok: true, embedded: 0, skipped, degraded: true }
+    return { ok: true, embedded: 0, skipped, degraded: true, reason: 'embedding-failed' }
   }
 
   let embedded = 0
@@ -1880,7 +2000,7 @@ export function createMemoryTools(
     {
       name: 'memory_reindex',
       description:
-        'Recompute embeddings for active memories that have none, for example after importing a backup (vectors are never exported). Run it again for more rows; each run processes at most limit memories. Without a configured embedding provider it reports degraded=true instead of failing and keyword search keeps working.',
+        'Recompute embeddings for active memories whose vector is missing or was produced by a different embedding model or dimension, for example after importing a backup (vectors are never exported) or after changing the embedding provider. Run it again for more rows; each run processes at most limit memories. Without a configured embedding provider, or when the provider call fails, it reports degraded=true with a reason instead of failing and keyword search keeps working.',
       parameters: MEMORY_REINDEX_PARAMETERS,
       output: {
         schema: MEMORY_REINDEX_OUTPUT,
@@ -1891,11 +2011,17 @@ export function createMemoryTools(
             embedded?: number
             skipped?: number
             degraded?: boolean
+            reason?: string
           }
           if (result.ok !== true) return text(`Memory reindex failed (${result.error})`)
-          const note = result.degraded === true ? ' (degraded: no embedding provider)' : ''
+          const note =
+            result.degraded === true
+              ? result.reason === 'embedding-failed'
+                ? ' (degraded: the embedding provider failed)'
+                : ' (degraded: no embedding provider is configured)'
+              : ''
           return text(
-            `Embedded ${result.embedded} memories (${result.skipped} already embedded)${note}`,
+            `Embedded ${result.embedded} memories (${result.skipped} already embedded for the active model)${note}`,
           )
         },
       },
@@ -1916,7 +2042,7 @@ export function createMemoryTools(
     {
       name: 'memory_export',
       description:
-        'Write the long-term memory store to one JSON file under <dataDir>/exports and return its path, counts and truncation warnings, never its content. The path must be a file name relative to that directory: absolute paths, ~ and .. escapes are refused. An export applies the same field limits as an import, so it can always be imported again. The export can contain sensitive memory text: protect it with passphrase before moving it off this machine (an explicitly empty passphrase is rejected, an omitted one writes plaintext). Vault entry metadata is always exported; vault secrets are included only with includeVault + passphrase + an unlocked vault, and even then only as a passphrase-encrypted blob. Ciphertext, nonces, tags, fingerprints and plaintext secrets are never exported.',
+        'Write the long-term memory store to one JSON file under <dataDir>/exports and return its path, counts and truncation warnings, never its content. The path must be a file name relative to that directory: absolute paths, ~, .. escapes and symlinked/junction paths are refused. An export applies the same field limits as an import to memories, links and vault metadata, so it can always be imported again. The export can contain sensitive memory text: protect it with passphrase before moving it off this machine (an explicitly empty passphrase is rejected, an omitted one writes plaintext). Vault entry metadata is always exported; vault secrets are included only with includeVault + passphrase + an unlocked vault, and even then only as a passphrase-encrypted blob. Ciphertext, nonces, tags, fingerprints and plaintext secrets are never exported.',
       parameters: MEMORY_EXPORT_PARAMETERS,
       output: {
         schema: MEMORY_EXPORT_OUTPUT,

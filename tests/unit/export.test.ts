@@ -11,11 +11,13 @@ import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   truncateSync,
   writeFileSync,
 } from 'node:fs'
@@ -954,6 +956,170 @@ test('exported vault metadata stays listable and never includes the secret', asy
 })
 
 // ---------------------------------------------------------------------------
+// Fix round 2 (R18f): export bounds, legacy documents, realpath confinement
+// ---------------------------------------------------------------------------
+
+test('export clamps vault metadata to the import bounds so its own document imports', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  const runtime = makeRuntime()
+  try {
+    const id = 'vault-clamp-1'
+    const blob = runtime.sealEntry(CANARY_SECRET, vaultEntryAad(id))
+    const allowlist = ['', '   ', 'api.example.com', 'api.example.com', 'h'.repeat(300)]
+    for (let index = 0; index < 260; index += 1) allowlist.push(`host-${index}.example.com`)
+    addVaultEntry(source, {
+      id,
+      name: 'N'.repeat(300),
+      ciphertext: blob.ciphertext,
+      nonce: blob.nonce,
+      tag: blob.tag,
+      allowlist,
+      auto: false,
+      meta: { blob: 'M'.repeat(20_000) },
+      createdAt: 1,
+      updatedAt: 2,
+    })
+
+    const exported = await exportJson(source, { now: 1 })
+    assert.ok(exported.warnings.length > 0, 'the export reports what it normalized')
+    assert.ok(
+      exported.warnings.some((warning) => /vault/i.test(warning)),
+      `a vault metadata warning is present: ${exported.warnings.join(' | ')}`,
+    )
+    const document = validateExportDocument(JSON.parse(exported.text))
+    const entry = document.vault?.entries[0]
+    assert.ok(entry)
+    assert.equal(entry.name.length, 256)
+    assert.equal(entry.name, 'N'.repeat(256))
+    assert.ok(entry.allowlist.length <= 256)
+    assert.equal(entry.allowlist[0], 'api.example.com')
+    assert.equal(new Set(entry.allowlist).size, entry.allowlist.length, 'hosts are deduplicated')
+    for (const host of entry.allowlist) {
+      assert.ok(host.trim() !== '', 'blank hosts are dropped')
+      assert.ok(host.length <= 255, 'over-long hosts are dropped')
+    }
+    assert.equal(entry.meta, null, 'oversized metadata is dropped, not exported')
+
+    // The important guarantee: the document this plugin wrote passes its own import.
+    const imported = await importJson(target, exported.text, { strategy: 'merge', now: 2 })
+    assert.equal(imported.imported, 0)
+    assert.deepEqual(imported.warnings, [], 'the clamped metadata triggers no import repair')
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('export reports the full vault entry count and warns once when metadata is capped', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  try {
+    const total = 10_001
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      for (let index = 0; index < total; index += 1) {
+        const id = `vault-cap-${index}`
+        const blob = runtime.sealEntry(CANARY_SECRET, vaultEntryAad(id))
+        addVaultEntry(db, {
+          id,
+          name: 'bulk',
+          ciphertext: blob.ciphertext,
+          nonce: blob.nonce,
+          tag: blob.tag,
+          allowlist: [],
+          auto: false,
+          createdAt: index,
+          updatedAt: index,
+        })
+      }
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+
+    const exported = await exportJson(
+      db,
+      { includeVault: true, passphrase: 'cap-pass', now: 1 },
+      { vault: runtime, scrypt: FAST_SCRYPT },
+    )
+    // The secrets blob carries every entry, so the result must not report the
+    // metadata cap.
+    assert.equal(exported.vaultEntries, total)
+    const document = JSON.parse(exported.text) as ExportDocument
+    assert.equal(document.vault?.entries.length, 10_000)
+    assert.equal(document.vault?.count, 10_000)
+    const warning = exported.warnings.find((text) => /vault entries/.test(text))
+    assert.ok(warning, 'the metadata cap is reported')
+    assert.match(warning, /^1 vault entries /, 'the omitted entry is counted once, not twice')
+  } finally {
+    db.close()
+  }
+})
+
+test('an old document with oversized provenance and vault metadata still imports and reports the drops', async () => {
+  const db = makeDb()
+  try {
+    const legacy = {
+      version: 1,
+      plugin: 'dsh-memory-pro',
+      exportedAt: 1,
+      memories: [
+        {
+          id: 'legacy-1',
+          scope: 'global',
+          kind: 'fact',
+          l0: 'old backup',
+          l1: 'written by an older build',
+          provenance: { blob: 'D'.repeat(20_000) },
+        },
+      ],
+      links: [],
+      vault: {
+        count: 1,
+        entries: [
+          {
+            id: 'legacy-vault',
+            name: 'legacy key',
+            allowlist: ['', '  ', 'api.example.com', 'h'.repeat(300)],
+            auto: false,
+            meta: { blob: 'M'.repeat(20_000) },
+            createdAt: 1,
+            updatedAt: 2,
+            lastUsedAt: null,
+            uses: 0,
+          },
+        ],
+      },
+    }
+    const imported = await importJson(db, JSON.stringify(legacy), { strategy: 'merge' })
+    assert.equal(imported.imported, 1)
+    assert.ok(imported.warnings.some((warning) => /provenance/.test(warning)))
+    assert.ok(imported.warnings.some((warning) => /vault/i.test(warning)))
+    assert.equal(getMemory(db, 'legacy-1')?.provenance, null)
+    assert.equal(countVaultEntries(db), 0, 'metadata-only vault rows are never written')
+  } finally {
+    db.close()
+  }
+})
+
+test('importJson enforces its byte cap before parsing', async () => {
+  const db = makeDb()
+  try {
+    await assert.rejects(
+      importJson(db, 'x'.repeat(100), { strategy: 'merge', maxBytes: 64 }),
+      (error: unknown) =>
+        error instanceof ExportError &&
+        error.code === 'invalid-document' &&
+        /limit/.test(error.message),
+    )
+  } finally {
+    db.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
 // Fix round 1 (R18a-R18e)
 // ---------------------------------------------------------------------------
 
@@ -1158,6 +1324,37 @@ test('memory_export confines the destination to <dataDir>/exports and creates no
     const defaulted = (await exportTool.execute({}, {} as never)) as Record<string, unknown>
     assert.equal(defaulted.ok, true)
     assert.ok(String(defaulted.path).startsWith(exportsDir))
+  } finally {
+    db.close()
+  }
+})
+
+test('memory_export refuses a destination behind a junction or symlink under exports', async (t) => {
+  const { dir, db } = makeFileDb()
+  try {
+    seed(db)
+    const exportTool = toolOf(db, dir).get('memory_export')!
+    const exportsDir = join(dir, 'exports')
+    const outsideDir = join(dir, 'outside')
+    mkdirSync(exportsDir, { recursive: true })
+    mkdirSync(outsideDir, { recursive: true })
+    const link = join(exportsDir, 'linked')
+    try {
+      // A junction needs no elevation on Windows; a directory symlink plays the
+      // same role on POSIX.
+      symlinkSync(outsideDir, link, process.platform === 'win32' ? 'junction' : 'dir')
+    } catch (error) {
+      t.skip(`this platform cannot create a test link: ${String(error)}`)
+      return
+    }
+
+    const denied = (await exportTool.execute({ path: 'linked/backup.json' }, {} as never)) as Record<
+      string,
+      unknown
+    >
+    assert.equal(denied.ok, false)
+    assert.equal(denied.error, 'path-not-allowed')
+    assert.equal(existsSync(join(outsideDir, 'backup.json')), false, 'no file is written through the link')
   } finally {
     db.close()
   }

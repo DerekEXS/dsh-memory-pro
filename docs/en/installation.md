@@ -148,8 +148,9 @@ Removing the plugin row stops the plugin but leaves data on disk. To remove ever
 - **Vault**: `vault_export` (approval-gated) with a passphrase, or `memory_export` with
   `includeVault` + passphrase while the vault is unlocked.
 - **After importing on another machine**: vectors are not part of a backup. Keyword (FTS) search works
-  immediately; run `memory_reindex` to recompute embeddings for active memories that have none
-  (default 100 per run, 500 maximum; `degraded` when no embedding provider is configured).
+  immediately; run `memory_reindex` to recompute embeddings for active memories whose vector is
+  missing **or was produced by a different embedding model/dimension** (default 100 per run, 500
+  maximum; `degraded` with a `reason` when no provider is configured or its call fails).
 - **Whole database**: copy `memory.db` (and WAL) and `vault-key.json` together while DSH is stopped.
   A file copy is not portable between machines for the vault: the key file is machine-bound. Use the
   encrypted export to move a vault.

@@ -35,6 +35,14 @@ const {
   jsonText,
 } = require('./shared.js')
 
+/**
+ * Largest backup file the page reads before sending it to the Host (50 MiB).
+ *
+ * The Host enforces the same cap; checking here avoids reading and serializing
+ * a huge file into the RPC call only to be rejected.
+ */
+const MAX_BACKUP_FILE_BYTES = 50 * 1024 * 1024
+
 /** Locale key of each stable vault failure code. */
 const VAULT_ERROR_LABEL = {
   'vault-wrong-passphrase': 'vaultErrorWrongPassphrase',
@@ -310,6 +318,13 @@ function VaultPage(props) {
   const onImportBackup = async (event) => {
     const file = event.target.files && event.target.files[0]
     if (!file) return
+    // Local guard: never read or send a file the Host would reject anyway.
+    if (typeof file.size === 'number' && file.size > MAX_BACKUP_FILE_BYTES) {
+      setBackupError(new Error(t('backupFileTooLarge')))
+      setBackupNotice(null)
+      event.target.value = ''
+      return
+    }
     setBackupBusy('import')
     setBackupError(null)
     setBackupNotice(null)

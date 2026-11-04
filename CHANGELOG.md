@@ -74,25 +74,30 @@ import/export and release preparation).
 
 - `memory_export` writes the store to a JSON file under `<dataDir>/exports` (atomic temp+rename,
   `0600` where supported) and returns only the path, counts and truncation warnings. `path` is a file
-  name relative to that directory: absolute paths, `~` and `..` escapes are refused with
-  `path-not-allowed`, so a tool call can never overwrite `memory.db` or `vault-key.json`. Optional
+  name relative to that directory: absolute paths, `~`, `..` escapes and symlinked/junction paths are
+  refused with `path-not-allowed`, so a tool call can never overwrite `memory.db` or
+  `vault-key.json`. Optional
   whole-document passphrase encryption using scrypt + AES-256-GCM; an explicitly empty passphrase is
   rejected (`invalid-passphrase`) instead of silently exporting plaintext.
-- `memory_reindex` recomputes embeddings for active memories that have none (after an import, where
-  vectors are deliberately absent): default 100 per run, maximum 500, and a `degraded` result when no
-  embedding provider is configured.
+- `memory_reindex` recomputes embeddings for active memories whose vector is missing or was produced
+  by another embedding model/dimension (after an import, where vectors are deliberately absent, or
+  after changing the embedding provider): default 100 per run, maximum 500, and a `degraded` result
+  with a `reason` (`no-embedding-provider` / `embedding-failed`) instead of a failure.
 - `memory_import` with `merge` (upsert by id, file wins, `updatedAt` keeps the newer value) and
   `replace` (clears memories, links and hits; the vault is preserved) strategies, strict document
-  validation and a 50 MiB limit.
-- Export applies the same bounds as import (`l0` 4000, `l1` 100k, `l2` 1M, 64 tags, bounded
-  provenance); oversized values are truncated (an oversized provenance is dropped) and reported in
-  `warnings`, so an exported document always imports.
+  validation and a 50 MiB limit. Fields a newer build bounds (oversized `provenance`, vault
+  metadata/labels/hosts) are repaired with a warning instead of rejecting an older backup.
+- Export applies the same bounds as import to memories, links and vault metadata (`l0` 4000, `l1`
+  100k, `l2` 1M, 64 tags, bounded provenance, labels at most 256 characters, normalized allowlists,
+  16 KiB metadata); oversized values are truncated or dropped and reported in `warnings`, so an
+  exported document always imports.
+- The Vault tab backup section refuses a chosen file larger than 50 MiB before reading it, with
+  localized copy.
 - Optional passphrase-encrypted `vault.secretsCipher` blob (reusing `exportVault`) so vault entries can
   follow a backup to another machine. Memory rows commit first and the vault blob is applied after
   them; a locked vault or wrong secrets passphrase yields a partial result with a `warnings` entry
-  instead of discarding the memory import.
-- The Vault tab has a minimal backup section (download a backup document, import a chosen file, with
-  an optional passphrase) backed by the `exportBackup` / `importBackup` Remote methods.
+  instead of discarding the memory import. The Vault tab exposes the same actions through the
+  `exportBackup` / `importBackup` Remote methods.
 - Embeddings, hit history, audit rows and dream runs are deliberately not exported; FTS is rebuilt
   after an import, and `memory_reindex` restores vector search.
 

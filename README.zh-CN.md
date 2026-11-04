@@ -149,7 +149,7 @@ key 引用与原始密钥不会出现在工具结果、UI 设置或日志中。�
 | `memory_pin` / `memory_unpin` | 将记忆 pin 在 L1（自动注入、豁免自动分级迁移）或解除。 |
 | `memory_search` | 按 scope/kind/project/tier 混合检索（先 L2，必要时回退 L3），并记录命中。 |
 | `memory_stats` | 库大小、分级/scope 分布、provider 配置状态与降级状态。 |
-| `memory_reindex` | 为缺少向量的 active 记忆重新生成 embedding（例如导入之后）。`limit` 默认 100、上限 500；没有可用 embedding provider 时返回 `degraded` 而不是报错。 |
+| `memory_reindex` | 为缺少向量的 active 记忆重新生成 embedding，也修复由其他 embedding 模型/维度产生的向量（例如导入之后或更换 provider 之后）。`limit` 默认 100、上限 500；没有可用 provider 或调用失败时返回带 `reason` 的 `degraded` 而不是报错。 |
 | `memory_export` | 把库写入 JSON 文件，只返回路径与计数。可加 passphrase 整体加密；Vault secrets 仅在 `includeVault` + passphrase + 已解锁时导出。 |
 | `memory_import` | 导入文档：`merge`（按 id upsert）或 `replace`（先清空记忆/链接/命中，Vault 保留）。 |
 | `vault_add` | 加密一个 secret 入保险库，返回 id 与 `{{vault:<id>}}` 占位符。 |
@@ -220,9 +220,9 @@ key 引用与原始密钥不会出现在工具结果、UI 设置或日志中。�
 - **工具入口**：`memory_export` 在 `<dataDir>/exports/` 下写文件（默认
   `<dataDir>/exports/memory-<ISO 时间戳>.json`；操作系统支持时权限 `0600`，先写临时文件再 rename），
   只返回 `{ok, path, bytes, memories, links, vaultEntries, encrypted, warnings}`，永不返回文档内容。
-  `path` 只能是该目录内的相对文件名：绝对路径、`~` 展开或 `..` 逃逸一律以 `path-not-allowed`
-  拒绝，因此一次工具调用无法覆盖 `memory.db` 或 `vault-key.json`。`memory_import` 读取不超过
-  50 MiB 的文件，按 `merge` 或 `replace` 应用。
+  `path` 只能是该目录内的相对文件名：绝对路径、`~` 展开、`..` 逃逸或目录下的符号链接/junction
+  一律以 `path-not-allowed` 拒绝，因此一次工具调用无法覆盖 `memory.db` 或 `vault-key.json`。
+  `memory_import` 读取不超过 50 MiB 的文件，按 `merge` 或 `replace` 应用。
 - **UI 入口**：Vault 标签页的备份区块返回文档文本供下载，并可通过 `exportBackup`/`importBackup`
   恢复所选文件。
 
@@ -230,9 +230,12 @@ key 引用与原始密钥不会出现在工具结果、UI 设置或日志中。�
 元数据。文档永不包含：向量、命中历史、审计行、梦境运行记录、Vault 密文/nonce/tag/fingerprint
 与明文 secret。
 
-- 导出与导入使用**同一组上限**（`l0` 4000 字符、`l1` 100k、`l2` 1M、最多 64 个标签且每个 128
-  字符、provenance JSON 有上限）。超长字段在导出时被截断（超大 provenance 被丢弃）并计入
-  `warnings`，因此本插件写出的文档一定可以被重新导入。
+- 导出与导入使用**同一组上限**（记忆：`l0` 4000 字符、`l1` 100k、`l2` 1M、最多 64 个标签且每个
+  128 字符、provenance JSON 有上限；Vault 元数据：label 最多 256 字符、allowlist 去空去重且最多
+  256 个 host、每个 host 最多 255 字符、meta JSON 最多 16 KiB）。超长字段在导出时被截断或丢弃并
+  计入 `warnings`，因此本插件写出的文档一定可以被重新导入。
+- 旧版本写出的文档不会被整体拒绝：超大的 `provenance` 或 Vault meta、过长的 label、无效的
+  allowlist host 会被截断或丢弃，并在导入结果的 `warnings` 中报告。
 - 只给 `passphrase` 时，整个文档用 AES-256-GCM（`scrypt(passphrase)` 派生密钥）封装为
   `{encrypted:true, kdf, nonce, tag, ciphertext}`；`memory_import` 会自动识别并解密。显式传入
   **空字符串**会被拒绝（`invalid-passphrase`），绝不静默退化为明文；不传该参数才会写出未加密
@@ -244,9 +247,10 @@ key 引用与原始密钥不会出现在工具结果、UI 设置或日志中。�
 - 只有元数据、没有 secrets blob 时，Vault **元数据仅供查看**。纯元数据导入不会写入
   `vault_entries` 行，因为没有密文的条目将永远无法解密，还会造成"丢失密钥文件"的错误信号。
 
-> 向量**不会导出**。在新机器导入后，关键词（FTS）检索立即可用；为缺少向量的记忆重建向量检索请
-> 运行 `memory_reindex`。每次最多处理 `limit` 条（默认 100，上限 500）；未配置 embedding provider
-> 时返回 `degraded: true` 且不修改任何行。
+> 向量**不会导出**。在新机器导入后，关键词（FTS）检索立即可用；为向量缺失**或由其他 embedding
+> 模型/维度产生**的记忆重建向量检索请运行 `memory_reindex`。每次最多处理 `limit` 条（默认 100，上限
+> 500）；未配置 provider 或调用失败时返回带 `reason`（`no-embedding-provider` /
+> `embedding-failed`）的 `degraded: true` 且不修改任何行。
 
 ---
 

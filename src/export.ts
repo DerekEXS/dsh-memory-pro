@@ -33,7 +33,7 @@
  * text, opts)` calls keep working for memory-only documents, and only a caller
  * that exports or restores vault secrets supplies the unlocked {@link VaultRuntime}.
  */
-import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import type { DatabaseSync, SQLOutputValue, StatementSync } from 'node:sqlite'
 import { rebuildFts } from './store/fts.ts'
 import {
   MEMORY_KINDS,
@@ -89,6 +89,10 @@ const MAX_VAULT_ENTRIES = 10_000
 const MAX_VAULT_ID_CHARS = 64
 const MAX_VAULT_NAME_CHARS = 256
 const MAX_ALLOWLIST_HOSTS = 256
+/** Largest allowlist host an import accepts (DNS presentation maximum). */
+const MAX_ALLOWLIST_HOST_CHARS = 255
+/** Largest serialized vault `meta` value an import accepts or an export writes. */
+const MAX_VAULT_META_CHARS = 16_384
 
 /** Options of {@link exportJson}. */
 export interface ExportOptions {
@@ -110,6 +114,14 @@ export interface ImportOptions {
   strategy: 'merge' | 'replace'
   /** Event time used for rows without timestamps; defaults to the wall clock. */
   now?: number
+  /**
+   * Test-only override of {@link MAX_IMPORT_BYTES}.
+   *
+   * Production callers omit it: the cap exists so an accidental or hostile file
+   * is rejected before it is parsed, and a test can exercise that path without
+   * allocating 50 MiB.
+   */
+  maxBytes?: number
 }
 
 /** Optional collaborators of an export/import that touches vault secrets. */
@@ -316,17 +328,41 @@ function invalid(message?: string): ExportError {
 }
 
 /**
+ * Non-fatal repairs the validator applies while reading a document.
+ *
+ * A backup written by an older build (or by a third-party tool) is not rejected
+ * because one optional field exceeds a newer bound: the field is dropped or cut
+ * and the count becomes a warning on the import result.
+ */
+interface ValidationNotes {
+  /** Memories whose oversized `provenance` was dropped. */
+  provenanceDropped: number
+  /** Vault entry names cut to the import bound. */
+  vaultNamesTruncated: number
+  /** Vault allowlist hosts dropped as blank, over-long or over the count cap. */
+  allowlistHostsDropped: number
+  /** Vault entries whose oversized `meta` was dropped. */
+  vaultMetaDropped: number
+}
+
+/** Fresh validation counters. */
+function noValidationNotes(): ValidationNotes {
+  return { provenanceDropped: 0, vaultNamesTruncated: 0, allowlistHostsDropped: 0, vaultMetaDropped: 0 }
+}
+
+/**
  * Bound one provenance value by its serialized size.
  *
  * Provenance is free-form JSON, so unlike the text columns it has no natural
- * character limit; the import rejects a value that would make a single row
- * arbitrarily large and the export drops the same value with a warning.
+ * character limit. An oversized value is dropped (never truncated: half a JSON
+ * document is not provenance) and counted, so an old backup still imports.
  */
-function provenanceOf(value: unknown): unknown {
+function provenanceOf(value: unknown, notes: ValidationNotes | null): unknown {
   if (value === undefined) return null
   const text = JSON.stringify(value)
-  if (typeof text === 'string' && text.length > MAX_PROVENANCE_CHARS) {
-    throw invalid(`"provenance" is larger than ${MAX_PROVENANCE_CHARS} characters when serialized`)
+  if (typeof text !== 'string' || text.length > MAX_PROVENANCE_CHARS) {
+    if (notes !== null) notes.provenanceDropped += 1
+    return null
   }
   return value
 }
@@ -411,7 +447,7 @@ function memoryScopeOf(value: unknown): MemoryScope {
 }
 
 /** Normalize one imported memory; fills defaults and clamps numeric ranges. */
-function memoryOf(value: unknown, at: number): ExportMemory {
+function memoryOf(value: unknown, at: number, notes: ValidationNotes | null): ExportMemory {
   if (!isRecord(value)) throw invalid('every "memories" entry must be an object')
   const id = requiredText(value.id, 'id', MAX_ID_CHARS)
   const scope = memoryScopeOf(value.scope)
@@ -452,7 +488,7 @@ function memoryOf(value: unknown, at: number): ExportMemory {
     pinned,
     promoteScore: numberField(value.promoteScore, 'promoteScore', { fallback: 0 }),
     hitCount: integerField(value.hitCount, 'hitCount', 0),
-    provenance: provenanceOf(value.provenance),
+    provenance: provenanceOf(value.provenance, notes),
     createdAt: numberField(value.createdAt, 'createdAt', { fallback: at, min: 0 }),
     updatedAt: numberField(value.updatedAt, 'updatedAt', { fallback: at, min: 0 }),
     lastHitAt: optionalNumber(value.lastHitAt, 'lastHitAt', null),
@@ -472,26 +508,68 @@ function linkOf(value: unknown, at: number): ExportLink {
   }
 }
 
+/**
+ * Normalize a document allowlist the way an import accepts it.
+ *
+ * Hosts are trimmed; blank, over-long and hosts past the count cap are dropped
+ * and counted, duplicates collapse. Rejecting the whole document for one junk
+ * host would make an old backup unusable, so the repair is reported instead.
+ */
+function importAllowlist(value: unknown, notes: ValidationNotes | null): string[] {
+  if (!Array.isArray(value)) throw invalid('"allowlist" must be an array')
+  const hosts: string[] = []
+  const seen = new Set<string>()
+  for (const host of value) {
+    if (typeof host !== 'string') throw invalid('every allowlist host must be a string')
+    const normalized = host.trim()
+    if (normalized === '' || normalized.length > MAX_ALLOWLIST_HOST_CHARS) {
+      if (notes !== null) notes.allowlistHostsDropped += 1
+      continue
+    }
+    if (seen.has(normalized)) continue
+    if (hosts.length >= MAX_ALLOWLIST_HOSTS) {
+      if (notes !== null) notes.allowlistHostsDropped += 1
+      continue
+    }
+    seen.add(normalized)
+    hosts.push(normalized)
+  }
+  return hosts
+}
+
 /** Normalize one vault metadata entry; secret fields are rejected by omission. */
-function vaultEntryOf(value: unknown, at: number): ExportVaultEntry {
+function vaultEntryOf(value: unknown, at: number, notes: ValidationNotes | null): ExportVaultEntry {
   if (!isRecord(value)) throw invalid('every "vault.entries" entry must be an object')
   const id = requiredText(value.id, 'vault id', MAX_VAULT_ID_CHARS)
   if (!/^[A-Za-z0-9_-]+$/.test(id)) throw invalid('a vault entry id is not URL-safe')
-  const allowlistValue = value.allowlist ?? []
-  const allowlist = arrayField(allowlistValue, 'allowlist', MAX_ALLOWLIST_HOSTS).map((host) => {
-    if (typeof host !== 'string' || host.trim() === '') {
-      throw invalid('every allowlist host must be a non-empty string')
+  const allowlist = importAllowlist(value.allowlist ?? [], notes)
+  if (typeof value.name !== 'string' || value.name.trim() === '') {
+    throw invalid('"vault name" must be a non-empty string')
+  }
+  let name = value.name
+  if (name.length > MAX_VAULT_NAME_CHARS) {
+    name = name.slice(0, MAX_VAULT_NAME_CHARS)
+    // A pathological all-whitespace prefix would make the entry unimportable
+    // again; the id is always a usable label.
+    if (name.trim() === '') name = id
+    if (notes !== null) notes.vaultNamesTruncated += 1
+  }
+  let meta = value.meta === undefined ? null : value.meta
+  if (meta !== null && meta !== undefined) {
+    const serialized = JSON.stringify(meta)
+    if (typeof serialized !== 'string' || serialized.length > MAX_VAULT_META_CHARS) {
+      meta = null
+      if (notes !== null) notes.vaultMetaDropped += 1
     }
-    return host
-  })
+  }
   const auto = value.auto ?? false
   if (typeof auto !== 'boolean') throw invalid('"auto" must be a boolean')
   return {
     id,
-    name: requiredText(value.name, 'vault name', MAX_VAULT_NAME_CHARS),
+    name,
     allowlist,
     auto,
-    meta: value.meta === undefined ? null : value.meta,
+    meta,
     createdAt: numberField(value.createdAt, 'createdAt', { fallback: at, min: 0 }),
     updatedAt: numberField(value.updatedAt, 'updatedAt', { fallback: at, min: 0 }),
     lastUsedAt: optionalNumber(value.lastUsedAt, 'lastUsedAt', null),
@@ -505,13 +583,22 @@ function vaultEntryOf(value: unknown, at: number): ExportVaultEntry {
  * Unknown properties are ignored; known properties are type-checked, lengths are
  * bounded and numeric ranges are clamped. Duplicate memory or vault ids are a
  * document error rather than last-one-wins, because the alternative silently
- * drops data.
+ * drops data. Optional fields a newer bound cannot represent (an oversized
+ * `provenance` or vault `meta`) are dropped instead of rejecting the document;
+ * {@link importJson} reports those repairs in its `warnings`.
  *
  * @param value Parsed JSON value.
  * @returns The normalized document, safe to import.
  * @throws {ExportError} `invalid-document` or `unsupported-version`.
  */
 export function validateExportDocument(value: unknown): ExportDocument {
+  return validateDocument(value, null)
+}
+
+/**
+ * Internal validator; `notes` collects the non-fatal repairs a caller reports.
+ */
+function validateDocument(value: unknown, notes: ValidationNotes | null): ExportDocument {
   if (!isRecord(value)) throw invalid('the document must be a JSON object')
   if (value.version !== EXPORT_VERSION) {
     if (typeof value.version === 'number' && Number.isFinite(value.version)) {
@@ -528,7 +615,7 @@ export function validateExportDocument(value: unknown): ExportDocument {
   }
   const exportedAt = numberField(value.exportedAt, 'exportedAt', { fallback: nowMs(), min: 0 })
   const memories = arrayField(value.memories, 'memories', MAX_MEMORIES).map((memory) =>
-    memoryOf(memory, exportedAt),
+    memoryOf(memory, exportedAt, notes),
   )
   const ids = new Set<string>()
   for (const memory of memories) {
@@ -541,7 +628,7 @@ export function validateExportDocument(value: unknown): ExportDocument {
   if (value.vault !== undefined) {
     const record = objectField(value.vault, 'vault')
     const entries = arrayField(record.entries, 'vault.entries', MAX_VAULT_ENTRIES).map((entry) =>
-      vaultEntryOf(entry, exportedAt),
+      vaultEntryOf(entry, exportedAt, notes),
     )
     const vaultIds = new Set<string>()
     for (const entry of entries) {
@@ -575,6 +662,32 @@ export function validateExportDocument(value: unknown): ExportDocument {
     links,
     ...(vault === undefined ? {} : { vault }),
   }
+}
+
+/** Render the repairs recorded while validating a legacy document. */
+function validationWarnings(notes: ValidationNotes): string[] {
+  const warnings: string[] = []
+  if (notes.provenanceDropped > 0) {
+    warnings.push(
+      `${notes.provenanceDropped} memories had provenance larger than ${MAX_PROVENANCE_CHARS} characters dropped`,
+    )
+  }
+  if (notes.vaultNamesTruncated > 0) {
+    warnings.push(
+      `${notes.vaultNamesTruncated} vault entry names were truncated to ${MAX_VAULT_NAME_CHARS} characters`,
+    )
+  }
+  if (notes.allowlistHostsDropped > 0) {
+    warnings.push(
+      `${notes.allowlistHostsDropped} vault allowlist hosts were blank, longer than ${MAX_ALLOWLIST_HOST_CHARS} characters or beyond the ${MAX_ALLOWLIST_HOSTS}-host limit and were dropped`,
+    )
+  }
+  if (notes.vaultMetaDropped > 0) {
+    warnings.push(
+      `${notes.vaultMetaDropped} vault entries had metadata larger than ${MAX_VAULT_META_CHARS} characters dropped`,
+    )
+  }
+  return warnings
 }
 
 /** SQL column list of one exported memory, in document field order. */
@@ -669,6 +782,10 @@ interface ExportTruncation {
   memories: number
   links: number
   vaultEntries: number
+  vaultIds: number
+  vaultName: number
+  vaultAllowlist: number
+  vaultMeta: number
 }
 
 /** Fresh counters of one export. */
@@ -685,6 +802,10 @@ function noTruncation(): ExportTruncation {
     memories: 0,
     links: 0,
     vaultEntries: 0,
+    vaultIds: 0,
+    vaultName: 0,
+    vaultAllowlist: 0,
+    vaultMeta: 0,
   }
 }
 
@@ -777,6 +898,26 @@ function exportWarnings(counts: ExportTruncation): string[] {
       `${counts.vaultEntries} vault entries exceeded the ${MAX_VAULT_ENTRIES}-entry metadata export limit`,
     )
   }
+  if (counts.vaultIds > 0) {
+    warnings.push(
+      `${counts.vaultIds} vault entries had an invalid id and were left out of the metadata`,
+    )
+  }
+  if (counts.vaultName > 0) {
+    warnings.push(
+      `${counts.vaultName} vault entry names were normalized to at most ${MAX_VAULT_NAME_CHARS} characters`,
+    )
+  }
+  if (counts.vaultAllowlist > 0) {
+    warnings.push(
+      `${counts.vaultAllowlist} vault entries had allowlist hosts dropped (blank, duplicate, longer than ${MAX_ALLOWLIST_HOST_CHARS} characters or beyond the ${MAX_ALLOWLIST_HOSTS}-host limit)`,
+    )
+  }
+  if (counts.vaultMeta > 0) {
+    warnings.push(
+      `${counts.vaultMeta} vault entries had metadata larger than ${MAX_VAULT_META_CHARS} characters dropped`,
+    )
+  }
   if (counts.l0 > 0) {
     warnings.push(`${counts.l0} memories had l0 truncated to ${MAX_L0_CHARS} characters`)
   }
@@ -818,6 +959,86 @@ function clampLinkForExport(link: ExportLink, counts: ExportTruncation): ExportL
   const rel = clampText(link.rel, MAX_TAG_CHARS * 4)
   if (rel.changed) counts.linkRel += 1
   return rel.changed ? { ...link, rel: rel.value } : link
+}
+
+/**
+ * Apply the import bounds to one exported vault allowlist.
+ *
+ * Blank hosts, duplicates, hosts longer than a hostname may be and any host past
+ * the count cap are dropped; the entry itself is kept (an empty allowlist fails
+ * closed, so dropping a host never widens access).
+ */
+function clampAllowlistForExport(hosts: readonly string[]): {
+  allowlist: string[]
+  changed: boolean
+} {
+  const allowlist: string[] = []
+  const seen = new Set<string>()
+  let changed = false
+  for (const host of hosts) {
+    if (typeof host !== 'string') {
+      changed = true
+      continue
+    }
+    const normalized = host.trim()
+    if (normalized === '' || normalized.length > MAX_ALLOWLIST_HOST_CHARS) {
+      changed = true
+      continue
+    }
+    if (seen.has(normalized)) {
+      changed = true
+      continue
+    }
+    if (allowlist.length >= MAX_ALLOWLIST_HOSTS) {
+      changed = true
+      continue
+    }
+    seen.add(normalized)
+    allowlist.push(normalized)
+  }
+  return { allowlist, changed }
+}
+
+/**
+ * Apply every import bound to one exported vault metadata entry (R18f).
+ *
+ * The vault table accepts labels and allowlists the model wrote without a size
+ * bound, and an imported secrets blob can carry arbitrary metadata. Exporting
+ * that verbatim produced a document this module's own import rejected, so the
+ * metadata is normalized here exactly as the importer reads it. `null` means the
+ * id itself is invalid and the entry cannot be described at all.
+ */
+function clampVaultEntryForExport(
+  entry: ExportVaultEntry,
+  counts: ExportTruncation,
+): ExportVaultEntry | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(entry.id) || entry.id.length > MAX_VAULT_ID_CHARS) {
+    counts.vaultIds += 1
+    return null
+  }
+  let name = typeof entry.name === 'string' ? entry.name : ''
+  if (name.trim() === '') {
+    name = entry.id
+    counts.vaultName += 1
+  } else {
+    const clamped = clampText(name, MAX_VAULT_NAME_CHARS)
+    if (clamped.changed) {
+      name = clamped.value
+      if (name.trim() === '') name = entry.id
+      counts.vaultName += 1
+    }
+  }
+  const allowlist = clampAllowlistForExport(entry.allowlist)
+  if (allowlist.changed) counts.vaultAllowlist += 1
+  let meta = entry.meta
+  if (meta !== null && meta !== undefined) {
+    const serialized = JSON.stringify(meta)
+    if (typeof serialized !== 'string' || serialized.length > MAX_VAULT_META_CHARS) {
+      meta = null
+      counts.vaultMeta += 1
+    }
+  }
+  return { ...entry, name, allowlist: allowlist.allowlist, meta }
 }
 
 /** Seal one document into its envelope. Binary fields are base64. */
@@ -947,12 +1168,19 @@ export async function exportJson(
     links = links.slice(0, MAX_LINKS)
   }
   links = links.map((link) => clampLinkForExport(link, counts))
-  const vault = readVaultMeta(db)
-  if (vault.entries.length > MAX_VAULT_ENTRIES) {
-    counts.vaultEntries = vault.entries.length - MAX_VAULT_ENTRIES
-    vault.entries = vault.entries.slice(0, MAX_VAULT_ENTRIES)
-    vault.count = vault.entries.length
+  const vaultMeta = readVaultMeta(db)
+  let vaultEntries = vaultMeta.entries
+  if (vaultEntries.length > MAX_VAULT_ENTRIES) {
+    counts.vaultEntries = vaultEntries.length - MAX_VAULT_ENTRIES
+    vaultEntries = vaultEntries.slice(0, MAX_VAULT_ENTRIES)
   }
+  vaultEntries = vaultEntries
+    .map((entry) => clampVaultEntryForExport(entry, counts))
+    .filter((entry): entry is ExportVaultEntry => entry !== null)
+  const vault: ExportVault = { entries: vaultEntries, count: vaultEntries.length }
+  // The count the caller sees is what the document actually carries: every
+  // secret in the blob for a secrets export, the metadata rows otherwise.
+  let vaultCount = vaultEntries.length
 
   if (opts.includeVault === true) {
     if (passphrase === undefined) throw new ExportError('vault-passphrase-required')
@@ -975,9 +1203,8 @@ export async function exportJson(
     }
     // The metadata cap and the secrets blob are independent: the blob always
     // carries every entry, while the document describes at most the cap.
-    if (exported.entries > vault.entries.length) counts.vaultEntries += exported.entries - vault.entries.length
     vault.secretsCipher = exported.blob
-    vault.count = vault.entries.length
+    vaultCount = exported.entries
   }
 
   const warnings = exportWarnings(counts)
@@ -999,7 +1226,7 @@ export async function exportJson(
     bytes: Buffer.byteLength(text, 'utf8'),
     memories: memories.length,
     links: links.length,
-    vaultEntries: vault.count,
+    vaultEntries: vaultCount,
     encrypted: passphrase !== undefined && vault.secretsCipher === undefined,
     warnings,
   }
@@ -1016,16 +1243,32 @@ function searchTextOf(memory: ExportMemory): string {
   })
 }
 
-/** Bind parameters of one import insert. */
-function insertMemory(db: DatabaseSync, memory: ExportMemory, searchText: string): void {
-  db.prepare(
-    `INSERT INTO memories (
+/** `INSERT` of one imported memory; prepared once per import. */
+const INSERT_MEMORY_SQL = `INSERT INTO memories (
        id, scope, kind, project_key, tier, status, l0, l1, l2, category,
        importance, confidence, tags, provenance, search_text, created_at, updated_at,
        last_hit_at, last_injected_at, hit_count, promote_score, pinned, summarized_at,
        embedding_signature, vector
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
-  ).run(
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`
+
+/** `UPDATE` of one existing memory, keeping a still-valid local vector. */
+const UPDATE_MEMORY_SQL = `UPDATE memories
+        SET scope = ?, kind = ?, project_key = ?, tier = ?, status = ?,
+            l0 = ?, l1 = ?, l2 = ?, category = ?, importance = ?, confidence = ?,
+            tags = ?, provenance = ?, search_text = ?, created_at = ?, updated_at = ?,
+            last_hit_at = ?, last_injected_at = ?, hit_count = ?, promote_score = ?,
+            pinned = ?, summarized_at = ?
+      WHERE id = ?`
+
+/** `UPDATE` variant that also drops a vector computed from other text. */
+const UPDATE_MEMORY_CLEAR_VECTOR_SQL = UPDATE_MEMORY_SQL.replace(
+  '\n      WHERE id = ?',
+  ', embedding_signature = NULL, vector = NULL\n      WHERE id = ?',
+)
+
+/** Bind parameters of one import insert. */
+function insertMemory(statement: StatementSync, memory: ExportMemory, searchText: string): void {
+  statement.run(
     memory.id,
     memory.scope,
     memory.kind,
@@ -1063,10 +1306,8 @@ interface ExistingMemory {
 }
 
 /** Read the merge-relevant state of one existing memory. */
-function existingMemoryOf(db: DatabaseSync, id: string): ExistingMemory | null {
-  const row = db
-    .prepare(`SELECT ${MEMORY_COLUMNS}, search_text FROM memories WHERE id = ?`)
-    .get(id) as Record<string, SQLOutputValue> | undefined
+function existingMemoryOf(statement: StatementSync, id: string): ExistingMemory | null {
+  const row = statement.get(id) as Record<string, SQLOutputValue> | undefined
   if (row === undefined) return null
   return { memory: memoryFromRow(row), searchText: asText(row.search_text) }
 }
@@ -1079,22 +1320,13 @@ function existingMemoryOf(db: DatabaseSync, id: string): ExistingMemory | null {
  * was computed from different text must never be used for retrieval again.
  */
 function updateMemory(
-  db: DatabaseSync,
+  statement: StatementSync,
   memory: ExportMemory,
   searchText: string,
   existing: ExistingMemory,
 ): void {
   const updatedAt = Math.max(existing.memory.updatedAt, memory.updatedAt)
-  const clearVector = searchText !== existing.searchText
-  db.prepare(
-    `UPDATE memories
-        SET scope = ?, kind = ?, project_key = ?, tier = ?, status = ?,
-            l0 = ?, l1 = ?, l2 = ?, category = ?, importance = ?, confidence = ?,
-            tags = ?, provenance = ?, search_text = ?, created_at = ?, updated_at = ?,
-            last_hit_at = ?, last_injected_at = ?, hit_count = ?, promote_score = ?,
-            pinned = ?, summarized_at = ?${clearVector ? ', embedding_signature = NULL, vector = NULL' : ''}
-      WHERE id = ?`,
-  ).run(
+  statement.run(
     memory.scope,
     memory.kind,
     memory.projectKey,
@@ -1160,18 +1392,25 @@ function sameContent(memory: ExportMemory, existing: ExportMemory): boolean {
  *
  * The document (or its envelope) is fully validated before anything is written.
  * The memory rows and links are applied in one transaction, then `rebuildFts`
- * repairs the external-content index and finally a `vault.secretsCipher` is
+ * repairs the external-content index once and finally a `vault.secretsCipher` is
  * imported through `importVault`. The order matters: a locked vault or a wrong
  * secrets passphrase must not discard a valid memory import, so that half is
  * reported as a warning on a partial result instead of thrown.
  *
+ * Optional fields that exceed a newer import bound (an oversized `provenance` or
+ * vault `meta`, a too-long label or host) are dropped or truncated with a
+ * warning rather than rejecting the whole document, so a backup written by an
+ * older build still imports.
+ *
  * @param db Open memory database.
  * @param text Serialized document or encrypted envelope.
- * @param opts Strategy, passphrase and clock.
+ * @param opts Strategy, passphrase, clock and the test-only byte cap override.
  * @param seams Unlocked vault runtime, required when the document carries secrets.
- * @returns Counts of what changed.
- * @throws {ExportError} on an invalid, unsupported or unreadable document, or a
- *   vault that is locked.
+ * @returns Counts of what changed, plus value-free warnings about repairs and
+ *   vault secrets that could not be restored.
+ * @throws {ExportError} on an invalid, unsupported or unreadable document. A
+ *   locked vault or a wrong secrets passphrase is **not** an error: the memory
+ *   half commits and the vault failure is reported in `warnings`.
  */
 export async function importJson(
   db: DatabaseSync,
@@ -1180,8 +1419,12 @@ export async function importJson(
   seams: ExportSeams = {},
 ): Promise<ImportResult> {
   if (typeof text !== 'string' || text === '') throw new ExportError('corrupt-payload')
-  if (Buffer.byteLength(text, 'utf8') > MAX_IMPORT_BYTES) {
-    throw new ExportError('invalid-document', 'the import document exceeds the 50 MiB limit')
+  const maxBytes =
+    typeof opts.maxBytes === 'number' && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+      ? opts.maxBytes
+      : MAX_IMPORT_BYTES
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw new ExportError('invalid-document', `the import document exceeds the ${maxBytes}-byte limit`)
   }
   if (opts.strategy !== 'merge' && opts.strategy !== 'replace') {
     throw new TypeError('import strategy must be "merge" or "replace"')
@@ -1195,6 +1438,7 @@ export async function importJson(
   } catch {
     throw new ExportError('corrupt-payload')
   }
+  const notes = noValidationNotes()
   let document: ExportDocument
   if (isRecord(parsed) && parsed.encrypted === true) {
     const plaintext = openDocument(parsed, passphrase)
@@ -1204,10 +1448,26 @@ export async function importJson(
     } catch {
       throw new ExportError('corrupt-payload')
     }
-    document = validateExportDocument(inner)
+    document = validateDocument(inner, notes)
   } else {
-    document = validateExportDocument(parsed)
+    document = validateDocument(parsed, notes)
   }
+  // Repairs applied while validating a legacy document are reported alongside
+  // the vault-half warnings.
+  const warnings = validationWarnings(notes)
+
+  // Prepared once: a document can carry 200k memories and links, and preparing
+  // the same statement per row was pure overhead.
+  const insertStatement = db.prepare(INSERT_MEMORY_SQL)
+  const keepVectorStatement = db.prepare(UPDATE_MEMORY_SQL)
+  const clearVectorStatement = db.prepare(UPDATE_MEMORY_CLEAR_VECTOR_SQL)
+  const selectMemoryStatement = db.prepare(`SELECT ${MEMORY_COLUMNS}, search_text FROM memories WHERE id = ?`)
+  const selectLinkStatement = db.prepare(
+    'SELECT 1 AS found FROM memory_links WHERE from_id = ? AND to_id = ? AND rel = ? LIMIT 1',
+  )
+  const insertLinkStatement = db.prepare(
+    'INSERT INTO memory_links (from_id, to_id, rel, created_at) VALUES (?, ?, ?, ?)',
+  )
 
   let imported = 0
   let updated = 0
@@ -1222,9 +1482,9 @@ export async function importJson(
     }
     for (const memory of document.memories) {
       const searchText = searchTextOf(memory)
-      const existing = existingMemoryOf(db, memory.id)
+      const existing = existingMemoryOf(selectMemoryStatement, memory.id)
       if (existing === null) {
-        insertMemory(db, memory, searchText)
+        insertMemory(insertStatement, memory, searchText)
         imported += 1
         continue
       }
@@ -1232,7 +1492,8 @@ export async function importJson(
         skipped += 1
         continue
       }
-      updateMemory(db, memory, searchText, existing)
+      const statement = searchText === existing.searchText ? keepVectorStatement : clearVectorStatement
+      updateMemory(statement, memory, searchText, existing)
       updated += 1
     }
 
@@ -1242,17 +1503,10 @@ export async function importJson(
       if (seenLinks.has(key)) continue
       seenLinks.add(key)
       if (opts.strategy === 'merge') {
-        const present = db
-          .prepare('SELECT 1 AS found FROM memory_links WHERE from_id = ? AND to_id = ? AND rel = ? LIMIT 1')
-          .get(link.from, link.to, link.rel)
+        const present = selectLinkStatement.get(link.from, link.to, link.rel)
         if (present !== undefined) continue
       }
-      db.prepare('INSERT INTO memory_links (from_id, to_id, rel, created_at) VALUES (?, ?, ?, ?)').run(
-        link.from,
-        link.to,
-        link.rel,
-        link.createdAt,
-      )
+      insertLinkStatement.run(link.from, link.to, link.rel, link.createdAt)
       links += 1
     }
     db.exec('COMMIT')
@@ -1266,14 +1520,13 @@ export async function importJson(
   }
 
   // A rebuild keeps the external-content index consistent even when a document
-  // was written around the triggers; it runs outside the import transaction
-  // because it owns one of its own.
+  // was written around the triggers; it runs exactly once, outside the import
+  // transaction because it owns one of its own.
   rebuildFts(db)
 
   // Vault secrets are restored only after the memory transaction committed: a
   // wrong passphrase or a locked vault must not discard memories that were
   // valid, so the vault half is reported as a warning on a partial result.
-  const warnings: string[] = []
   let vaultImported = 0
   const vault = document.vault
   if (vault?.secretsCipher !== undefined) {

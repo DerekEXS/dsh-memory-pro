@@ -100,9 +100,9 @@ lost-keyfile 状态，而不是在旧行上静默初始化新库。需要可恢�
 - 用户主动的 UI 操作（添加、轮换、删除、allowlist、页面导出）不会要求用户批准自己的点击；页面直接
   调用内部操作并写各自的审计行。
 - `memory_export`/`exportBackup` 不走审批：模型只拿到文件路径与计数，永远拿不到文档。工具导出被限制在
-  `<dataDir>/exports` 内：模型只能给文件名，绝对路径、`~` 展开或 `..` 逃逸都会以 `path-not-allowed`
-  拒绝，因此一次工具调用无法覆盖 `memory.db`、`vault-key.json` 或任意用户文件。UI 备份方法把文本返回
-  给**用户**的浏览器下载。
+  `<dataDir>/exports` 内：模型只能给文件名，绝对路径、`~` 展开、`..` 逃逸或符号链接/junction 组件都会以
+  `path-not-allowed` 拒绝，因此一次工具调用无法覆盖 `memory.db`、`vault-key.json` 或任意用户文件。UI
+  备份方法把文本返回给**用户**的浏览器下载。
 
 ## 7. 导出与备份
 
@@ -117,14 +117,17 @@ lost-keyfile 状态，而不是在旧行上静默初始化新库。需要可恢�
   AES-256-GCM blob，写入 `vault.secretsCipher`。导入需要相同 passphrase 与已解锁的保险库。导入时先
   写记忆并提交事务，再应用 vault blob；保险库锁定或 secrets passphrase 错误时返回带 `warnings` 的
   部分结果，既不会丢弃已导入的记忆，也不会静默成功。
-- 导出与导入使用同一组上限（`l0` 4000 字符、`l1` 100k、`l2` 1M、最多 64 个 128 字符标签、
-  provenance JSON 有上限）。超长值在导出时被截断（超大 provenance 被丢弃）并计入 `warnings`，
-  因此本插件写出的文档一定能通过自己的导入校验。
-- 导入是严格的：未知属性忽略、已知属性做类型校验、长度有界、数值范围 clamp、重复 id 拒绝、文件大小
-  上限 50 MiB。`replace` 在一个事务里清空记忆、链接与命中，但**永不**清空保险库。
-- 向量永不导出。新库导入后没有向量，关键词（FTS）检索立即可用；`memory_reindex` 会为缺少向量的
-  active 记忆重新生成 embedding（每次默认 100，上限 500），未配置 embedding provider 时返回
-  `degraded`。
+- 导出与导入使用同一组上限，作用于记忆、链接与 Vault 元数据（`l0` 4000 字符、`l1` 100k、`l2` 1M、
+  最多 64 个 128 字符标签、provenance JSON 有上限、label 最多 256 字符、allowlist 去空去重且最多
+  256 个 host、meta JSON 最多 16 KiB）。超长值在导出时被截断或丢弃并计入 `warnings`，因此本插件
+  写出的文档一定能通过自己的导入校验。
+- 导入整体严格，但会修复更新版本才设上限的字段：超大的 `provenance` 或 Vault meta、过长的 label、
+  无效的 allowlist host 会被截断或丢弃并写入 `warnings`，不会因此拒绝旧备份。未知属性忽略、已知
+  属性做类型校验、长度有界、数值范围 clamp、重复 id 拒绝、文件大小上限 50 MiB。`replace` 在一个
+  事务里清空记忆、链接与命中，但**永不**清空保险库。
+- 向量永不导出。新库导入后没有向量，关键词（FTS）检索立即可用；`memory_reindex` 会为向量缺失
+  **或由其他 embedding 模型/维度产生**的 active 记忆重新生成 embedding（每次默认 100，上限 500）。
+  未配置 provider 或调用失败时返回带 `reason` 的 `degraded`，而不是报错。
 - 只有元数据的 Vault 区块仅供查看。它不会被写成 `vault_entries` 行，因为没有密文的条目将永久不可读，
   还会伪装成"丢失密钥文件"。
 

@@ -166,7 +166,7 @@ after the plugin reloads; every other value is read from the plugin configuratio
 | `memory_pin` / `memory_unpin` | Pin a memory at L1 (injected; exempt from automatic tier moves) or release it. |
 | `memory_search` | Hybrid search (L2 first, L3 fallback) over scopes, kinds, projects and tiers. Records hits. |
 | `memory_stats` | Store size, tier/scope distribution, configured providers and degraded state. |
-| `memory_reindex` | Re-embed active memories that have no vector (for example after an import). `limit` defaults to 100 and is capped at 500; without an embedding provider it reports `degraded` instead of failing. |
+| `memory_reindex` | Re-embed active memories whose vector is missing or was produced by a different embedding model/dimension (for example after an import or an embedding-provider change). `limit` defaults to 100 and is capped at 500; without a provider, or when its call fails, it reports `degraded: true` with a `reason` instead of failing. |
 | `memory_export` | Write the store to a JSON file and return only the path and counts. Optional passphrase encryption; vault secrets only with `includeVault` + passphrase + unlocked vault. |
 | `memory_import` | Import a document with `merge` (upsert by id) or `replace` (clear memories/links/hits first; the vault is kept). |
 | `vault_add` | Encrypt a secret into the vault; returns its id and `{{vault:<id>}}` placeholder. |
@@ -244,9 +244,9 @@ Two layers share one document format:
   `<dataDir>/exports/memory-<ISO timestamp>.json`, mode `0600` where the OS supports it, written to a
   temp file and renamed) and returns only `{ok, path, bytes, memories, links, vaultEntries,
   encrypted, warnings}`, never the document. `path` is a file name relative to that directory: an
-  absolute path, `~` expansion or `..` escape is refused with `path-not-allowed`, so one tool call can
-  never overwrite `memory.db` or `vault-key.json`. `memory_import` reads a file up to 50 MiB and
-  applies `merge` or `replace`.
+  absolute path, `~` expansion, `..` escape or a symlink/junction under the directory is refused with
+  `path-not-allowed`, so one tool call can never overwrite `memory.db` or `vault-key.json`.
+  `memory_import` reads a file up to 50 MiB and applies `merge` or `replace`.
 - **UI**: the backup section of the Vault tab returns the document text for download and restores a
   chosen file through `exportBackup`/`importBackup`.
 
@@ -255,9 +255,13 @@ timestamps, plus all links and vault entry metadata. What it never contains: emb
 audit rows, dream runs, vault ciphertext/nonces/tags/fingerprints and plaintext secrets.
 
 - An export applies the **same bounds as an import** (`l0` 4000 characters, `l1` 100k, `l2` 1M, 64
-  tags of 128 characters, bounded provenance JSON). An oversized field is truncated (an oversized
-  provenance is dropped) and counted in `warnings`, so a document this plugin wrote can always be
-  imported again.
+  tags of 128 characters, bounded provenance JSON) to memories, links **and vault metadata** (labels
+  at most 256 characters, allowlists without blank/duplicate hosts and at most 256 hosts of at most
+  255 characters, metadata JSON at most 16 KiB). An oversized field is truncated or dropped and
+  counted in `warnings`, so a document this plugin wrote can always be imported again.
+- A document written by an older build is repaired instead of rejected: an oversized `provenance` or
+  vault metadata JSON, a too-long label or junk allowlist hosts are dropped or truncated and reported
+  in the import's `warnings`.
 - `passphrase` alone encrypts the **whole document** with AES-256-GCM under `scrypt(passphrase)`; the
   file becomes an `{encrypted:true, kdf, nonce, tag, ciphertext}` envelope and `memory_import`
   detects it automatically. An explicitly empty passphrase is rejected (`invalid-passphrase`) and
@@ -272,9 +276,10 @@ audit rows, dream runs, vault ciphertext/nonces/tags/fingerprints and plaintext 
   `vault_entries` row, because a row without ciphertext would be permanently unreadable.
 
 > Embeddings are **not** exported. After importing on a fresh machine, keyword (FTS) search works
-> immediately; run `memory_reindex` to rebuild vector search for rows without a vector. Each run
-> embeds at most `limit` memories (default 100, maximum 500) and reports `degraded: true` without
-> changing anything when no embedding provider is configured.
+> immediately; run `memory_reindex` to rebuild vector search for rows whose vector is missing **or was
+> produced by another embedding model/dimension**. Each run embeds at most `limit` memories (default
+> 100, maximum 500) and reports `degraded: true` with a `reason` (`no-embedding-provider` or
+> `embedding-failed`) without changing anything when no provider is configured or its call fails.
 
 ---
 
