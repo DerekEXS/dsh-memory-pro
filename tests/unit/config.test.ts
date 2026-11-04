@@ -40,7 +40,12 @@ test('Config resolves the design defaults for every group', () => {
   assert.equal(config.extraction.maxCandidates, 5)
   assert.equal(config.vault.enabled, true)
   assert.equal(config.vault.autoCapture, true)
+  assert.equal(config.vault.keyProtector, 'auto')
+  assert.equal(config.vault.autoLockMinutes, 15)
+  assert.equal(config.vault.maxEntryBytes, 65536)
+  assert.equal(config.vault.passphraseCacheHours, 0)
   assert.equal(config.vault.revealRequiresApproval, true)
+  assert.equal(config.vault.useAllowlistRequired, true)
   assert.equal(config.dream.enabled, true)
   assert.equal(config.dream.dailyAt, '04:00')
   assert.equal(config.dream.idleMinutes, 15)
@@ -116,4 +121,18 @@ test('Config resolves admission defaults below a partial extraction override', (
   assert.equal(config.extraction.admission.minConfidence, 0.3)
   assert.equal(config.extraction.admission.minTextLength, 8)
   assert.equal(config.extraction.maxCandidates, 5)
+})
+
+test('Config resolves vault overrides while keeping the sibling defaults', () => {
+  const config = Config({
+    vault: { keyProtector: 'passphrase', autoLockMinutes: 0, maxEntryBytes: 4096 },
+  })
+
+  assert.equal(config.vault.keyProtector, 'passphrase')
+  assert.equal(config.vault.autoLockMinutes, 0)
+  assert.equal(config.vault.maxEntryBytes, 4096)
+  assert.equal(config.vault.enabled, true)
+  assert.equal(config.vault.autoCapture, true)
+  assert.equal(config.vault.passphraseCacheHours, 0)
+  assert.equal(config.vault.useAllowlistRequired, true)
 })

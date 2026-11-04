@@ -4,7 +4,7 @@ import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 4
+export const SCHEMA_VERSION = 5
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -224,11 +224,71 @@ function normalizeProjectKeysV4(db: DatabaseSync): void {
 /** One migration step: a DDL block or a data migration run inside the transaction. */
 type MigrationStep = string | ((db: DatabaseSync) => void)
 
+/**
+ * Schema v5: the final `vault_entries` shape (design §11.2/§11.3, T14).
+ *
+ * The vault ships with this migration: the AES-256-GCM ciphertext, its nonce and
+ * tag live in SQLite, while the wrapped master key lives in `vault-key.json`.
+ * `name` is the user-visible label, `uses`/`last_used_at` feed the vault list and
+ * audit trail, and the plaintext secret never enters this table.
+ *
+ * Version 1 of the schema created a speculative `vault_entries(id, label, …)`
+ * table before the vault existed. This step rebuilds it: the legacy table had no
+ * writer (there was no master key to seal an entry with), but its rows are still
+ * copied over so a hand-written or experimental database keeps its data. The
+ * legacy shape is detected by its `label` column and the step is idempotent.
+ */
+const V5_DDL = `
+CREATE TABLE IF NOT EXISTS vault_entries (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  ciphertext BLOB NOT NULL,
+  nonce BLOB NOT NULL,
+  tag BLOB NOT NULL,
+  created_at INTEGER,
+  updated_at INTEGER,
+  last_used_at INTEGER,
+  uses INTEGER DEFAULT 0,
+  meta TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_vault_entries_name
+  ON vault_entries(name);
+`
+
+/** Column names of an existing table; empty when the table does not exist. */
+function tableColumns(db: DatabaseSync, table: string): string[] {
+  return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
+    (column) => column.name,
+  )
+}
+
+/** Data migration of v5: bring any legacy `vault_entries` table to its final shape. */
+function upgradeVaultEntriesV5(db: DatabaseSync): void {
+  const columns = tableColumns(db, 'vault_entries')
+  if (columns.length === 0 || columns.includes('name')) {
+    db.exec(V5_DDL)
+    return
+  }
+
+  const legacy = 'vault_entries_legacy_v1'
+  db.exec(`ALTER TABLE vault_entries RENAME TO ${legacy}`)
+  db.exec(V5_DDL)
+  db.exec(`
+INSERT INTO vault_entries
+  (id, name, ciphertext, nonce, tag, created_at, updated_at, last_used_at, uses, meta)
+SELECT id, COALESCE(label, ''), ciphertext, nonce, tag, created_at,
+       COALESCE(rotated_at, created_at), NULL, 0, meta
+  FROM ${legacy};
+`)
+  db.exec(`DROP TABLE ${legacy}`)
+}
+
 const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   1: V1_DDL,
   2: V2_DDL,
   3: V3_DDL,
   4: normalizeProjectKeysV4,
+  5: upgradeVaultEntriesV5,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {

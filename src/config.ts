@@ -3,6 +3,7 @@ import { DEFAULT_IGNORED_DIRECTORIES } from './project/scan.ts'
 
 const EMBEDDING_PROTOCOLS = ['openai-compatible', 'dashscope', 'custom'] as const
 const RERANK_PROTOCOLS = ['dashscope', 'jina', 'cohere', 'tei', 'generic'] as const
+const VAULT_KEY_PROTECTORS = ['auto', 'dpapi', 'passphrase'] as const
 
 /**
  * Plugin configuration (design §13). Every field carries a default so a bare
@@ -148,6 +149,17 @@ export const Config = z.object({
       enabled: z.boolean().default(true),
       /** Move detected credentials into the vault before extraction sees text. */
       autoCapture: z.boolean().default(true),
+      /**
+       * How the vault recovery key is wrapped. `auto` uses DPAPI on Windows and
+       * the passphrase protector elsewhere (or when DPAPI is unavailable).
+       */
+      keyProtector: z
+        .union(VAULT_KEY_PROTECTORS.map((protector) => z.const(protector)))
+        .default('auto'),
+      /** Idle minutes before an unlocked vault locks itself; 0 disables it. */
+      autoLockMinutes: z.natural().default(15),
+      /** Largest secret one vault entry accepts, in bytes. */
+      maxEntryBytes: z.natural().default(65536),
       /** 0 = ask once per DSH process; >0 = cache the unlocked key for N hours. */
       passphraseCacheHours: z.natural().default(0),
       revealRequiresApproval: z.boolean().default(true),
