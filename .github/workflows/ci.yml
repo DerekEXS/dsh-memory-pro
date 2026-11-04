@@ -22,7 +22,11 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - run: npm ci
+      # The test suite never loads the optional native LanceDB package: the cold
+      # mirror adapter degrades without it and every cold-path test is written
+      # against the dependency-free branch. Omitting optional dependencies keeps
+      # CI on the same footprint a consumer gets with `npm ci --omit=optional`.
+      - run: npm ci --omit=optional
       - run: npm run typecheck
       - run: npm test
       - run: npm run build

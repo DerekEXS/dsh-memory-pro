@@ -43,24 +43,29 @@
  * revivals.
  *
  * Optional cold mirror (Task 19/M8): when a working LanceDB mirror is wired
- * (`deps.coldIndex.kind === 'lancedb'`), the L3 vector candidates come from the
- * mirror and are fused with the L3 FTS pool by the same RRF; a mirror that
- * fails or answers nothing hands the pool back to the hybrid L3 scan and is
- * reported as `cold-fallback`. L1/L2 never use the mirror, and the SQLite rows
- * are still the only source of text.
+ * (`deps.coldIndex`), the L3 vector *candidate ids* come from the mirror. Before
+ * fusion the ids are re-checked against SQLite with the **same** scope/project/
+ * kind/status/tier predicate as the L3 pool, and their score is the exact cosine
+ * of the stored vector — the mirror's own distance is never a relevance gate
+ * (R10). A mirror that is empty, stale, unhealthy, mismatched or failing hands
+ * the pool back to the hybrid L3 scan and is reported through
+ * `diagnostics.cold`; an empty mirror before the first dream is `cold-empty`,
+ * not a fallback. L1/L2 never use the mirror, and the SQLite rows are still the
+ * only source of text.
  */
-import type { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import type { Embedder } from '../model/embedding.ts'
 import type { Reranker } from '../model/rerank.ts'
 import { loadMemoriesByIds, recordHit } from '../store/hits.ts'
 import { searchFts } from '../store/fts.ts'
 import type { MemoryRow } from '../store/memories.ts'
 import { nowMs } from '../util/time.ts'
-import type { ColdVectorIndex } from './cold-index.ts'
+import type { ColdIndexHealth, ColdVectorIndex } from './cold-index.ts'
 import { applyDecay } from './decay.ts'
 import {
   createHybridRetriever,
   type HybridDiagnostics,
+  type HybridFilter,
   type HybridItem,
 } from './hybrid.ts'
 import { applyMmr } from './mmr.ts'
@@ -108,6 +113,12 @@ export interface PipelineDeps {
    * to the existing hybrid L3 scan. L1/L2 never use it.
    */
   coldIndex?: ColdVectorIndex
+  /**
+   * Milliseconds a mirror `health()` probe stays cached across searches. The
+   * health call can count table rows, so probing it on every L2-answered search
+   * would be wasteful; `0` disables caching (tests use that). Defaults to 5000.
+   */
+  coldHealthTtlMs?: number
   /**
    * Embedding signature MMR accepts; defaults to {@link VectorIndex.signature}.
    * Stored vectors with another signature are ignored for diversity, because
@@ -197,10 +208,11 @@ export interface SearchDiagnostics {
   /**
    * Which cold-mirror path shaped the vector candidates (Task 19/M8):
    * `lancedb` served them, `fallback` was attempted and the hybrid L3 scan took
-   * over, `bruteforce` is the dependency-free mirror (the hybrid path is kept),
-   * and `off` means no cold index is configured.
+   * over, `empty` means the mirror is wired but holds no entries yet,
+   * `bruteforce` is the dependency-free adapter (not served by retrieval), and
+   * `off` means no cold index is configured.
    */
-  cold: 'lancedb' | 'bruteforce' | 'fallback' | 'off'
+  cold: 'lancedb' | 'bruteforce' | 'fallback' | 'empty' | 'off'
 }
 
 /** The answer to one search. */
@@ -254,8 +266,20 @@ const NO_RELEVANT_SIGNAL = 'no-relevant-signal'
 /** Diagnostic reason used when the cold mirror was tried and the hybrid L3 pool took over. */
 const COLD_FALLBACK = 'cold-fallback'
 
+/** Diagnostic reason used when the mirror reports itself stale or mismatched. */
+const COLD_STALE = 'cold-stale'
+
+/** Diagnostic reason used when the mirror is unusable (health failure). */
+const COLD_UNHEALTHY = 'cold-unhealthy'
+
+/** Diagnostic reason used when the mirror is wired but has no entries yet. */
+const COLD_EMPTY = 'cold-empty'
+
 /** Candidates requested from the cold mirror before fusion and MMR. */
 const COLD_CANDIDATE_LIMIT = 200
+
+/** Default mirror health-probe cache lifetime (see `PipelineDeps.coldHealthTtlMs`). */
+const DEFAULT_COLD_HEALTH_TTL_MS = 5000
 
 /** One hybrid-shaped pool, used to run the cold mirror through the same stages. */
 interface HybridPool {
@@ -269,6 +293,27 @@ interface ColdAttempt {
   pool: HybridPool | null
   /** `true` when the attempt failed (as opposed to returning nothing usable). */
   degraded: boolean
+  /** Mirror path to report in the diagnostics. */
+  cold: SearchDiagnostics['cold']
+  /** Extra degradation reason, when the attempt explains itself. */
+  reason?: string
+  /** Query vector already paid for, reusable by the fallback. */
+  vector?: Float32Array
+  /** L3 FTS hits already paid for, reusable by the fallback. */
+  ftsHits?: { id: string; score: number }[]
+}
+
+/** One SQLite row eligible to represent an L3 mirror candidate. */
+interface ColdCandidateRow {
+  id: string
+  vector: Uint8Array | null
+  embeddingSignature: string | null
+}
+
+/** Cosine-like score range helper: the mirror may return any finite value. */
+interface ScoredId {
+  id: string
+  score: number
 }
 
 /**
@@ -350,6 +395,116 @@ function messageOf(error: unknown): string {
 }
 
 /**
+ * Euclidean norm of one vector.
+ *
+ * @param vector Vector to measure.
+ * @returns Its length; `0` for an all-zero vector.
+ */
+function normOf(vector: Float32Array): number {
+  let sum = 0
+  for (let index = 0; index < vector.length; index += 1) sum += vector[index] * vector[index]
+  return Math.sqrt(sum)
+}
+
+/**
+ * Cosine similarity between a query and one stored vector.
+ *
+ * Used instead of a mirror adapter's own distance/score so the R10 absolute
+ * signal is measured on authoritative SQLite vectors.
+ *
+ * @param query Query vector.
+ * @param queryNorm Precomputed norm of the query.
+ * @param stored Stored vector, same length as the query.
+ * @param storedNorm Precomputed norm of the stored vector.
+ * @returns Cosine in `[-1, 1]`, clamped against float32 rounding.
+ */
+function cosineSimilarity(
+  query: Float32Array,
+  queryNorm: number,
+  stored: Float32Array,
+  storedNorm: number,
+): number {
+  if (queryNorm === 0 || storedNorm === 0) return 0
+  let dot = 0
+  for (let index = 0; index < query.length; index += 1) dot += query[index] * stored[index]
+  const score = dot / (queryNorm * storedNorm)
+  if (!Number.isFinite(score)) return 0
+  return Math.min(1, Math.max(-1, score))
+}
+
+/**
+ * Read the vector size out of an embedding signature.
+ *
+ * @param signature `${protocol}|${model}|${dim}` signature, when known.
+ * @returns The declared size, or `undefined` when it cannot be read.
+ */
+function dimensionFromSignature(signature: string | null): number | undefined {
+  if (typeof signature !== 'string') return undefined
+  const separator = signature.lastIndexOf('|')
+  if (separator < 0) return undefined
+  const tail = signature.slice(separator + 1)
+  if (!/^\d+$/.test(tail)) return undefined
+  const dimension = Number.parseInt(tail, 10)
+  return dimension > 0 ? dimension : undefined
+}
+
+/**
+ * Load the mirror candidate ids that are still eligible for the L3 pool.
+ *
+ * This is the filter the review found missing: the mirror is only an id cache,
+ * so every id it returns must satisfy the **same** scope/project/kind/status/
+ * tier predicate the SQLite L3 pool applies. One query keeps the bound small
+ * (at most {@link COLD_CANDIDATE_LIMIT} ids) and lets SQLite do the filtering.
+ *
+ * @param db Open memory database.
+ * @param ids Candidate ids returned by the mirror.
+ * @param filter L3 pool filter (scopes/projectKey/kind/status).
+ * @returns Eligible rows with their stored vector and signature.
+ */
+function loadColdCandidates(
+  db: DatabaseSync,
+  ids: string[],
+  filter: HybridFilter,
+): ColdCandidateRow[] {
+  if (ids.length === 0) return []
+  const conditions = [`id IN (${ids.map(() => '?').join(', ')})`, 'tier = 3']
+  const parameters: Array<string | number> = [...ids]
+
+  if (filter.scopes !== undefined && filter.scopes.length > 0) {
+    conditions.push(`scope IN (${filter.scopes.map(() => '?').join(', ')})`)
+    parameters.push(...filter.scopes)
+  }
+  if (filter.projectKey !== undefined && filter.projectKey !== null) {
+    conditions.push('project_key = ?')
+    parameters.push(filter.projectKey)
+  }
+  const kinds =
+    filter.kind === undefined ? undefined : Array.isArray(filter.kind) ? filter.kind : [filter.kind]
+  if (kinds !== undefined && kinds.length > 0) {
+    conditions.push(`kind IN (${kinds.map(() => '?').join(', ')})`)
+    parameters.push(...kinds)
+  }
+  // Archived rows are excluded by default, exactly like the FTS and vector
+  // pools; `all` is the only value that disables the status condition.
+  const status = filter.status ?? 'active'
+  if (status !== 'all') {
+    conditions.push('status = ?')
+    parameters.push(status)
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT id, vector, embedding_signature FROM memories WHERE ${conditions.join(' AND ')}`,
+    )
+    .all(...parameters) as Array<Record<string, SQLOutputValue>>
+  return rows.map((row) => ({
+    id: typeof row.id === 'string' ? row.id : String(row.id ?? ''),
+    vector: row.vector instanceof Uint8Array ? row.vector : null,
+    embeddingSignature: typeof row.embedding_signature === 'string' ? row.embedding_signature : null,
+  }))
+}
+
+/**
  * Build the retrieval pipeline for one database and provider set.
  *
  * The pipeline is stateless beyond its resolved tuning: every search reads the
@@ -394,79 +549,234 @@ export function createPipeline(
     options: { ftsLimit: candidateLimit, vectorLimit: candidateLimit },
   })
 
-  // The cold mirror only ever serves L3. `bruteforce` keeps the existing hybrid
-  // vector scan (the in-memory index is a fallback, not a second implementation
-  // of the L3 pool), so this is the mode diagnostics report when it is unused.
-  const configuredCold: SearchDiagnostics['cold'] =
-    deps.coldIndex === undefined || deps.coldIndex.kind === 'unavailable'
-      ? 'off'
-      : deps.coldIndex.kind === 'lancedb'
-        ? 'lancedb'
-        : 'bruteforce'
+  // The cold mirror only ever serves L3. A `bruteforce` adapter is the factory's
+  // dependency-free fallback; retrieval keeps the existing hybrid L3 vector scan
+  // (which is already an exact brute-force scan over SQLite) instead of paying
+  // for a redundant in-memory copy. The resolved kind is preferred; the facade's
+  // expected kind is only a placeholder until the first health probe resolves it.
+  const configuredCold = (): SearchDiagnostics['cold'] => {
+    if (deps.coldIndex === undefined) return 'off'
+    return deps.coldIndex.kind === 'lancedb' ? 'lancedb' : 'bruteforce'
+  }
+  const coldHealthTtlMs = nonNegative(deps.coldHealthTtlMs, DEFAULT_COLD_HEALTH_TTL_MS)
+  // The dimension this search/vector index speaks. A mirror written for another
+  // dimension can never answer this query, regardless of what it claims.
+  const pipelineDim = dimensionFromSignature(expectedSignature ?? null)
+  let coldHealthCache: { at: number; health: ColdIndexHealth } | undefined
+  let coldHealthFailure: { at: number; error: unknown } | undefined
+
+  /** Forget a cached mirror probe (after a failed attempt or a sync). */
+  function resetColdHealthCache(): void {
+    coldHealthCache = undefined
+    coldHealthFailure = undefined
+  }
+
+  /**
+   * Read the mirror health, caching the probe briefly.
+   *
+   * The LanceDB health call can count table rows, so an L2-answered search must
+   * not pay for it again. Failures are cached for the same window so a crashed
+   * native module is not re-probed on every search; any failed attempt below
+   * resets the cache so the next search observes a recovered mirror.
+   *
+   * @returns The current health snapshot.
+   * @throws Whatever the adapter throws; the caller degrades.
+   */
+  async function coldHealth(): Promise<ColdIndexHealth> {
+    const now = clock()
+    if (coldHealthCache !== undefined) {
+      if (coldHealthTtlMs > 0 && now - coldHealthCache.at < coldHealthTtlMs) {
+        return coldHealthCache.health
+      }
+      coldHealthCache = undefined
+    }
+    if (coldHealthFailure !== undefined) {
+      if (coldHealthTtlMs > 0 && now - coldHealthFailure.at < coldHealthTtlMs) {
+        throw coldHealthFailure.error
+      }
+      coldHealthFailure = undefined
+    }
+    try {
+      const health = await deps.coldIndex!.health()
+      coldHealthCache = { at: now, health }
+      return health
+    } catch (error) {
+      coldHealthFailure = { at: now, error }
+      throw error
+    }
+  }
 
   /**
    * Rank the L3 pool through the cold mirror and the L3 FTS pool.
    *
-   * The mirror is only an id source: the caller still loads every row from
-   * SQLite, so a stale mirror can add a row that no longer exists (dropped on
-   * load) but can never invent content. Fusion reuses {@link fuseRrf} with the
-   * same `[fts, vector]` order the hybrid retriever uses, which keeps the fused
-   * score on the same normalized `[0, 1]` scale the later stages expect.
+   * The mirror is only an **id source**. Before fusion every candidate id is
+   * loaded in one SQL query that carries the same scope/project/kind/status/tier
+   * predicate as the L3 pool, and the candidate score is recomputed as the exact
+   * cosine of the vector stored in SQLite. That keeps three promises:
    *
-   * Failure is a normal outcome: a missing embedder, a provider error, a mirror
-   * exception, or an empty mirror answer all return `pool: null` so the caller
-   * falls back to the hybrid L3 scan without losing a match.
+   * 1. a search filter can never be bypassed by a mirror row from another scope
+   *    or project (the mirror may be stale or simply broader than the filter);
+   * 2. the R10 absolute signal is measured on the authoritative vectors, not on
+   *    LanceDB's unverified `_distance` approximation;
+   * 3. an archived/promoted/deleted row never reaches fusion, so it cannot
+   *    consume the caller's result quota.
+   *
+   * Failure is a normal outcome: a missing embedder, a provider error, a stale
+   * or unhealthy mirror, a signature/dimension mismatch, an exception or an
+   * empty mirror answer all return `pool: null` so the caller falls back to the
+   * hybrid L3 scan without losing a match. The attempt reports the exact reason
+   * so diagnostics distinguish `cold-empty` (normal before the first dream) from
+   * `cold-fallback`/`cold-stale`/`cold-unhealthy`.
    *
    * @param input Caller search input (query, filters and signal).
-   * @returns The fused pool, or `null` with the degradation flag when unusable.
+   * @param filter L3 pool filter, shared with the hybrid FTS/vector pools.
+   * @returns The fused pool, or `null` with the reason when unusable.
    */
-  async function retrieveCold(input: SearchInput): Promise<ColdAttempt> {
+  async function retrieveCold(
+    input: SearchInput,
+    filter: HybridFilter,
+  ): Promise<ColdAttempt> {
     const coldIndex = deps.coldIndex
     const embedder = deps.embedder ?? null
-    if (coldIndex === undefined || embedder === null) return { pool: null, degraded: true }
-
-    let values: number[]
-    try {
-      values = await embedder.embedOne(input.query, { inputType: 'query', signal: input.signal })
-    } catch {
-      return { pool: null, degraded: true }
+    if (coldIndex === undefined) return { pool: null, degraded: false, cold: 'off' }
+    if (embedder === null) {
+      return { pool: null, degraded: true, cold: 'fallback', reason: COLD_FALLBACK }
     }
-    if (!Array.isArray(values) || values.length === 0) return { pool: null, degraded: true }
 
-    let hits: { id: string; score: number }[]
+    let health: ColdIndexHealth
     try {
-      hits = await coldIndex.search(Float32Array.from(values), {
+      health = await coldHealth()
+    } catch {
+      return { pool: null, degraded: true, cold: 'fallback', reason: COLD_UNHEALTHY }
+    }
+    if (health.kind !== 'lancedb') {
+      // The wired adapter is not the served backend (the dependency-free
+      // fallback of an explicit `lancedb` request, for instance): keep the
+      // existing hybrid L3 scan and report the resolved kind.
+      return {
+        pool: null,
+        degraded: false,
+        cold: health.kind === 'bruteforce' ? 'bruteforce' : 'off',
+      }
+    }
+    if (health.stale) {
+      return { pool: null, degraded: true, cold: 'fallback', reason: COLD_STALE }
+    }
+    if (!health.ok) {
+      return { pool: null, degraded: true, cold: 'fallback', reason: COLD_UNHEALTHY }
+    }
+    if (health.entries === 0) {
+      // Normal before the first dream: no fallback, no degradation. The hybrid
+      // scan still finds L3 vectors the mirror has not mirrored yet.
+      return { pool: null, degraded: false, cold: 'empty', reason: COLD_EMPTY }
+    }
+
+    // A mirror written by another model or dimension cannot answer this query.
+    const expected = expectedSignature ?? null
+    if (health.signature !== null && expected !== null && health.signature !== expected) {
+      return { pool: null, degraded: true, cold: 'fallback', reason: COLD_STALE }
+    }
+    const healthDim = health.dim ?? dimensionFromSignature(health.signature)
+
+    let vector: Float32Array
+    try {
+      const values = await embedder.embedOne(input.query, {
+        inputType: 'query',
+        signal: input.signal,
+      })
+      if (!Array.isArray(values) || values.length === 0) {
+        return { pool: null, degraded: true, cold: 'fallback', reason: COLD_FALLBACK }
+      }
+      vector = Float32Array.from(values)
+    } catch {
+      return { pool: null, degraded: true, cold: 'fallback', reason: COLD_FALLBACK }
+    }
+    if (pipelineDim !== undefined && vector.length !== pipelineDim) {
+      return { pool: null, degraded: true, cold: 'fallback', reason: COLD_STALE }
+    }
+    if (healthDim !== null && healthDim !== undefined && vector.length !== healthDim) {
+      return { pool: null, degraded: true, cold: 'fallback', reason: COLD_STALE }
+    }
+
+    // The L3 FTS pool is needed whether the mirror answers or the fallback takes
+    // over, so it is computed once here and handed to the hybrid retriever if
+    // the mirror cannot answer. Reusing it halves the L3 search cost and keeps
+    // one consistent candidate set across the two paths.
+    const ftsHits = deps.searchFts(deps.db, input.query, {
+      scopes: filter.scopes,
+      projectKey: filter.projectKey,
+      kind: filter.kind,
+      tiers: filter.tiers,
+      status: filter.status ?? 'active',
+      limit: candidateLimit,
+    })
+
+    let hits: ScoredId[]
+    try {
+      hits = await coldIndex.search(vector, {
         limit: COLD_CANDIDATE_LIMIT,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
       })
     } catch {
       // The adapter already recorded its own health; the pipeline only needs to
-      // know that this pool cannot answer.
-      return { pool: null, degraded: true }
+      // know that this pool cannot answer. Drop the cached health so a repaired
+      // mirror is observed on the next search.
+      resetColdHealthCache()
+      return {
+        pool: null,
+        degraded: true,
+        cold: 'fallback',
+        reason: COLD_FALLBACK,
+        vector,
+        ftsHits,
+      }
     }
-    if (hits.length === 0) return { pool: null, degraded: false }
-
-    const ftsHits = deps.searchFts(deps.db, input.query, {
-      scopes: input.filter?.scopes,
-      projectKey: input.filter?.projectKey,
-      kind: input.filter?.kind,
-      tiers: [3],
-      status: input.filter?.status ?? 'active',
-      limit: candidateLimit,
-    })
+    if (hits.length === 0) {
+      return {
+        pool: null,
+        degraded: false,
+        cold: 'fallback',
+        reason: COLD_FALLBACK,
+        vector,
+        ftsHits,
+      }
+    }
 
     // A mirror written incrementally can hold the same id twice (the LanceDB
-    // `add` fallback has no uniqueness), so keep the best score per id before
-    // RRF: a duplicate would otherwise contribute twice to one rank.
-    const bestById = new Map<string, number>()
-    for (const hit of hits) {
-      if (!Number.isFinite(hit.score)) continue
-      const previous = bestById.get(hit.id)
-      if (previous === undefined || hit.score > previous) bestById.set(hit.id, hit.score)
+    // `add` fallback has no uniqueness); keep one candidate per id.
+    const candidateIds = [...new Set(hits.map((hit) => hit.id))]
+    const rows = loadColdCandidates(deps.db, candidateIds, filter)
+    const queryNorm = normOf(vector)
+    const coldHits: ScoredId[] = []
+    let skippedSignature = 0
+    for (const row of rows) {
+      if (expected !== null && row.embeddingSignature !== expected) {
+        skippedSignature += 1
+        continue
+      }
+      if (row.vector === null || row.vector.byteLength === 0) {
+        skippedSignature += 1
+        continue
+      }
+      let stored: Float32Array
+      try {
+        stored = decodeVector(
+          Buffer.from(row.vector.buffer, row.vector.byteOffset, row.vector.byteLength),
+        )
+      } catch {
+        skippedSignature += 1
+        continue
+      }
+      if (stored.length !== vector.length) {
+        skippedSignature += 1
+        continue
+      }
+      const storedNorm = normOf(stored)
+      // A zero-norm vector has no direction; it cannot be ranked honestly.
+      if (storedNorm === 0) continue
+      coldHits.push({ id: row.id, score: cosineSimilarity(vector, queryNorm, stored, storedNorm) })
     }
-    const coldHits = [...bestById.entries()]
-      .map(([id, score]) => ({ id, score }))
-      .sort((left, right) => right.score - left.score || compareIds(left.id, right.id))
+    coldHits.sort((left, right) => right.score - left.score || compareIds(left.id, right.id))
 
     const fused = fuseRrf([ftsHits, coldHits])
     const fusedById = new Map(fused.map((row) => [row.id, row]))
@@ -489,14 +799,16 @@ export function createPipeline(
         diagnostics: {
           ftsCount: ftsHits.length,
           vectorCount: coldHits.length,
+          // The exact cosine of the stored vector, never the adapter score.
           maxVectorScore: coldHits.reduce((best, hit) => Math.max(best, hit.score), 0),
-          scanned: coldHits.length,
-          skippedSignature: 0,
+          scanned: hits.length,
+          skippedSignature,
           degraded: false,
           reasons: [],
         },
       },
       degraded: false,
+      cold: 'lancedb',
     }
   }
 
@@ -555,7 +867,7 @@ export function createPipeline(
     input: SearchInput,
     limit: number,
   ): Promise<PoolResult> {
-    const filter = {
+    const filter: HybridFilter = {
       scopes: input.filter?.scopes,
       projectKey: input.filter?.projectKey,
       kind: input.filter?.kind,
@@ -564,25 +876,34 @@ export function createPipeline(
     }
     const opts = { limit: candidateLimit, useVector: input.useVector, signal: input.signal }
 
-    let cold = configuredCold
+    let cold: SearchDiagnostics['cold'] = configuredCold()
     let coldDegraded = false
+    const coldReasons: string[] = []
     let retrieval: HybridPool
-    if (tier === 3 && deps.coldIndex !== undefined && deps.coldIndex.kind === 'lancedb' && input.useVector !== false) {
-      const attempt = await retrieveCold(input)
+    if (tier === 3 && deps.coldIndex !== undefined && input.useVector !== false) {
+      const attempt = await retrieveCold(input, filter)
+      cold = attempt.cold
       if (attempt.pool !== null) {
         retrieval = attempt.pool
-        cold = 'lancedb'
       } else {
-        retrieval = await hybrid.retrieve(input.query, filter, opts)
-        cold = 'fallback'
         coldDegraded = attempt.degraded
+        if (attempt.reason !== undefined) coldReasons.push(attempt.reason)
+        // The attempt already paid for the query embedding and the L3 FTS
+        // results; hand them to the fallback instead of embedding again.
+        retrieval = await hybrid.retrieve(input.query, filter, {
+          ...opts,
+          ...(attempt.vector === undefined ? {} : { queryVector: attempt.vector }),
+          ...(attempt.ftsHits === undefined ? {} : { ftsHits: attempt.ftsHits }),
+        })
       }
     } else {
       retrieval = await hybrid.retrieve(input.query, filter, opts)
     }
 
     const reasons = [...retrieval.diagnostics.reasons]
-    if (cold === 'fallback' && !reasons.includes(COLD_FALLBACK)) reasons.push(COLD_FALLBACK)
+    for (const reason of coldReasons) {
+      if (!reasons.includes(reason)) reasons.push(reason)
+    }
     let degraded = retrieval.diagnostics.degraded || coldDegraded
     let scored: { id: string; score: number }[] = retrieval.items.map((item) => ({
       id: item.id,
@@ -596,6 +917,32 @@ export function createPipeline(
     )) {
       rowsById.set(row.id, row)
     }
+
+    // The pool is filtered **before** rerank/decay/MMR and the caller's limit.
+    // A mirror row can be archived, promoted to L2 or deleted after the sync;
+    // letting such an id survive until after `slice(0, limit)` would let it
+    // consume the result quota and turn a valid active match into an empty
+    // answer. The hybrid pools already apply this predicate in SQL, so this is
+    // defensive for them and authoritative for the cold path.
+    const status = input.filter?.status ?? 'active'
+    const scopes = input.filter?.scopes
+    const projectKey = input.filter?.projectKey ?? null
+    const kinds =
+      input.filter?.kind === undefined
+        ? undefined
+        : Array.isArray(input.filter.kind)
+          ? input.filter.kind
+          : [input.filter.kind]
+    scored = scored.filter((entry) => {
+      const meta = rowsById.get(entry.id)
+      if (meta === undefined) return false
+      if (meta.tier !== tier) return false
+      if (status !== 'all' && meta.status !== status) return false
+      if (scopes !== undefined && scopes.length > 0 && !scopes.includes(meta.scope)) return false
+      if (projectKey !== null && meta.projectKey !== projectKey) return false
+      if (kinds !== undefined && kinds.length > 0 && !kinds.includes(meta.kind)) return false
+      return true
+    })
 
     if (reranker !== null && scored.length > 0) {
       const documents = new Map<string, string>()
@@ -662,19 +1009,11 @@ export function createPipeline(
         : ranked
 
     const items: SearchItem[] = []
-    // The mirror also stores archived L3 rows (a forgotten memory is still cold
-    // storage), while the hybrid pools are already status-filtered in SQL. This
-    // final check keeps that contract on the cold path too, instead of leaking
-    // an archived row into a default (active-only) search.
-    const status = input.filter?.status ?? 'active'
+    // Every scored id survived the pool filter above, so taking the top `limit`
+    // cannot be starved by an ineligible row.
     for (const entry of relevant.slice(0, limit)) {
       const meta = rowsById.get(entry.id)
       if (meta === undefined) continue
-      // A coalescing mirror can hold an id that was promoted to L2 after the
-      // sync; the L3 pool must not answer with it. The hybrid pools already
-      // filter by tier in SQL, so this is a no-op on the existing path.
-      if (meta.tier !== tier) continue
-      if (status !== 'all' && meta.status !== status) continue
       items.push({
         id: meta.id,
         l0: meta.l0,
@@ -689,9 +1028,12 @@ export function createPipeline(
       items,
       ftsCount: retrieval.diagnostics.ftsCount,
       maxVectorScore: retrieval.diagnostics.maxVectorScore,
+      // The signal is measured on rows that survived the pool filter: a pool
+      // whose only candidates vanished from SQLite has no signal to report.
       hasRelevantSignal:
-        retrieval.diagnostics.ftsCount > 0 ||
-        retrieval.diagnostics.maxVectorScore >= minVectorSimilarity,
+        scored.length > 0 &&
+        (retrieval.diagnostics.ftsCount > 0 ||
+          retrieval.diagnostics.maxVectorScore >= minVectorSimilarity),
       degraded,
       reasons,
       cold,
@@ -762,7 +1104,7 @@ export function createPipeline(
         l3HasRelevantSignal: l3?.hasRelevantSignal ?? false,
         l3MaxVectorScore: l3?.maxVectorScore ?? 0,
         revivedFromL3,
-        cold: l3?.cold ?? configuredCold,
+        cold: l3?.cold ?? configuredCold(),
       },
     }
   }

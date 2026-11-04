@@ -20,6 +20,10 @@
   pin 住的记忆豁免所有自动迁移。
 - **检索**：FTS5（中文按 bigram 分词）与向量相似度经 RRF 融合，再做时间衰减/重要度/MMR，可选调用
   rerank provider。所有模型依赖都可缺失：没有 embedding/rerank 时退化为关键词检索，而不是失败。
+- **可选 LanceDB 冷池镜像**：打开 `retrieval.cold.enabled` 并安装可选依赖 `@lancedb/lancedb`
+  后，L3 池会得到本地向量镜像用于近似候选召回。SQLite 始终是唯一权威：每个候选都会按本次检索
+  过滤条件重新校验，并用存储向量计算精确余弦，因此镜像为空、过期或缺失时都会退回精确 L3 扫描。
+  用 `npm ci --omit=optional` 跳过可选依赖的安装完全受支持。
 - **项目知识索引**：对仓库文本/代码文件做有界、增量扫描（支持简单 `.gitignore` 子集与忽略目录），
   每个索引文件一行 `project_index`，把 `AGENTS.md`/`CLAUDE.md`/`README.md` 开头渲染进
   `<project-context>` 区块；`/memory project` 可手动刷新。

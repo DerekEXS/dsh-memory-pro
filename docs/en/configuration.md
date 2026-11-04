@@ -161,6 +161,28 @@ A rerank failure or timeout keeps the fused ranking and is reported through the 
 | `candidateLimit` | `50` | Candidates requested from each pool before decay/MMR pruning. |
 | `topK` | `20` | Results a search returns when the caller gives no limit. |
 
+### `retrieval.cold`
+
+The optional LanceDB mirror of the L3 pool. SQLite remains the only authority: the mirror stores
+`{id, vector}` only, and every candidate id it returns is re-checked against the search's
+scope/project/kind/status filter and scored by its **exact stored cosine** before it can answer. A
+missing, empty, stale, mismatched or failing mirror therefore degrades to the exact SQLite L3 scan;
+`memory_search` reports which path ran in `diagnostics.cold` (`lancedb`, `empty`, `fallback`,
+`bruteforce`, `off`).
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Mirror the L3 pool at all. Off by default; nothing native is imported until this is on. |
+| `backend` | `auto` | `auto` uses `@lancedb/lancedb` when it is installed and leaves the mirror off otherwise; `lancedb` asks explicitly (one value-free warning when the package is missing); `bruteforce` keeps only the dependency-free adapter for factory/health diagnostics — retrieval always uses the exact L3 scan, which is already a brute-force vector scan. |
+| `table` | `memories` | LanceDB table name inside `<dataDir>/cold-index`. |
+| `maxEntries` | `50000` | Most L3 rows one dream sync mirrors. This is a real bound: a larger L3 pool marks the mirror incomplete (`stale`) and the exact scan takes over. `0` disables the sync entirely. |
+
+The native package is an optional dependency (`@lancedb/lancedb`, declared under
+`optionalDependencies`). Installs that skip optional packages (`npm ci --omit=optional`) are fully
+supported; install the package (a plain `npm install`, or `npm install @lancedb/lancedb`) only when
+you want to enable the mirror. See [installation.md](installation.md) for the release gate that a
+real native install must pass.
+
 ## `extraction`
 
 | Field | Default | Meaning |

@@ -36,11 +36,10 @@ import {
 import { scanProject } from './project/scan.ts'
 import {
   createBruteforceColdIndex,
-  createColdIndex,
   createLazyColdIndex,
-  isLanceDbInstalled,
   type ColdVectorIndex,
 } from './retrieval/cold-index.ts'
+import { createColdIndex, isLanceDbInstalled } from './retrieval/lancedb-index.ts'
 import {
   createPipeline,
   type PipelineConfig,
@@ -1187,21 +1186,26 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
 
   // Optional L3 vector mirror (Task 19/M8). `retrieval.cold.enabled` is off by
   // default, so a bare install never imports the native dependency and never
-  // writes a mirror. When it is on, the adapter is created behind a synchronous
-  // facade because `@lancedb/lancedb` can only be imported asynchronously; an
-  // absent/failed package degrades to the brute-force mirror with one warning
-  // and never blocks plugin load. SQLite stays the only authority: the mirror
-  // is a `{id, vector, signature}` cache that can be rebuilt at any time.
+  // writes a mirror. Only LanceDB is served by retrieval: the pipeline keeps the
+  // exact SQLite L3 scan for every other backend, so `auto` without the package
+  // (and an explicit `bruteforce`) leaves the mirror off instead of syncing an
+  // in-memory mirror that nobody reads. An explicit `lancedb` request explains
+  // the degradation once. The adapter is created behind a synchronous facade
+  // because the native module can only be imported asynchronously; SQLite stays
+  // the only authority and the mirror is a rebuildable `{id, vector}` cache.
   const coldConfig = config.retrieval.cold
   let coldIndex: ColdVectorIndex | undefined
-  if (coldConfig.enabled === true) {
-    const backend: 'auto' | 'lancedb' | 'bruteforce' =
-      coldConfig.backend === 'lancedb' || coldConfig.backend === 'bruteforce'
-        ? coldConfig.backend
-        : 'auto'
-    const initialKind: 'lancedb' | 'bruteforce' =
-      backend !== 'bruteforce' && isLanceDbInstalled() ? 'lancedb' : 'bruteforce'
-    const load = createColdIndex(backend, {
+  const coldBackend = coldConfig.backend
+  const coldWanted = coldConfig.enabled === true && coldBackend !== 'bruteforce'
+  const lanceInstalled = coldWanted && isLanceDbInstalled()
+  if (coldWanted && !lanceInstalled) {
+    warnExtraction(
+      ctx,
+      'cold vector index: @lancedb/lancedb is unavailable; the SQLite L3 scan serves retrieval',
+    )
+  }
+  if (lanceInstalled) {
+    const load = createColdIndex(coldBackend === 'lancedb' ? 'lancedb' : 'auto', {
       dir: join(dataDir, 'cold-index'),
       table: coldConfig.table,
       // The signature is decided per sync (from the live embedder), so the
@@ -1216,12 +1220,12 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     }).catch((error: unknown) => {
       warnExtraction(
         ctx,
-        'cold vector index could not be created; using the brute-force cold index',
+        'cold vector index could not be created; the SQLite L3 scan serves retrieval',
         error,
       )
       return createBruteforceColdIndex()
     })
-    coldIndex = createLazyColdIndex(initialKind, () => load)
+    coldIndex = createLazyColdIndex('lancedb', () => load)
   }
 
   // Encrypted vault (design §11, T15). The keyguard instance is created on first

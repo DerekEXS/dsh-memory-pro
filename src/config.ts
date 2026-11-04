@@ -110,23 +110,23 @@ export const Config = z.object({
           /** Mirror the L3 pool at all; off by default. */
           enabled: z.boolean().default(false),
           /**
-           * `auto` uses `@lancedb/lancedb` when it imports and the brute-force
-           * mirror otherwise; `lancedb` asks for it explicitly; `bruteforce`
-           * keeps the dependency-free in-memory index.
+           * `auto` uses `@lancedb/lancedb` when it imports and then leaves the
+           * mirror disabled otherwise (the SQLite L3 scan serves retrieval);
+           * `lancedb` asks for it explicitly; `bruteforce` keeps the
+           * dependency-free adapter only as a factory/health fallback — the
+           * pipeline never serves it, because the L3 scan is already exact.
            */
           backend: z
             .union(['auto', 'lancedb', 'bruteforce'].map((backend) => z.const(backend)))
             .default('auto'),
           /** LanceDB table name of the mirror. */
           table: z.string().default('memories'),
-          /** Most L3 rows one dream sync mirrors. */
-          maxEntries: z.natural().default(50000),
           /**
-           * Documented scale hint only: above this many L3 vectors a real
-           * installation of LanceDB is worth measuring. It is not enforced as a
-           * hard switch — enabling the mirror is the caller's decision.
+           * Most L3 rows one dream sync mirrors. This is a real bound: a larger
+           * L3 pool marks the mirror stale (the SQLite scan takes over) because
+           * an incomplete mirror could lose a match. `0` disables the sync.
            */
-          dimThreshold: z.natural().default(20000),
+          maxEntries: z.natural().default(50000),
         })
         .description('Optional LanceDB cold-pool vector mirror (off by default).')
         .default({}),

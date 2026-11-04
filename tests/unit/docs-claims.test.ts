@@ -114,6 +114,32 @@ test('the Vault backup import refuses an oversized file before reading it (R18f)
   }
 })
 
+test('user docs document the optional cold mirror and the dependency-free install', () => {
+  for (const file of ['docs/en/configuration.md', 'docs/zh/configuration.md']) {
+    const text = read(file)
+    assert.match(text, /retrieval\.cold/, `${file} must document retrieval.cold`)
+    assert.match(text, /@lancedb\/lancedb/, `${file} must name the optional dependency`)
+    assert.match(text, /maxEntries/, `${file} must document the sync bound`)
+  }
+  for (const file of ['README.md', 'README.zh-CN.md']) {
+    const text = read(file)
+    assert.match(text, /@lancedb\/lancedb/, `${file} must name the optional dependency`)
+    assert.match(text, /npm ci --omit=optional/, `${file} must document the dependency-free install`)
+  }
+  for (const file of ['docs/en/installation.md', 'docs/zh/installation.md']) {
+    assert.match(read(file), /--omit=optional/, `${file} must document the optional install path`)
+  }
+})
+
+test('CI installs without the optional native stack', () => {
+  const ci = read('.github/workflows/ci.yml')
+  assert.match(
+    ci,
+    /npm ci --omit=optional/,
+    'CI must exercise the dependency-free branch the tests run on',
+  )
+})
+
 test('package metadata excludes internal design docs from the published tarball', () => {
   const manifest = JSON.parse(read('package.json')) as { files?: string[] }
   const files = manifest.files ?? []

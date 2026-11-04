@@ -26,6 +26,12 @@ DSH credential store, and the encrypted vault uses only `node:crypto`.
 - **Retrieval** that fuses FTS5 (with CJK bigram tokenization) and vector similarity through RRF,
   applies decay/importance/MMR, and optionally reranks through a provider. Every model dependency is
   optional: without embedding/rerank the search degrades to keywords instead of failing.
+- **Optional LanceDB cold mirror**: with `retrieval.cold.enabled` on and the optional
+  `@lancedb/lancedb` package installed, the L3 pool gets a local vector mirror for approximate
+  candidate lookup. SQLite stays authoritative: every candidate is re-checked against the search
+  filter and scored by its exact stored cosine, so a stale, empty or missing mirror falls back to the
+  exact L3 scan. Installs that skip optional dependencies (`npm ci --omit=optional`) are fully
+  supported.
 - **Project knowledge index**: a bounded, incremental scan of the repository's text/code files
   (honouring a simple `.gitignore` subset and a configurable ignore list), one `project_index` row
   per indexed file, the head of `AGENTS.md`/`CLAUDE.md`/`README.md` rendered in a

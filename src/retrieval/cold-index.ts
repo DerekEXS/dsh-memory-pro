@@ -1,5 +1,6 @@
 /**
- * Cold-pool vector mirror (Task 19, M8, design §9.1).
+ * Cold-pool vector mirror — interface, dependency-free adapter and sync.
+ * (Task 19, M8, design §9.1.)
  *
  * The three-tier store keeps L3/archived memories in SQLite forever: SQLite is
  * the **only authority** for text, metadata, hits and transactions. This module
@@ -8,22 +9,19 @@
  * mirror for ids, then loads the real rows from SQLite, so the mirror can never
  * answer with text of its own or make a memory exist that SQLite does not have.
  *
- * Two implementations share one interface:
+ * Two implementations share the {@link ColdVectorIndex} interface:
  *
- * 1. **`lancedb`** — an optional native dependency (`@lancedb/lancedb`,
- *    declared in `optionalDependencies` and never required by the package, the
- *    test suite or CI). It is loaded through a *dynamic* import inside the
- *    adapter and its types are isolated as `any`, so a missing package turns
- *    into `null` instead of a module-load failure. The connection is lazy: the
- *    plugin can load without touching the native module.
- * 2. **`bruteforce`** — an in-memory `Map` with exact cosine ranking. Always
- *    available, no dependency, and the documented fallback of `auto`/`lancedb`.
+ * 1. `lancedb` — the one adapter retrieval actually serves (`lancedb-index.ts`).
+ * 2. `bruteforce` — an in-memory `Map` with exact cosine ranking. It is the
+ *    dependency-free fallback the factory returns when the optional native
+ *    package is absent, and the reference implementation of the interface. The
+ *    pipeline does **not** serve it: the SQLite L3 scan is already an exact
+ *    brute-force vector scan, so a second in-memory copy would only add cost.
  *
- * Nothing here is allowed to break retrieval or the dream task. A mirror that
- * is missing, stale, dimension-mismatched or throws is reported through
- * {@link ColdIndexHealth} and the caller keeps using the SQLite L3 pool
- * (brute-force vector scan), which is exactly what happens when the option is
- * disabled.
+ * Nothing here is allowed to break retrieval or the dream task. A mirror that is
+ * missing, stale, dimension-mismatched or throws is reported through
+ * {@link ColdIndexHealth}, and the caller keeps using the SQLite L3 pool, which
+ * is exactly what happens when the option is disabled.
  *
  * `syncColdIndex` is the only writer. It reads `tier = 3` rows with a stored
  * vector, decodes them, filters rows that belong to another embedding model or
@@ -34,7 +32,6 @@
  * rebuild) or whether it can be appended to.
  */
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
-import { createRequire } from 'node:module'
 import { nowMs } from '../util/time.ts'
 import { decodeVector } from './vectors.ts'
 
@@ -51,17 +48,17 @@ export interface ColdVectorEntry {
 /**
  * One mirror hit.
  *
- * `score` is a cosine approximation. The brute-force adapter computes the exact
- * cosine in `[-1, 1]`; the LanceDB adapter derives an approximation in
- * `[0, 1]` from the stored L2 distance (`1 - distance / 2`, documented on
- * {@link createLanceColdIndex}) because LanceDB's default table metric is L2.
- * Both adapters therefore rank best-first and callers must treat the value as a
- * ranking signal, not as an exact similarity across adapters.
+ * `score` is the *adapter's* ranking signal only. The brute-force adapter
+ * computes an exact cosine in `[-1, 1]`; the LanceDB adapter derives an
+ * approximation from its stored L2 distance. Retrieval never gates on this
+ * value: the pipeline uses these hits to select candidate ids and then computes
+ * the exact cosine from the vectors stored in SQLite (R10), because the native
+ * distance is unverified until the real release gate runs.
  */
 export interface ColdSearchHit {
   /** Memory id. */
   id: string
-  /** Cosine-like score; higher is more similar. */
+  /** Adapter ranking score; higher is more similar. Never a relevance gate. */
   score: number
 }
 
@@ -69,24 +66,45 @@ export interface ColdSearchHit {
 export interface ColdIndexHealth {
   /** `false` when the mirror is unusable (stale, corrupt or failed). */
   ok: boolean
-  /** Which adapter this index is. */
+  /** Which adapter this index is. `unavailable` means no mirror is wired. */
   kind: 'lancedb' | 'bruteforce' | 'unavailable'
   /** Entries currently mirrored. */
   entries: number
   /** Embedding signature the mirror was written with, when known. */
   signature: string | null
+  /** Vector dimension the mirror holds, when known. */
+  dim: number | null
   /** `true` when the mirror must not answer and the caller should fall back. */
   stale: boolean
   /** Value-free reason of the last failure, when there is one. */
   error?: string
 }
 
+/** How one sync writes the mirror. */
+export interface ColdSyncOptions {
+  /** Clear the mirror before writing. */
+  replace?: boolean
+  /**
+   * Signature the mirror now holds. `null` means "not known / accept every
+   * stored vector"; `undefined` leaves the previous expectation in place.
+   */
+  signature?: string | null
+  /** Vector dimension the mirror now expects. */
+  dim?: number
+  /**
+   * Mark the mirror untrusted after this write. `syncColdIndex` uses it when
+   * the L3 pool contained rows of another model/dimension or was truncated, so
+   * the incomplete mirror must not gate retrieval.
+   */
+  stale?: boolean
+}
+
 /** The cold index handed to retrieval and the dream phase. */
 export interface ColdVectorIndex {
   /** Which adapter is behind this index. */
-  readonly kind: 'lancedb' | 'bruteforce' | 'unavailable'
+  readonly kind: 'lancedb' | 'bruteforce'
   /** Replace or append the mirrored entries. */
-  sync(entries: ColdVectorEntry[], opts?: { replace?: boolean }): Promise<void>
+  sync(entries: ColdVectorEntry[], opts?: ColdSyncOptions): Promise<void>
   /** Rank the mirrored vectors against `query`, best first. */
   search(query: Float32Array, opts?: { limit?: number; signal?: AbortSignal }): Promise<ColdSearchHit[]>
   /** Current mirror state; never throws. */
@@ -109,11 +127,12 @@ export interface ColdSyncResult {
 
 /** Persisted mirror identity, stored as one JSON row in `cold_index_meta`. */
 interface ColdIndexMeta {
-  kind: ColdVectorIndex['kind']
+  kind: 'lancedb' | 'bruteforce'
   entries: number
   signature: string | null
   dim: number | null
   syncedAt: number
+  stale: boolean
 }
 
 /** Name of the SQLite table that records the mirror identity. */
@@ -128,14 +147,14 @@ export const DEFAULT_COLD_SYNC_LIMIT = 50_000
 /** Hard entry cap of the in-memory adapter; beyond it the mirror is stale. */
 export const BRUTEFORCE_COLD_MAX_ENTRIES = 200_000
 
-/** Table name used when the caller configures none. */
-const DEFAULT_COLD_TABLE = 'memories'
-
 /** `CREATE TABLE` of the mirror identity row; created lazily, no migration. */
 const COLD_META_DDL = `CREATE TABLE IF NOT EXISTS ${COLD_META_TABLE} (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   value TEXT NOT NULL
 )`
+
+/** Message recorded when a sync observed foreign rows or truncation. */
+const STALE_AFTER_SYNC = 'cold index is stale after sync'
 
 /**
  * Describe an arbitrary thrown value without assuming it is an `Error`.
@@ -228,23 +247,6 @@ function cosineSimilarity(
 }
 
 /**
- * Clamp a similarity approximation onto `[0, 1]`.
- *
- * The LanceDB path derives its score from an L2 distance, which can drift a
- * little outside the cosine range on real data; the ranking signal stays
- * usable, and the clamped value keeps the pipeline's `[0, 1]` score contract.
- *
- * @param value Unclamped score.
- * @returns A finite score in `[0, 1]`.
- */
-function clampUnitScore(value: number): number {
-  if (!Number.isFinite(value)) return 0
-  if (value < 0) return 0
-  if (value > 1) return 1
-  return value
-}
-
-/**
  * Compare two ids so a tie sorts by id ascending.
  *
  * @param left First id.
@@ -269,6 +271,18 @@ function asVector(value: Float32Array | number[] | undefined): Float32Array | nu
 }
 
 /**
+ * Normalize a caller-supplied expected dimension.
+ *
+ * @param value Dimension, possibly missing or invalid.
+ * @returns A positive integer, or `undefined` when unusable.
+ */
+function asDimension(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : undefined
+}
+
+/**
  * Build an exact, in-memory cold index.
  *
  * Ranking is plain cosine over a `Map` of `id → {vector, signature}`. Appending
@@ -280,6 +294,10 @@ function asVector(value: Float32Array | number[] | undefined): Float32Array | nu
  *
  * Only a non-empty, finite vector is accepted; zero-norm vectors are legal on
  * write but have no direction, so {@link ColdVectorIndex.search} skips them.
+ *
+ * A successful sync is the recovery path: it clears a previously recorded
+ * failure unless the write itself is explicitly marked stale (foreign rows or
+ * truncation observed by {@link syncColdIndex}).
  *
  * @param initial Entries to seed the mirror with, when the caller has them.
  * @returns A {@link ColdVectorIndex} with no dependencies and no I/O.
@@ -330,11 +348,7 @@ export function createBruteforceColdIndex(initial: ColdVectorEntry[] = []): Cold
         `cold index entry ${item.id} has ${vector.length} dimensions but the mirror holds ${dimension}`,
       )
     }
-    if (
-      item.signature !== null &&
-      signature !== null &&
-      item.signature !== signature
-    ) {
+    if (item.signature !== null && signature !== null && item.signature !== signature) {
       fail('cold index entry belongs to another embedding signature')
       throw new Error(
         `cold index entry ${item.id} uses signature "${item.signature}" but the mirror holds "${signature}"`,
@@ -347,11 +361,17 @@ export function createBruteforceColdIndex(initial: ColdVectorEntry[] = []): Cold
 
   async function sync(
     incoming: ColdVectorEntry[],
-    opts: { replace?: boolean } = {},
+    opts: ColdSyncOptions = {},
   ): Promise<void> {
     assertOpen()
     if (!Array.isArray(incoming)) throw new Error('cold index sync: entries must be an array')
     const replace = opts.replace === true
+    const markedStale = opts.stale === true
+    const expectedDimension = asDimension(opts.dim)
+    if (opts.dim !== undefined && expectedDimension === undefined) {
+      fail('cold index sync requested an unusable dimension')
+      throw new Error(`cold index sync: ${opts.dim} is not a usable vector dimension`)
+    }
 
     // Validate the cap before touching the mirror, so a rejected replace keeps
     // the previous (usable) contents instead of leaving an empty index behind.
@@ -370,12 +390,18 @@ export function createBruteforceColdIndex(initial: ColdVectorEntry[] = []): Cold
 
     if (replace) {
       entries.clear()
-      signature = null
       dimension = undefined
-      stale = false
-      errorText = undefined
+      signature = null
     }
+    if (expectedDimension !== undefined) dimension = expectedDimension
+    if (opts.signature !== undefined) signature = opts.signature
     for (const item of incoming) insert(item)
+
+    // A successful write is authoritative about the current mirror state: it
+    // clears an earlier failure, and carries the sync-level staleness when the
+    // L3 pool held foreign rows or was truncated.
+    stale = markedStale
+    errorText = markedStale ? (errorText ?? STALE_AFTER_SYNC) : undefined
   }
 
   async function search(
@@ -416,6 +442,7 @@ export function createBruteforceColdIndex(initial: ColdVectorEntry[] = []): Cold
       kind: 'bruteforce',
       entries: entries.size,
       signature,
+      dim: dimension ?? null,
       stale,
       ...(errorText === undefined ? {} : { error: errorText }),
     }
@@ -441,420 +468,14 @@ export function createBruteforceColdIndex(initial: ColdVectorEntry[] = []): Cold
 }
 
 /**
- * Resolve the optional LanceDB package without importing it.
- *
- * The plugin and the retrieval runtime are created synchronously, but the kind
- * of the cold index must be known before the first search (the pipeline only
- * takes the mirror path for `lancedb`). A synchronous resolution check answers
- * that question without loading the native module; the module itself is still
- * imported lazily inside {@link createLanceColdIndex}.
- *
- * @returns `true` when `@lancedb/lancedb` can be resolved from this package.
- */
-export function isLanceDbInstalled(): boolean {
-  try {
-    createRequire(import.meta.url).resolve('@lancedb/lancedb')
-    return true
-  } catch {
-    return false
-  }
-}
-
-/**
- * Normalize a configured table name to something LanceDB can create.
- *
- * @param table Caller table name.
- * @returns A safe table name; the documented default when none was given.
- */
-function normalizeTableName(table: string | undefined): string {
-  const trimmed = typeof table === 'string' ? table.trim() : ''
-  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed) ? trimmed : DEFAULT_COLD_TABLE
-}
-
-/**
- * Build the LanceDB cold mirror, or `null` when the optional package is absent.
- *
- * The dynamic `import()` is deliberately inside this adapter: the package is an
- * optional native dependency, so a missing (or unloadable) module is a normal
- * condition — the caller falls back to the brute-force mirror — never a plugin
- * load failure. Every LanceDB value is typed `any` because the package has no
- * installed types here and its API differs between versions; only this adapter
- * touches it.
- *
- * The table is created lazily with the `{id, vector, signature}` columns, the
- * default L2 metric is left in place, and search converts the returned
- * `_distance` to the ranking score `1 - distance / 2`. That is an approximation
- * of cosine for normalized vectors (for unit vectors `‖a-b‖² = 2 - 2·cos`, so
- * `1 - distance / 2` tracks cosine but is not exact); callers treat it as a
- * ranking signal, never as an exact similarity.
- *
- * @param dir Directory the LanceDB database lives in.
- * @param opts Table name, expected signature and expected dimension.
- * @returns A lazy LanceDB-backed index, or `null` when the module is missing.
- */
-export async function createLanceColdIndex(
-  dir: string,
-  opts: { table?: string; signature?: string | null; dim?: number } = {},
-): Promise<ColdVectorIndex | null> {
-  let lance: any
-  try {
-    // The specifier is a variable on purpose: TypeScript must not try to
-    // resolve an optional dependency that is intentionally not installed.
-    const packageName = '@lancedb/lancedb'
-    lance = await import(packageName)
-  } catch {
-    return null
-  }
-
-  const tableName = normalizeTableName(opts.table)
-  const expectedSignature = opts.signature ?? null
-  const expectedDim =
-    opts.dim !== undefined && Number.isFinite(opts.dim) && opts.dim > 0
-      ? Math.floor(opts.dim)
-      : dimensionFromSignature(expectedSignature)
-
-  let connection: any
-  let table: any
-  let entries = 0
-  let signature = expectedSignature
-  let stale = false
-  let errorText: string | undefined
-  let closed = false
-
-  /**
-   * Mark the mirror unusable and remember a value-free reason.
-   *
-   * @param message Description of the failure.
-   */
-  function fail(message: string): void {
-    stale = true
-    errorText ??= message
-  }
-
-  /** Reject any use of an index that the owner already closed. */
-  function assertOpen(): void {
-    if (closed) throw new Error('cold index is closed')
-  }
-
-  /**
-   * Open (once) the LanceDB connection for this index.
-   *
-   * @returns The connection handle, typed `any`.
-   */
-  async function connect(): Promise<any> {
-    if (connection !== undefined) return connection
-    try {
-      connection = await lance.connect(dir)
-    } catch (error) {
-      fail(`cold index connection failed: ${messageOf(error)}`)
-      throw error
-    }
-    return connection
-  }
-
-  /**
-   * Open (once) the mirror table.
-   *
-   * @returns The table handle, typed `any`.
-   * @throws {Error} when the table does not exist yet; callers create it.
-   */
-  async function openTable(): Promise<any> {
-    if (table !== undefined) return table
-    const conn = await connect()
-    table = await conn.openTable(tableName)
-    return table
-  }
-
-  /**
-   * Serialize entries into the shape LanceDB stores.
-   *
-   * @param items Entries to store.
-   * @returns Row objects with plain arrays (LanceDB infers the vector column).
-   */
-  function rowsOf(items: ColdVectorEntry[]): Array<Record<string, unknown>> {
-    return items.map((item) => ({
-      id: item.id,
-      vector: Array.from(item.vector),
-      // A null signature column would make Arrow infer an all-null type on a
-      // fresh mirror; the empty string keeps the column a string. The real
-      // signature is recorded in the SQLite metadata.
-      signature: item.signature ?? '',
-    }))
-  }
-
-  /**
-   * Validate entries against the expected signature and dimension.
-   *
-   * @param items Entries about to be written.
-   * @throws {Error} on a signature or dimension conflict.
-   */
-  function validate(items: ColdVectorEntry[]): void {
-    for (const item of items) {
-      const vector = asVector(item.vector)
-      if (vector === null || vector.length === 0 || !isFiniteVector(vector)) {
-        fail('cold index entry has no usable vector')
-        throw new Error(`cold index entry ${item.id} has no usable vector`)
-      }
-      if (expectedDim !== undefined && vector.length !== expectedDim) {
-        fail('cold index entry has another dimension')
-        throw new Error(
-          `cold index entry ${item.id} has ${vector.length} dimensions but the cold index expects ${expectedDim}`,
-        )
-      }
-      if (expectedSignature !== null && item.signature !== expectedSignature) {
-        fail('cold index entry belongs to another embedding signature')
-        throw new Error(
-          `cold index entry ${item.id} uses signature "${item.signature}" but the cold index expects "${expectedSignature}"`,
-        )
-      }
-    }
-  }
-
-  /**
-   * Create the mirror table (empty tables included).
-   *
-   * LanceDB's `createTable` accepts either rows or a schema and the accepted
-   * schema shape changed between releases, so the empty-table path tries both
-   * documented forms. A real installation is the only place this runs.
-   *
-   * @param conn LanceDB connection.
-   * @param rows Serialized entries; may be empty.
-   * @returns The created table handle, typed `any`.
-   */
-  async function createTable(conn: any, rows: Array<Record<string, unknown>>): Promise<any> {
-    if (rows.length > 0) return await conn.createTable(tableName, rows)
-    const dimension = expectedDim ?? 1
-    // Release-dependent empty-table helpers are tried in order; the first one
-    // that works wins. A real installation is the only place this runs, which
-    // is why the adapter keeps every variant behind `any` + try/catch.
-    if (typeof conn.createEmptyTable === 'function') {
-      try {
-        return await conn.createEmptyTable(tableName, {
-          id: 'string',
-          vector: `vector(${dimension})`,
-          signature: 'string',
-        })
-      } catch {
-        // Fall through to the data-inferred forms below.
-      }
-    }
-    try {
-      return await conn.createTable(tableName, {
-        schema: { id: 'string', vector: `vector(${dimension})`, signature: 'string' },
-      })
-    } catch {
-      // Older/newer releases infer the vector type from data only: create one
-      // placeholder row, then remove it.
-      const created = await conn.createTable(tableName, [
-        { id: '', vector: new Array(dimension).fill(0), signature: '' },
-      ])
-      try {
-        await created.delete("id = ''")
-      } catch {
-        // A leftover placeholder is harmless: search ignores the empty id.
-      }
-      return created
-    }
-  }
-
-  async function sync(
-    incoming: ColdVectorEntry[],
-    syncOpts: { replace?: boolean } = {},
-  ): Promise<void> {
-    assertOpen()
-    if (!Array.isArray(incoming)) throw new Error('cold index sync: entries must be an array')
-    validate(incoming)
-    const rows = rowsOf(incoming)
-    const replace = syncOpts.replace === true
-
-    try {
-      const conn = await connect()
-      if (replace) {
-        try {
-          await conn.dropTable(tableName)
-        } catch {
-          // A missing table is the normal first-sync state.
-        }
-        table = undefined
-        table = await createTable(conn, rows)
-        entries = rows.length
-      } else {
-        let opened: any
-        try {
-          opened = await openTable()
-        } catch {
-          table = await createTable(conn, rows)
-          entries = rows.length
-          signature = incoming.find((item) => item.signature !== null)?.signature ?? signature
-          return
-        }
-        if (rows.length > 0) {
-          // `mergeInsert` keeps one row per memory id on releases that expose
-          // it; `add` is the documented fallback for older ones. Duplicate ids
-          // would only cost ranking precision, never correctness, because the
-          // pipeline re-loads the real rows from SQLite.
-          if (typeof opened.mergeInsert === 'function') {
-            try {
-              await opened
-                .mergeInsert('id')
-                .whenMatchedUpdateAll()
-                .whenNotMatchedInsertAll()
-                .execute(rows)
-            } catch {
-              await opened.add(rows)
-            }
-          } else {
-            await opened.add(rows)
-          }
-          entries += rows.length
-        }
-      }
-      signature = incoming.find((item) => item.signature !== null)?.signature ?? signature
-    } catch (error) {
-      if (errorText === undefined) fail(`cold index write failed: ${messageOf(error)}`)
-      throw error
-    }
-  }
-
-  async function search(
-    query: Float32Array,
-    searchOpts: { limit?: number; signal?: AbortSignal } = {},
-  ): Promise<ColdSearchHit[]> {
-    assertOpen()
-    searchOpts.signal?.throwIfAborted()
-    const limit = positiveInteger(searchOpts.limit, DEFAULT_COLD_SEARCH_LIMIT)
-    if (!(query instanceof Float32Array) || query.length === 0) return []
-    if (!isFiniteVector(query)) return []
-    if (expectedDim !== undefined && query.length !== expectedDim) {
-      fail(
-        `cold index query has ${query.length} dimensions but the cold index expects ${expectedDim}`,
-      )
-      return []
-    }
-
-    try {
-      const opened = await openTable()
-      const values = Array.from(query)
-      // `search()` with the vector column argument is stable across releases;
-      // the single-argument form is the newer convenience overload.
-      const builder =
-        typeof opened.search === 'function' ? opened.search(values, 'vector') : null
-      const rows: any[] = await (builder ?? opened.search(values)).limit(limit).toArray()
-      const hits: ColdSearchHit[] = []
-      for (const row of rows) {
-        const id = row?.id
-        if (typeof id !== 'string' || id === '') continue
-        const distance = Number(row?._distance)
-        // L2 distance → rank score in [0, 1]; see the module/function doc.
-        hits.push({
-          id,
-          score: clampUnitScore(1 - (Number.isFinite(distance) ? distance / 2 : 0)),
-        })
-      }
-      hits.sort((left, right) => right.score - left.score || compareIds(left.id, right.id))
-      return hits.slice(0, limit)
-    } catch (error) {
-      fail(`cold index search failed: ${messageOf(error)}`)
-      throw error
-    }
-  }
-
-  async function health(): Promise<ColdIndexHealth> {
-    // Once the table is open, its own row count is the authoritative entry
-    // count: an append-only sync counter would double-count a re-synced id.
-    if (table !== undefined) {
-      try {
-        const total = Number(await table.countRows())
-        if (Number.isFinite(total) && total >= 0) entries = total
-      } catch {
-        // A table that cannot be counted is still reported with the last known
-        // count; the failure itself is already recorded when it happened.
-      }
-    }
-    return {
-      ok: !stale,
-      kind: 'lancedb',
-      entries,
-      signature,
-      stale,
-      ...(errorText === undefined ? {} : { error: errorText }),
-    }
-  }
-
-  async function close(): Promise<void> {
-    closed = true
-    table = undefined
-    const handle = connection
-    connection = undefined
-    try {
-      await handle?.close?.()
-    } catch {
-      // Closing an optional native handle must never fail an unload.
-    }
-  }
-
-  return { kind: 'lancedb', sync, search, health, close }
-}
-
-/**
- * Create the cold index the configuration asks for, with the documented
- * fallback contract.
- *
- * - `bruteforce` is taken as-is and never warns.
- * - `auto` uses LanceDB when it can be imported and the brute-force mirror
- *   otherwise, warning once.
- * - `lancedb` is an explicit request: a missing or failing package falls back
- *   to the brute-force mirror with exactly one value-free warning.
- *
- * The warning never includes the directory, a database path or an error
- * message; it only names the optional dependency, so it stays credential-free.
- *
- * @param choice Configured backend.
- * @param opts Directory, table name, expected signature/dimension and logger.
- * @returns A usable cold index; this function does not fail on a missing package.
- */
-export async function createColdIndex(
-  choice: 'auto' | 'lancedb' | 'bruteforce',
-  opts: {
-    dir: string
-    table?: string
-    signature?: string | null
-    dim?: number
-    logger?: { warn(msg: string): void }
-  },
-): Promise<ColdVectorIndex> {
-  if (choice === 'bruteforce') return createBruteforceColdIndex()
-
-  try {
-    const lance = await createLanceColdIndex(opts.dir, {
-      ...(opts.table === undefined ? {} : { table: opts.table }),
-      ...(opts.signature === undefined ? {} : { signature: opts.signature }),
-      ...(opts.dim === undefined ? {} : { dim: opts.dim }),
-    })
-    if (lance !== null) return lance
-  } catch {
-    // The adapter reports its own health; creation falls through to the
-    // dependency-free mirror instead of failing the plugin.
-  }
-
-  try {
-    opts.logger?.warn(
-      'cold vector index: @lancedb/lancedb is unavailable; using the brute-force cold index',
-    )
-  } catch {
-    // Logging is best-effort.
-  }
-  return createBruteforceColdIndex()
-}
-
-/**
  * Wrap an asynchronously created cold index behind the synchronous interface.
  *
  * The plugin is built synchronously, but the optional LanceDB package can only
  * be imported asynchronously. This facade reports the expected kind immediately
- * (resolved from {@link isLanceDbInstalled}) and awaits the real adapter on the
- * first operation. A failed creation degrades to an unavailable health state
- * and empty results instead of failing the search or the dream task.
+ * and awaits the real adapter on the first operation. A failed creation degrades
+ * to an unhealthy health state and empty results instead of failing the search
+ * or the dream task; the pipeline ignores an adapter whose resolved kind is not
+ * `lancedb`.
  *
  * @param kind Kind the loader is expected to resolve to.
  * @param load Creates the real adapter.
@@ -902,14 +523,15 @@ export function createLazyColdIndex(
       // instead of the kind guessed before it resolved.
       try {
         return await (await ensure()).health()
-      } catch (error) {
+      } catch {
         return {
           ok: false,
           kind,
           entries: 0,
           signature: null,
+          dim: null,
           stale: true,
-          error: messageOf(error),
+          error: 'cold index failed to load',
         }
       }
     },
@@ -955,10 +577,17 @@ function readColdIndexMeta(db: DatabaseSync): ColdIndexMeta | null {
         parsed.kind === 'lancedb' || parsed.kind === 'bruteforce'
           ? parsed.kind
           : 'bruteforce',
-      entries: typeof parsed.entries === 'number' && Number.isFinite(parsed.entries) ? parsed.entries : 0,
+      entries:
+        typeof parsed.entries === 'number' && Number.isFinite(parsed.entries)
+          ? parsed.entries
+          : 0,
       signature: typeof parsed.signature === 'string' ? parsed.signature : null,
       dim: typeof parsed.dim === 'number' && Number.isFinite(parsed.dim) ? parsed.dim : null,
-      syncedAt: typeof parsed.syncedAt === 'number' && Number.isFinite(parsed.syncedAt) ? parsed.syncedAt : 0,
+      syncedAt:
+        typeof parsed.syncedAt === 'number' && Number.isFinite(parsed.syncedAt)
+          ? parsed.syncedAt
+          : 0,
+      stale: parsed.stale === true,
     }
   } catch {
     return null
@@ -1005,11 +634,20 @@ function asBuffer(value: SQLOutputValue): Buffer | undefined {
  * a dream run or a search — then keeps using the SQLite L3 pool). A skipped
  * row is never a reason to throw; the only fatal errors are database ones.
  *
- * The first sync of a mirror (no metadata, another adapter, another signature
- * or another dimension) replaces the mirror instead of appending to one that
- * describes a different model. A successful sync records
- * `{kind, entries, signature, dim, syncedAt}` in `cold_index_meta`, which is
- * what a later process reads to decide between append and rebuild.
+ * A sync is a **full replace** whenever appending cannot describe the current
+ * L3 pool: first sync, another adapter/signature/dimension, a previously stale
+ * mirror, a mirror larger than the cap, a truncated read, or a shrunken L3 set
+ * (which prunes ids that left the pool, e.g. an archived memory promoted back to
+ * L2). A growing L3 set is appended incrementally; a same-size churn is cleaned
+ * up by the next size change, and dead ids can never leak into a result because
+ * retrieval re-checks every candidate against SQLite.
+ *
+ * A successful sync records `{kind, entries, signature, dim, syncedAt, stale}`
+ * in `cold_index_meta`, which is what a later process reads to decide between
+ * append and rebuild.
+ *
+ * `limit: 0` disables the sync entirely (`retrieval.cold.maxEntries: 0`); it
+ * writes neither the mirror nor its metadata.
  *
  * @param db Open memory database (the authority for L3).
  * @param index Cold mirror to write.
@@ -1022,23 +660,28 @@ export async function syncColdIndex(
   opts: { signature: string | null; now?: number; limit?: number },
 ): Promise<ColdSyncResult> {
   const now = typeof opts.now === 'number' && Number.isFinite(opts.now) ? opts.now : nowMs()
-  const limit = positiveInteger(opts.limit, DEFAULT_COLD_SYNC_LIMIT)
-  const expectedSignature = opts.signature
+  const limit = opts.limit === 0 ? 0 : positiveInteger(opts.limit, DEFAULT_COLD_SYNC_LIMIT)
   const warnings: string[] = []
+  if (limit === 0) return { synced: 0, skipped: 0, stale: false, warnings }
 
-  if (index.kind === 'unavailable') {
-    return {
-      synced: 0,
-      skipped: 0,
-      stale: true,
-      warnings: ['cold index is unavailable; the SQLite L3 pool is used instead'],
-    }
+  const expectedSignature = opts.signature
+  const signatureDim = dimensionFromSignature(expectedSignature)
+  let expectedDim = signatureDim
+
+  // Probe the adapter first: the resolved kind and entry count decide whether
+  // the write can append or must rebuild, and the health is authoritative about
+  // a previously recorded failure.
+  let before: ColdIndexHealth | undefined
+  try {
+    before = await index.health()
+  } catch {
+    before = undefined
   }
+  const resolvedKind: 'lancedb' | 'bruteforce' =
+    before?.kind === 'lancedb' || before?.kind === 'bruteforce' ? before.kind : index.kind
 
   ensureColdMetaTable(db)
   const previous = readColdIndexMeta(db)
-  const signatureDim = dimensionFromSignature(expectedSignature)
-  let expectedDim = signatureDim
 
   // One extra row tells truncation apart from a store that happens to hold
   // exactly `limit` rows.
@@ -1058,8 +701,14 @@ export async function syncColdIndex(
   let dimensionSkipped = 0
   const entries: ColdVectorEntry[] = []
   const inspected = rows.length > limit ? rows.slice(0, limit) : rows
-  if (rows.length > limit) {
-    warnings.push(`cold index sync truncated at ${limit} memories`)
+  const truncated = rows.length > limit
+  if (truncated) {
+    // An incomplete mirror may silently lose a match, so it is not a valid gate
+    // and the SQLite L3 scan has to take over.
+    stale = true
+    warnings.push(
+      `cold index sync truncated at ${limit} memories; the SQLite L3 pool serves retrieval until retrieval.cold.maxEntries is raised`,
+    )
   }
 
   for (const row of inspected) {
@@ -1116,14 +765,25 @@ export async function syncColdIndex(
     )
   }
 
+  const previousEntries = before?.entries ?? previous?.entries ?? 0
   const replace =
     previous === null ||
-    previous.kind !== index.kind ||
+    previous.kind !== resolvedKind ||
     previous.signature !== expectedSignature ||
-    (previous.dim !== null && expectedDim !== undefined && previous.dim !== expectedDim)
+    (previous.dim !== null && expectedDim !== undefined && previous.dim !== expectedDim) ||
+    before?.stale === true ||
+    truncated ||
+    previous.stale ||
+    entries.length < previousEntries ||
+    previousEntries > limit
 
   try {
-    await index.sync(entries, { replace })
+    await index.sync(entries, {
+      replace,
+      signature: expectedSignature,
+      ...(expectedDim === undefined ? {} : { dim: expectedDim }),
+      stale,
+    })
   } catch (error) {
     stale = true
     warnings.push(`cold index sync failed: ${messageOf(error)}`)
@@ -1139,11 +799,12 @@ export async function syncColdIndex(
   if (health?.stale === true) stale = true
 
   writeColdIndexMeta(db, {
-    kind: index.kind,
+    kind: resolvedKind,
     entries: health?.entries ?? entries.length,
     signature: expectedSignature,
-    dim: expectedDim ?? null,
+    dim: expectedDim ?? health?.dim ?? null,
     syncedAt: now,
+    stale,
   })
 
   return { synced: entries.length, skipped, stale, warnings }

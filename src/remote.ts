@@ -923,18 +923,23 @@ function nullableNumber(value: unknown): number | null {
  */
 async function coldHealthOf(index: ColdVectorIndex | undefined): Promise<ColdIndexHealth> {
   if (index === undefined) {
-    return { kind: 'unavailable', entries: 0, ok: false, signature: null, stale: false }
+    return { kind: 'unavailable', entries: 0, ok: false, signature: null, dim: null, stale: false }
   }
   try {
-    return await index.health()
-  } catch (error) {
+    const health = await index.health()
+    // A native adapter's failure text can quote a database path or a native
+    // error; the health surface reports the state, never that text.
+    if (health.error === undefined) return health
+    return { ...health, error: 'cold index reported a failure' }
+  } catch {
     return {
       kind: index.kind,
       entries: 0,
       ok: false,
       signature: null,
+      dim: null,
       stale: true,
-      error: error instanceof Error ? error.message : String(error),
+      error: 'cold index health check failed',
     }
   }
 }

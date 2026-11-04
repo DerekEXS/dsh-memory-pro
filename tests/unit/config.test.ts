@@ -70,7 +70,6 @@ test('Config resolves the design defaults for every group', () => {
     backend: 'auto',
     table: 'memories',
     maxEntries: 50000,
-    dimThreshold: 20000,
   })
   assert.equal(config.project.enabled, true)
   assert.equal(config.project.maxFiles, 500)
@@ -147,7 +146,7 @@ test('Config resolves vault overrides while keeping the sibling defaults', () =>
 test('Config resolves cold-index overrides while keeping the sibling defaults', () => {
   const config = Config({
     retrieval: {
-      cold: { enabled: true, backend: 'lancedb', table: 'vectors', maxEntries: 10, dimThreshold: 5 },
+      cold: { enabled: true, backend: 'lancedb', table: 'vectors', maxEntries: 10 },
     },
   })
 
@@ -155,7 +154,12 @@ test('Config resolves cold-index overrides while keeping the sibling defaults', 
   assert.equal(config.retrieval.cold.backend, 'lancedb')
   assert.equal(config.retrieval.cold.table, 'vectors')
   assert.equal(config.retrieval.cold.maxEntries, 10)
-  assert.equal(config.retrieval.cold.dimThreshold, 5)
   assert.equal(config.retrieval.topK, 20)
   assert.equal(config.retrieval.minVectorSimilarity, 0.2)
+})
+
+test('Config accepts maxEntries 0 as "do not sync the mirror"', () => {
+  const config = Config({ retrieval: { cold: { enabled: true, maxEntries: 0 } } })
+
+  assert.equal(config.retrieval.cold.maxEntries, 0)
 })

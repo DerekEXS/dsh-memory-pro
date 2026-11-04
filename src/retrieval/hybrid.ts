@@ -148,6 +148,19 @@ function messageOf(error: unknown): string {
 }
 
 /**
+ * Check that a vector carries only finite numbers.
+ *
+ * @param vector Vector to inspect.
+ * @returns `true` when every entry is a finite number.
+ */
+function isFiniteVector(vector: Float32Array): boolean {
+  for (let index = 0; index < vector.length; index += 1) {
+    if (!Number.isFinite(vector[index])) return false
+  }
+  return true
+}
+
+/**
  * Describe an embedding failure with its public code when it has one.
  *
  * `EmbeddingError` messages are credential-free by contract (the key only ever
@@ -208,15 +221,19 @@ export function createHybridRetriever(deps: HybridDeps): {
    * @param query Raw user query, embedded with the `query` input type.
    * @param filter Candidate filter handed to the index unchanged.
    * @param signal Caller cancellation, forwarded to the embedder.
+   * @param precomputed Query vector already produced by the caller (the L3 cold
+   *   path embeds once and reuses it when the mirror falls back). It receives
+   *   the same empty/finite validation as a freshly embedded vector.
    * @returns The vector hits and how the attempt went.
    */
   async function searchVectors(
     query: string,
     filter: HybridFilter | undefined,
     signal: AbortSignal | undefined,
+    precomputed?: Float32Array,
   ): Promise<VectorAttempt> {
     const embedder = deps.embedder
-    if (embedder === undefined || embedder === null) {
+    if (precomputed === undefined && (embedder === undefined || embedder === null)) {
       return {
         ...emptyAttempt(),
         degraded: true,
@@ -224,15 +241,28 @@ export function createHybridRetriever(deps: HybridDeps): {
       }
     }
 
-    let vector: number[]
-    try {
-      vector = await embedder.embedOne(query, { inputType: 'query', signal })
-    } catch (error) {
-      return { ...emptyAttempt(), degraded: true, reasons: [describeEmbeddingFailure(error)] }
+    let vector: Float32Array
+    if (precomputed !== undefined) {
+      if (precomputed.length === 0 || !isFiniteVector(precomputed)) {
+        return {
+          ...emptyAttempt(),
+          degraded: true,
+          reasons: ['embedding returned no usable query vector'],
+        }
+      }
+      vector = precomputed
+    } else {
+      try {
+        vector = Float32Array.from(
+          await embedder!.embedOne(query, { inputType: 'query', signal }),
+        )
+      } catch (error) {
+        return { ...emptyAttempt(), degraded: true, reasons: [describeEmbeddingFailure(error)] }
+      }
     }
 
     try {
-      const result = deps.vectorIndex.search(deps.db, Float32Array.from(vector), filter, vectorLimit)
+      const result = deps.vectorIndex.search(deps.db, vector, filter, vectorLimit)
       return {
         hits: result.hits,
         scanned: result.scanned,
@@ -260,7 +290,15 @@ export function createHybridRetriever(deps: HybridDeps): {
   async function retrieve(
     query: string,
     filter: HybridFilter = {},
-    opts: { limit?: number; useVector?: boolean; signal?: AbortSignal } = {},
+    opts: {
+      limit?: number
+      useVector?: boolean
+      signal?: AbortSignal
+      /** Query vector already embedded by the caller (one embedding per search). */
+      queryVector?: Float32Array
+      /** FTS hits already computed for the same query and filter. */
+      ftsHits?: { id: string; score: number }[]
+    } = {},
   ): Promise<{ items: HybridItem[]; diagnostics: HybridDiagnostics }> {
     const limit = normalizeCount(opts.limit ?? options.limit, DEFAULT_LIMIT)
 
@@ -269,16 +307,18 @@ export function createHybridRetriever(deps: HybridDeps): {
     const vectorAttempt =
       opts.useVector === false
         ? undefined
-        : searchVectors(query, filter, opts.signal)
+        : searchVectors(query, filter, opts.signal, opts.queryVector)
 
-    const ftsHits = deps.searchFts(deps.db, query, {
-      scopes: filter.scopes,
-      projectKey: filter.projectKey,
-      kind: filter.kind,
-      tiers: filter.tiers,
-      status: filter.status ?? 'active',
-      limit: ftsLimit,
-    })
+    const ftsHits =
+      opts.ftsHits ??
+      deps.searchFts(deps.db, query, {
+        scopes: filter.scopes,
+        projectKey: filter.projectKey,
+        kind: filter.kind,
+        tiers: filter.tiers,
+        status: filter.status ?? 'active',
+        limit: ftsLimit,
+      })
     const vector = vectorAttempt === undefined ? emptyAttempt() : await vectorAttempt
 
     const fused = fuseRrf([ftsHits, vector.hits], options.rrfK)

@@ -258,30 +258,53 @@ export async function runMechanical(db: DatabaseSync, cfg: MechanicalConfig): Pr
   // batch's final L3 membership is what gets mirrored. It is optional by
   // design: a missing native module, a foreign embedding signature or a broken
   // table is one warning on an otherwise successful run, never a failed dream.
+  //
+  // Only the LanceDB adapter is served by retrieval, so only it is worth
+  // syncing. A dependency-free brute-force mirror is a factory fallback that
+  // retrieval deliberately ignores (the SQLite L3 scan is already exact), and
+  // `retrieval.cold.maxEntries: 0` disables the sync instead of silently
+  // becoming the default cap.
   let cold: DreamStats['cold']
   if (cfg.coldIndex !== undefined) {
     const index = cfg.coldIndex
+    let health: ColdIndexHealth | undefined
     try {
-      const result = await syncColdIndex(db, index, {
-        signature: cfg.coldSignature?.() ?? null,
-        now,
-        ...(cfg.coldLimit === undefined ? {} : { limit: cfg.coldLimit }),
-      })
-      for (const warning of result.warnings) warnings.push(warning)
-      let health: ColdIndexHealth | undefined
-      try {
-        health = await index.health()
-      } catch {
-        health = undefined
-      }
+      health = await index.health()
+    } catch {
+      health = undefined
+    }
+    if (health?.kind !== 'lancedb') {
       cold = {
-        kind: index.kind,
-        entries: health?.entries ?? result.synced,
-        stale: result.stale || health?.stale === true,
+        kind: health?.kind ?? 'unavailable',
+        entries: health?.entries ?? 0,
+        stale: health?.stale ?? true,
       }
-    } catch (error) {
-      warnings.push(`cold index sync failed: ${messageOf(error)}`)
-      cold = { kind: index.kind, entries: 0, stale: true }
+      if (health === undefined) warnings.push('cold index health check failed')
+    } else if (cfg.coldLimit === 0) {
+      cold = { kind: 'lancedb', entries: health.entries, stale: health.stale }
+    } else {
+      try {
+        const result = await syncColdIndex(db, index, {
+          signature: cfg.coldSignature?.() ?? null,
+          now,
+          ...(cfg.coldLimit === undefined ? {} : { limit: cfg.coldLimit }),
+        })
+        for (const warning of result.warnings) warnings.push(warning)
+        let after: ColdIndexHealth | undefined
+        try {
+          after = await index.health()
+        } catch {
+          after = undefined
+        }
+        cold = {
+          kind: 'lancedb',
+          entries: after?.entries ?? result.synced,
+          stale: result.stale || after?.stale === true,
+        }
+      } catch (error) {
+        warnings.push(`cold index sync failed: ${messageOf(error)}`)
+        cold = { kind: 'lancedb', entries: 0, stale: true }
+      }
     }
   }
 

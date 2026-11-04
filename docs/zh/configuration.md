@@ -156,6 +156,26 @@ rerank 失败或超时会保留融合排序，并通过 `memory_search` 的 diag
 | `candidateLimit` | `50` | 衰减/MMR 裁剪前每路取回的候选数。 |
 | `topK` | `20` | 调用方未给 limit 时的默认返回条数。 |
 
+### `retrieval.cold`
+
+L3 冷池的可选 LanceDB 镜像。SQLite 始终是唯一权威：镜像只存 `{id, vector}`，它返回的每个候选 id
+都必须通过本次检索的 scope/project/kind/status 过滤，并用 SQLite 中存储的向量重新计算**精确余弦**后
+才能参与回答。因此镜像缺失、为空、过期、签名/维度不符或出错时都会退回 SQLite 的精确 L3 扫描；
+`memory_search` 在 `diagnostics.cold` 中报告实际路径（`lancedb`、`empty`、`fallback`、
+`bruteforce`、`off`）。
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `enabled` | `false` | 是否镜像 L3 池。默认关闭；开启前不会加载任何原生模块。 |
+| `backend` | `auto` | `auto` 在安装了 `@lancedb/lancedb` 时使用它，否则保持镜像关闭；`lancedb` 显式请求（包缺失时输出一条不含敏感值的警告）；`bruteforce` 只保留无依赖适配器供工厂/健康页诊断——检索始终使用精确 L3 扫描，因为那本身就是暴力向量扫描。 |
+| `table` | `memories` | `<dataDir>/cold-index` 内的 LanceDB 表名。 |
+| `maxEntries` | `50000` | 一次梦境同步最多镜像多少条 L3 行。这是真实上限：L3 池更大时镜像被标记为不完整（`stale`），由精确扫描接管。`0` 表示完全不同步。 |
+
+原生包是可选依赖（`optionalDependencies` 中的 `@lancedb/lancedb`）。用
+`npm ci --omit=optional` 跳过可选依赖的安装完全受支持；只有要启用镜像时才需要安装它（普通
+`npm install`，或 `npm install @lancedb/lancedb`）。真实原生安装必须通过的发布门禁见
+[installation.md](installation.md)。
+
 ## `extraction`
 
 | 字段 | 默认值 | 含义 |

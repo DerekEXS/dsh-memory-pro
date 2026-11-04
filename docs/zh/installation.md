@@ -12,7 +12,12 @@
 | 每个模型 provider 的凭据 | 存在 DSH credential store；插件只保存**引用**（`apiKeyRef`）。 |
 | 可选：provider 端点 | 未配置 embedding/rerank/抽取时，插件仍可用关键词保存与检索记忆，自动抽取保持关闭。 |
 
-安装过程**没有 postinstall 脚本、没有原生依赖、不访问网络**。
+安装过程**没有 postinstall 脚本、没有必需的原生依赖、不访问网络**。唯一的可选依赖
+`@lancedb/lancedb`（L3 冷池向量镜像）声明在 `optionalDependencies` 中：只有
+`retrieval.cold.enabled` 打开时才会加载它；使用 `npm ci --omit=optional` 跳过可选依赖，或平台没有
+预编译 N-API 二进制时，插件仍会用 SQLite 的精确 L3 扫描正常工作。本仓库 CI 正是用
+`npm ci --omit=optional` 验证这条无依赖路径；只有要启用镜像时才需要安装原生依赖（普通
+`npm install`，或 `npm install @lancedb/lancedb`）。
 
 支持平台：Windows、macOS、Linux。
 
@@ -84,6 +89,7 @@ Web client 提供。
 | `memory.lock` | 首次初始化保险库与梦境运行的跨进程锁。没有 DSH 进程运行时可安全删除。 |
 | `vault-key.json` | 被包裹的保险库密钥与 KDF 参数。**丢失会使 Vault 条目永久无法解密。** 使用保险库请备份它。 |
 | `exports/` | `memory_export` 文档的默认目录。 |
+| `cold-index/` | 仅当 `retrieval.cold.enabled` 打开时存在：L3 池的本地 LanceDB 镜像。可安全删除，下次梦境运行会重建。 |
 
 数据库在首次使用时创建并自动迁移；重复打开插件是安全的。
 

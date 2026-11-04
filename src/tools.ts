@@ -251,7 +251,7 @@ const SEARCH_OUTPUT: JsonSchemaNode = {
         revivedFromL3: { type: 'array', items: { type: 'string' } },
         cold: {
           type: 'string',
-          enum: ['lancedb', 'bruteforce', 'fallback', 'off'],
+          enum: ['lancedb', 'bruteforce', 'fallback', 'empty', 'off'],
           description: 'Cold L3 vector-mirror path used by this search.',
         },
       },

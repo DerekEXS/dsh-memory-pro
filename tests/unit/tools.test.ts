@@ -1,6 +1,6 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -9,6 +9,7 @@ import { apply, inject, name } from '../../src/index.ts'
 import { Config } from '../../src/config.ts'
 import type { DreamTimer } from '../../src/dream/scheduler.ts'
 import { projectKeyOf, readProjectRoots } from '../../src/project/index.ts'
+import { isLanceDbInstalled } from '../../src/retrieval/lancedb-index.ts'
 import { openDb } from '../../src/store/db.ts'
 
 interface RegisteredTool {
@@ -770,6 +771,57 @@ test('a step without a session cwd injects no project block', async () => {
       enterDecision(),
     )
     assert.equal(projectBlockText(results), undefined)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('memory_search output schema documents every cold-mirror path', () => {
+  const harness = makeHarness()
+  try {
+    apply(harness.ctx, Config({ dataDir: makeDataDir() }))
+    const search = harness.registered.get('memory_search')
+    assert.ok(search)
+    const output = search.output as {
+      schema: { properties: { diagnostics: { properties: { cold: { enum: string[] } } } } }
+    }
+    assert.deepEqual(output.schema.properties.diagnostics.properties.cold.enum, [
+      'lancedb',
+      'bruteforce',
+      'fallback',
+      'empty',
+      'off',
+    ])
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('apply leaves the cold mirror off when LanceDB is not installed', async (t) => {
+  if (isLanceDbInstalled()) {
+    t.skip('@lancedb/lancedb is installed in this environment')
+    return
+  }
+  const dataDir = makeDataDir()
+  const harness = makeHarness()
+  try {
+    apply(harness.ctx, Config({ dataDir, retrieval: { cold: { enabled: true } } }))
+
+    assert.equal(
+      existsSync(join(dataDir, 'cold-index')),
+      false,
+      'no native mirror is created, and no redundant brute mirror is synced',
+    )
+
+    const search = harness.registered.get('memory_search')!
+    const result = (await search.execute({ query: 'anything' }, {})) as {
+      diagnostics: { cold: string }
+    }
+    assert.equal(
+      result.diagnostics.cold,
+      'off',
+      'without a served adapter retrieval keeps the SQLite L3 scan',
+    )
   } finally {
     harness.dispose()
   }

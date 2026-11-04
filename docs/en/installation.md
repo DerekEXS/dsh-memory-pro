@@ -12,7 +12,13 @@ tools, the slash commands, the Remote namespace and the Web UI.
 | A credential for each model provider | Stored in the DSH credential store; the plugin only holds the **reference** (`apiKeyRef`). |
 | Optional: a provider endpoint | Without embedding/rerank/extraction configuration the plugin still stores and searches memories by keyword; auto-extraction stays off. |
 
-There is **no postinstall script, no native dependency and no network access during installation**.
+There is **no postinstall script, no required native dependency and no network access during
+installation**. The one optional dependency, `@lancedb/lancedb` (the cold-pool vector mirror), is
+declared under `optionalDependencies`: it is never loaded unless `retrieval.cold.enabled` is on, and
+an install that skips optional packages (`npm ci --omit=optional`) or runs on a platform without a
+prebuilt N-API binary keeps working with the exact SQLite L3 scan. This repository's CI installs with
+`npm ci --omit=optional` for exactly that reason; enabling the mirror is the only reason to install
+the native stack (a plain `npm install`, or `npm install @lancedb/lancedb`).
 
 Supported platforms: Windows, macOS, Linux.
 
@@ -88,6 +94,7 @@ relative paths resolve against the process working directory).
 | `memory.lock` | Cross-process lock used by first-run vault initialization and dream runs. Safe to delete while no DSH process is running. |
 | `vault-key.json` | Wrapped vault keys and KDF parameters. **Losing it makes the vault entries unrecoverable.** Back it up if you use the vault. |
 | `exports/` | Default destination of `memory_export` documents. |
+| `cold-index/` | Only when `retrieval.cold.enabled` is on: the local LanceDB mirror of the L3 pool. Safe to delete; the next dream run rebuilds it. |
 
 The database is created on first use and migrated automatically; opening the plugin repeatedly is
 safe.
