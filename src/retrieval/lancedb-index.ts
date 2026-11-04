@@ -13,7 +13,15 @@
  * table would have to guess a vector dimension (`createEmptyTable`) and would
  * then reject the real vectors of a later sync. When the first real sync shows
  * another dimension, or a full replace is requested, the table is dropped and
- * recreated with the current rows.
+ * recreated with the current rows; a restarted adapter also recreates it on a
+ * dimension change, because the persisted identity (`cold_index_meta`) records
+ * the dimension of the table on disk.
+ *
+ * A fresh process has no in-memory table handle, so the adapter is seeded with
+ * that persisted identity and its first `health()` opens and counts the table.
+ * A populated mirror therefore reports its real entry count after a restart
+ * instead of looking empty; if the table cannot be opened or counted, the
+ * persisted count is reported with `ok: false` and a fixed reason.
  *
  * The `_distance` LanceDB returns is used for candidate *ordering only*. R10's
  * absolute L3 gate is computed by the pipeline from the exact vectors stored in
@@ -21,11 +29,25 @@
  * whether a memory is judged relevant.
  */
 import { createRequire } from 'node:module'
-import type { ColdIndexHealth, ColdSearchHit, ColdSyncOptions, ColdVectorEntry, ColdVectorIndex } from './cold-index.ts'
+import type {
+  ColdIndexHealth,
+  ColdIndexMetaSeed,
+  ColdSearchHit,
+  ColdSyncOptions,
+  ColdVectorEntry,
+  ColdVectorIndex,
+} from './cold-index.ts'
 import { createBruteforceColdIndex, DEFAULT_COLD_SEARCH_LIMIT } from './cold-index.ts'
 
 /** Table name used when the caller configures none. */
 const DEFAULT_COLD_TABLE = 'memories'
+
+/**
+ * Value-free reason reported when a health probe cannot verify the persisted
+ * table. A fixed label keeps a native message or a database path out of the
+ * health surface.
+ */
+const HEALTH_PROBE_FAILED = 'cold index health probe failed'
 
 /**
  * Structural view of the optional module, kept `any` on purpose.
@@ -43,6 +65,14 @@ export interface LanceColdIndexOptions {
   signature?: string | null
   /** Vector dimension the mirror is expected to hold, when known. */
   dim?: number
+  /**
+   * Persisted mirror identity read from `cold_index_meta`.
+   *
+   * A fresh process has no in-memory table handle; this seed is what lets it
+   * report the real entry count when the table cannot be opened (and what makes
+   * a sync after a restart prune or recreate instead of appending blindly).
+   */
+  meta?: ColdIndexMetaSeed
   /**
    * Test seam: resolves the optional module instead of importing it. Production
    * omits it; the unit suite uses an in-memory double so the table lifecycle is
@@ -163,19 +193,31 @@ export async function createLanceColdIndex(
     return null
   }
 
+  const seed = opts.meta
   const tableName = normalizeTableName(opts.table)
-  let signature = opts.signature ?? null
+  let signature = opts.signature ?? seed?.signature ?? null
+  // The persisted dimension describes the table on disk; a configured dimension
+  // is only a hint for a mirror no sync has written yet.
   let expectedDim =
-    asDimension(opts.dim) ?? dimensionFromSignature(opts.signature ?? null)
+    asDimension(seed?.dim ?? undefined) ??
+    asDimension(opts.dim) ??
+    dimensionFromSignature(signature)
 
   let connection: any
   let table: any
   let tableDim: number | undefined
   let tableMissing = false
-  let entries = 0
-  let stale = false
+  // A fresh process starts from the persisted identity so a populated mirror is
+  // never reported as empty before the table has been opened and counted.
+  let entries = seed?.entries ?? 0
+  let stale = seed?.stale === true
   let errorText: string | undefined
   let closed = false
+  let version = 0
+  /** Whether `entries` was verified against the persisted table this process. */
+  let verifiedEntries = false
+  /** `true` when the last health probe could not open or count the table. */
+  let probeFailed = false
 
   /**
    * Mark the mirror unusable and remember a value-free reason.
@@ -256,6 +298,7 @@ export async function createLanceColdIndex(
     table = undefined
     tableDim = undefined
     entries = 0
+    verifiedEntries = true
     tableMissing = true
   }
 
@@ -334,6 +377,7 @@ export async function createLanceColdIndex(
     syncOpts: ColdSyncOptions = {},
   ): Promise<void> {
     assertOpen()
+    version += 1
     if (!Array.isArray(incoming)) throw new Error('cold index sync: entries must be an array')
 
     const incomingDim = asDimension(syncOpts.dim)
@@ -347,31 +391,35 @@ export async function createLanceColdIndex(
 
     const replace = syncOpts.replace === true
     const markedStale = syncOpts.stale === true
+    // The dimension of the table on disk: known from a create in this process,
+    // or from the persisted identity a restarted adapter was seeded with. A sync
+    // that brings another width must recreate the table even without `replace`,
+    // because appending incomparable vectors would corrupt the mirror.
+    const physicalDim = tableDim ?? expectedDim
+    const dimensionChanged =
+      !replace &&
+      physicalDim !== undefined &&
+      targetDim !== undefined &&
+      physicalDim !== targetDim
     if (incomingDim !== undefined) expectedDim = incomingDim
     signature = targetSignature
     const rows = rowsOf(incoming)
 
     try {
       const conn = await connect()
-      // A replace, or a different dimension than the physical table, must
-      // recreate instead of mixing incomparable rows.
-      const dimensionChanged =
-        tableDim !== undefined && targetDim !== undefined && tableDim !== targetDim
       if (replace || dimensionChanged) await dropTable(conn)
 
       if (rows.length === 0) {
         // Deferred creation: no table is created until real vectors exist, so
         // an unknown configured dimension cannot poison the mirror.
         entries = 0
+        verifiedEntries = true
       } else {
         const opened = await openTable()
         if (opened === null) {
           await createTable(conn, rows)
           entries = rows.length
-        } else if (dimensionChanged) {
-          await dropTable(conn)
-          await createTable(conn, rows)
-          entries = rows.length
+          verifiedEntries = true
         } else {
           // `mergeInsert` keeps one row per memory id on releases that expose
           // it; `add` is the documented fallback for older ones. Duplicate ids
@@ -390,7 +438,13 @@ export async function createLanceColdIndex(
           } else {
             await opened.add(rows)
           }
-          entries = await countRows(opened)
+          const counted = await readCount(opened)
+          if (counted === undefined) {
+            verifiedEntries = false
+          } else {
+            entries = counted
+            verifiedEntries = true
+          }
         }
       }
 
@@ -398,6 +452,7 @@ export async function createLanceColdIndex(
       // carries the sync-level staleness (foreign rows or truncation).
       stale = markedStale
       errorText = markedStale ? (errorText ?? 'cold index is stale after sync') : undefined
+      probeFailed = false
     } catch (error) {
       if (errorText === undefined) fail(`cold index write failed: ${messageOf(error)}`)
       throw error
@@ -408,16 +463,16 @@ export async function createLanceColdIndex(
    * Read the table's own row count.
    *
    * @param opened Table handle.
-   * @returns Its row count, or the last known count when unreadable.
+   * @returns Its row count, or `undefined` when it cannot be read.
    */
-  async function countRows(opened: any): Promise<number> {
+  async function readCount(opened: any): Promise<number | undefined> {
     try {
       const total = Number(await opened.countRows())
-      if (Number.isFinite(total) && total >= 0) return total
+      if (Number.isFinite(total) && total >= 0) return Math.floor(total)
     } catch {
-      // A table that cannot be counted is reported with the last known count.
+      // A table that cannot be counted falls back to the last known count.
     }
-    return entries
+    return undefined
   }
 
   async function search(
@@ -461,23 +516,54 @@ export async function createLanceColdIndex(
     }
   }
 
+  /**
+   * Open and count the persisted table once per process.
+   *
+   * A fresh adapter knows only the persisted identity; opening the table turns
+   * that estimate into the real count. The result is cached until a sync updates
+   * it, a probe fails, or the index closes.
+   */
+  async function verifyEntries(): Promise<void> {
+    try {
+      const opened = await openTable()
+      if (opened === null) {
+        entries = 0
+        verifiedEntries = true
+        probeFailed = false
+        return
+      }
+      const counted = await readCount(opened)
+      if (counted === undefined) throw new Error('cold index row count is unavailable')
+      entries = counted
+      verifiedEntries = true
+      probeFailed = false
+    } catch {
+      // A lock or an unavailable catalog must not make a populated mirror look
+      // empty: keep the persisted count and report the probe failure instead.
+      verifiedEntries = false
+      probeFailed = true
+    }
+  }
+
   async function health(): Promise<ColdIndexHealth> {
-    // Once the table is open, its own row count is the authoritative entry
-    // count: an append-only sync counter would double-count a re-synced id.
-    if (table !== undefined) entries = await countRows(table)
+    if (!closed && !verifiedEntries) await verifyEntries()
+    const error = probeFailed ? HEALTH_PROBE_FAILED : errorText
     return {
-      ok: !stale,
+      ok: !stale && !probeFailed,
       kind: 'lancedb',
       entries,
       signature,
       dim: expectedDim ?? tableDim ?? dimensionFromSignature(signature) ?? null,
-      stale,
-      ...(errorText === undefined ? {} : { error: errorText }),
+      stale: stale || probeFailed,
+      ...(error === undefined ? {} : { error }),
     }
   }
 
   async function close(): Promise<void> {
     closed = true
+    // The cached verification belongs to the closed handle; a later process (or
+    // a reopened adapter) must count the persisted table again.
+    verifiedEntries = false
     table = undefined
     const handle = connection
     connection = undefined
@@ -488,7 +574,16 @@ export async function createLanceColdIndex(
     }
   }
 
-  return { kind: 'lancedb', sync, search, health, close }
+  return {
+    kind: 'lancedb',
+    get version(): number {
+      return version
+    },
+    sync,
+    search,
+    health,
+    close,
+  }
 }
 
 /**
@@ -535,7 +630,8 @@ function dimensionFromSignature(signature: string | null): number | undefined {
  * message; it only names the optional dependency, so it stays credential-free.
  *
  * @param choice Configured backend.
- * @param opts Directory, table name, expected signature/dimension and logger.
+ * @param opts Directory, table name, expected signature/dimension, persisted
+ *   mirror identity and logger.
  * @returns A usable cold index; this function does not fail on a missing package.
  */
 export async function createColdIndex(
@@ -545,6 +641,8 @@ export async function createColdIndex(
     table?: string
     signature?: string | null
     dim?: number
+    /** Persisted mirror identity, so a restarted process is not reported empty. */
+    meta?: ColdIndexMetaSeed
     logger?: { warn(msg: string): void }
   },
 ): Promise<ColdVectorIndex> {
@@ -555,6 +653,7 @@ export async function createColdIndex(
       ...(opts.table === undefined ? {} : { table: opts.table }),
       ...(opts.signature === undefined ? {} : { signature: opts.signature }),
       ...(opts.dim === undefined ? {} : { dim: opts.dim }),
+      ...(opts.meta === undefined ? {} : { meta: opts.meta }),
     })
     if (lance !== null) return lance
   } catch {

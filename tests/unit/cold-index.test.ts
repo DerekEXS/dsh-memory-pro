@@ -22,6 +22,7 @@ import type { Embedder } from '../../src/model/embedding.ts'
 import {
   createBruteforceColdIndex,
   createLazyColdIndex,
+  readColdIndexSeed,
   syncColdIndex,
   type ColdIndexHealth,
   type ColdSearchHit,
@@ -62,6 +63,9 @@ const SIGNATURE = 'openai-compatible|test-embedding|4'
 
 /** Signature of a model this store was not embedded with. */
 const OTHER_SIGNATURE = 'openai-compatible|other-embedding|4'
+
+/** 8-dimensional signature used by the dimension-change fixture. */
+const SIGNATURE_8 = 'openai-compatible|test-embedding|8'
 
 const AXIS_X = [1, 0, 0, 0]
 const MIXED = [0.6, 0.8, 0, 0]
@@ -208,8 +212,12 @@ function fakeColdIndex(
   options: FakeColdOptions = {},
 ): FakeColdIndex {
   let synced = 0
+  let version = 0
   const fake: FakeColdIndex = {
     kind,
+    get version(): number {
+      return version
+    },
     searchCalls: 0,
     syncCalls: 0,
     healthCalls: 0,
@@ -217,6 +225,7 @@ function fakeColdIndex(
     lastSync: [],
     lastSyncOptions: undefined,
     async sync(entries: ColdVectorEntry[], opts): Promise<void> {
+      version += 1
       fake.syncCalls += 1
       fake.lastSync = entries
       fake.lastSyncOptions = opts as Record<string, unknown> | undefined
@@ -344,9 +353,14 @@ interface FakeLanceModule {
   calls: { created: number; dropped: number; emptyTables: number; connects: number }
 }
 
-/** Build a fake LanceDB module with observable table creation. */
-function fakeLanceModule(): FakeLanceModule {
-  const tables = new Map<string, FakeLanceTable>()
+/**
+ * Build a fake LanceDB module with observable table creation.
+ *
+ * Passing another module's `tables` map models a process restart: a fresh module
+ * handle over the same persisted database directory.
+ */
+function fakeLanceModule(sharedTables?: Map<string, FakeLanceTable>): FakeLanceModule {
+  const tables = sharedTables ?? new Map<string, FakeLanceTable>()
   const calls = { created: 0, dropped: 0, emptyTables: 0, connects: 0 }
   const connection = {
     async openTable(name: string): Promise<FakeLanceTable> {
@@ -568,7 +582,7 @@ test('a sync that observed foreign rows keeps the mirror stale until a clean syn
   assert.equal((await index.health()).stale, false)
 })
 
-test('lancedb adapter defers table creation until a non-empty sync and recreates on dimension change', async () => {
+test('lancedb adapter defers table creation until a non-empty sync and recreates on replace', async () => {
   const fake = fakeLanceModule()
   const index = await createLanceColdIndex(join(makeTempDir(), 'cold-index'), {
     table: 'memories',
@@ -586,8 +600,10 @@ test('lancedb adapter defers table creation until a non-empty sync and recreates
   assert.equal(fake.calls.created, 1)
 
   // The configured dimension was unknown (0) or wrong when the empty sync ran;
-  // the first real vectors decide it. A later, different dimension recreates the
-  // table instead of writing incomparable rows into it.
+  // the first real vectors decide it. A full replace (what `syncColdIndex`
+  // requests on a signature or dimension change) recreates the table instead of
+  // writing incomparable rows into it. The no-replace dimension-change branch is
+  // covered by the restart tests below.
   await index!.sync([entry('b', 1, 8)], { replace: true, signature: SIGNATURE, dim: 8 })
   assert.equal(fake.tables.get('memories')?.dimension, 8)
   assert.equal(fake.calls.dropped, 2, 'the empty first sync and the dimension change each drop')
@@ -608,6 +624,101 @@ test('lancedb adapter drops the table on an empty replace and stays searchable a
   assert.equal(fake.tables.has('memories'), false, 'the orphaned table is dropped')
   assert.deepEqual(await index!.search(new Float32Array(AXIS_X)), [])
   assert.equal((await index!.health()).entries, 0)
+})
+
+test('lancedb adapter recreates the table on a dimension change after a restart without replace', async () => {
+  const dir = join(makeTempDir(), 'cold-index')
+  const before = fakeLanceModule()
+  const first = await createLanceColdIndex(dir, {
+    table: 'memories',
+    load: async () => before.module,
+  })
+  await first!.sync([entry('a', 1)], { signature: SIGNATURE, dim: 4 })
+  assert.equal(before.tables.get('memories')?.dimension, 4)
+
+  // A new process over the same database: the adapter's in-memory table handle is
+  // gone, so the persisted identity (the `dim` written by the previous sync) is
+  // the only thing that can prove the physical table is 4-dimensional.
+  const after = fakeLanceModule(before.tables)
+  const second = await createLanceColdIndex(dir, {
+    table: 'memories',
+    meta: { entries: 1, signature: SIGNATURE, dim: 4, stale: false },
+    load: async () => after.module,
+  })
+  await second!.sync([entry('b', 1, 8, SIGNATURE_8)], { signature: SIGNATURE_8, dim: 8 })
+
+  assert.equal(after.tables.get('memories')?.dimension, 8)
+  assert.equal(after.calls.dropped, 1, 'the mismatched table is dropped, not appended to')
+  assert.equal(after.calls.created, 1)
+  assert.equal((await second!.health()).entries, 1)
+  assert.deepEqual(
+    (await second!.search(new Float32Array([1, 0, 0, 0, 0, 0, 0, 0]))).map((hit) => hit.id),
+    ['b'],
+  )
+})
+
+test('a fresh lancedb adapter reports the persisted meta count when the table cannot be opened', async () => {
+  const unavailable = {
+    async connect(): Promise<unknown> {
+      throw new Error('native module crashed while opening C:\\secret\\data.lance')
+    },
+  }
+  const index = await createLanceColdIndex(join(makeTempDir(), 'cold-index'), {
+    table: 'memories',
+    meta: { entries: 3, signature: SIGNATURE, dim: 4, stale: false },
+    load: async () => unavailable,
+  })
+
+  const health = await index!.health()
+
+  assert.equal(health.entries, 3, 'the persisted count, never a misleading fresh-process 0')
+  assert.equal(health.ok, false)
+  assert.equal(health.stale, true)
+  assert.equal(health.error, 'cold index health probe failed')
+  assert.doesNotMatch(String(health.error), /secret|lancedb|C:\\/i)
+})
+
+test('a restarted lancedb adapter reports the persisted count and serves retrieval', async () => {
+  const dir = makeTempDir()
+  const db = openDb(dir)
+  try {
+    const alpha = seedL3(db, 'zebra archived alpha', AXIS_X)
+    const beta = seedL3(db, 'zebra archived beta', MIXED)
+
+    const before = fakeLanceModule()
+    const first = await createLanceColdIndex(join(dir, 'cold-index'), {
+      table: 'memories',
+      load: async () => before.module,
+    })
+    await syncColdIndex(db, first!, { signature: SIGNATURE, now: 1000 })
+
+    // Simulated process restart: a fresh adapter and module handle over the same
+    // persisted tables, seeded from the identity row the sync wrote.
+    const seed = readColdIndexSeed(db)
+    assert.deepEqual(seed, { entries: 2, signature: SIGNATURE, dim: 4, stale: false })
+    const after = fakeLanceModule(before.tables)
+    const second = await createLanceColdIndex(join(dir, 'cold-index'), {
+      table: 'memories',
+      meta: seed!,
+      load: async () => after.module,
+    })
+
+    const health = await second!.health()
+    assert.equal(health.entries, 2, 'the fresh adapter reports the persisted count')
+    assert.equal(health.ok, true)
+    assert.equal(health.dim, 4)
+
+    // The restarted adapter is what retrieval serves: the pipeline no longer
+    // treats the mirror as empty and does not fall back to the SQLite scan.
+    const { pipeline } = makePipeline(db, second!)
+    const result = await pipeline.search({ query: 'zebra' })
+
+    assert.equal(result.diagnostics.cold, 'lancedb')
+    assert.ok(!result.diagnostics.reasons.includes('cold-empty'))
+    assert.deepEqual(result.items.map((item) => item.id).sort(), [alpha, beta].sort())
+  } finally {
+    db.close()
+  }
 })
 
 test('syncColdIndex mirrors tier-3 vectors and writes the cold metadata', async () => {
@@ -781,6 +892,45 @@ test('syncColdIndex prunes a row that left the L3 pool (archived becomes active 
     )
     assert.deepEqual(
       (await index.search(new Float32Array(AXIS_X), { limit: 10 })).map((hit) => hit.id),
+      [stays],
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('syncColdIndex prunes after a restart using the persisted count', async () => {
+  const dir = makeTempDir()
+  const db = openDb(dir)
+  try {
+    const stays = seedL3(db, 'zebra archived alpha', AXIS_X)
+    const leaves = seedL3(db, 'quiet archived beta', MIXED)
+
+    const before = fakeLanceModule()
+    const first = await createLanceColdIndex(join(dir, 'cold-index'), {
+      table: 'memories',
+      load: async () => before.module,
+    })
+    await syncColdIndex(db, first!, { signature: SIGNATURE, now: 8000 })
+    assert.equal((await first!.health()).entries, 2)
+
+    // The L3 pool shrinks while the process is down. A restarted adapter starts
+    // with the persisted identity, so the first sync must still rebuild (prune)
+    // instead of appending the surviving row to a mirror that holds a dead id.
+    db.prepare("UPDATE memories SET tier = 2, status = 'active' WHERE id = ?").run(leaves)
+    const after = fakeLanceModule(before.tables)
+    const second = await createLanceColdIndex(join(dir, 'cold-index'), {
+      table: 'memories',
+      meta: readColdIndexSeed(db)!,
+      load: async () => after.module,
+    })
+    await syncColdIndex(db, second!, { signature: SIGNATURE, now: 9000 })
+
+    assert.equal((await second!.health()).entries, 1)
+    assert.equal(after.tables.get('memories')?.rows.length, 1, 'the dead id is gone')
+    assert.equal(after.calls.dropped, 1, 'the shrunken L3 set forced a rebuild')
+    assert.deepEqual(
+      (await second!.search(new Float32Array(AXIS_X), { limit: 10 })).map((hit) => hit.id),
       [stays],
     )
   } finally {
@@ -1184,6 +1334,27 @@ test('pipeline reports an empty mirror separately and never as a fallback', asyn
   }
 })
 
+test('pipeline does not report a mirror that holds entries but returns no ids as empty', async () => {
+  const db = openDb(makeTempDir())
+  try {
+    const archived = seedL3(db, 'zebra archived alpha', AXIS_X)
+    // The persisted mirror holds entries, but this search answered no ids: that
+    // is an anomaly, not the normal pre-first-dream empty state.
+    const cold = fakeColdIndex('lancedb', { entries: 2, hits: [] })
+    const { pipeline } = makePipeline(db, cold)
+
+    const result = await pipeline.search({ query: 'zebra' })
+
+    assert.equal(result.diagnostics.cold, 'fallback')
+    assert.ok(result.diagnostics.reasons.includes('cold-search-empty'))
+    assert.ok(!result.diagnostics.reasons.includes('cold-empty'))
+    assert.equal(result.diagnostics.degraded, true, 'an empty answer from a populated mirror degrades')
+    assert.deepEqual(result.items.map((item) => item.id), [archived], 'the SQLite pool answers')
+  } finally {
+    db.close()
+  }
+})
+
 test('pipeline caches the mirror health briefly instead of probing on every search', async () => {
   const db = openDb(makeTempDir())
   try {
@@ -1195,6 +1366,36 @@ test('pipeline caches the mirror health briefly instead of probing on every sear
     await pipeline.search({ query: 'zebra' })
 
     assert.equal(cold.healthCalls, 1, 'the health probe is cached across searches')
+  } finally {
+    db.close()
+  }
+})
+
+test('a dream sync invalidates the cached mirror health', async () => {
+  const db = openDb(makeTempDir())
+  try {
+    const archived = seedL3(db, 'zebra archived alpha', AXIS_X)
+    const options: FakeColdOptions = { hits: [{ id: archived, score: 0.9 }] }
+    const cold = fakeColdIndex('lancedb', options)
+    const { pipeline } = makePipeline(db, cold, { coldHealthTtlMs: 5000 })
+
+    const first = await pipeline.search({ query: 'zebra' })
+    assert.equal(first.diagnostics.cold, 'lancedb', 'the healthy mirror answers')
+    assert.equal(cold.healthCalls, 1)
+    assert.equal(cold.searchCalls, 1)
+
+    // The dream sync leaves the mirror stale and bumps its write generation. A
+    // healthy cache from before that sync must not keep serving it for 5 s.
+    options.stale = true
+    await cold.sync([entry(archived, 1)], { replace: true, signature: SIGNATURE, dim: 4 })
+    const second = await pipeline.search({ query: 'zebra' })
+
+    assert.equal(second.diagnostics.cold, 'fallback')
+    assert.ok(second.diagnostics.reasons.includes('cold-stale'))
+    assert.equal(second.diagnostics.degraded, true)
+    assert.equal(cold.healthCalls, 2, 'the changed generation forces a fresh probe')
+    assert.equal(cold.searchCalls, 1, 'the stale mirror is never served from the cached state')
+    assert.deepEqual(second.items.map((item) => item.id), [archived], 'the SQLite pool answers')
   } finally {
     db.close()
   }

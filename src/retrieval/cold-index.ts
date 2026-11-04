@@ -103,6 +103,16 @@ export interface ColdSyncOptions {
 export interface ColdVectorIndex {
   /** Which adapter is behind this index. */
   readonly kind: 'lancedb' | 'bruteforce'
+  /**
+   * Monotonic write generation.
+   *
+   * It advances on every `sync()` attempt. A caller that caches `health()` for a
+   * few seconds (the retrieval pipeline does) compares this value before reusing
+   * a snapshot, so a dream sync that changes the mirror's state invalidates the
+   * cached health immediately instead of letting a healthy snapshot hide a
+   * healthy→stale transition for the rest of the cache lifetime.
+   */
+  readonly version: number
   /** Replace or append the mirrored entries. */
   sync(entries: ColdVectorEntry[], opts?: ColdSyncOptions): Promise<void>
   /** Rank the mirrored vectors against `query`, best first. */
@@ -309,6 +319,7 @@ export function createBruteforceColdIndex(initial: ColdVectorEntry[] = []): Cold
   let stale = false
   let errorText: string | undefined
   let closed = false
+  let version = 0
 
   /**
    * Mark the mirror stale and remember why. The first reason wins: it is the
@@ -364,6 +375,7 @@ export function createBruteforceColdIndex(initial: ColdVectorEntry[] = []): Cold
     opts: ColdSyncOptions = {},
   ): Promise<void> {
     assertOpen()
+    version += 1
     if (!Array.isArray(incoming)) throw new Error('cold index sync: entries must be an array')
     const replace = opts.replace === true
     const markedStale = opts.stale === true
@@ -464,7 +476,16 @@ export function createBruteforceColdIndex(initial: ColdVectorEntry[] = []): Cold
   }
   for (const item of initial) insert(item)
 
-  return { kind: 'bruteforce', sync, search, health, close }
+  return {
+    kind: 'bruteforce',
+    get version(): number {
+      return version
+    },
+    sync,
+    search,
+    health,
+    close,
+  }
 }
 
 /**
@@ -506,6 +527,11 @@ export function createLazyColdIndex(
     get kind(): 'lancedb' | 'bruteforce' {
       const actual = resolved?.kind
       return actual === 'bruteforce' ? 'bruteforce' : actual === 'lancedb' ? 'lancedb' : kind
+    },
+    get version(): number {
+      // The loader resolves on the first dream sync or search; before that there
+      // is no mirror state to invalidate.
+      return resolved?.version ?? 0
     },
     async sync(entries, opts) {
       await (await ensure()).sync(entries, opts)
@@ -591,6 +617,41 @@ function readColdIndexMeta(db: DatabaseSync): ColdIndexMeta | null {
     }
   } catch {
     return null
+  }
+}
+
+/**
+ * The part of the persisted mirror identity a fresh adapter can start from.
+ *
+ * A new process has no in-memory table handle, so only `cold_index_meta` can
+ * tell it that a mirror exists and how large it is. Without it a populated
+ * persisted mirror would look `empty` until a dream sync opened the table.
+ */
+export interface ColdIndexMetaSeed {
+  /** Entry count the last successful sync recorded. */
+  entries: number
+  /** Embedding signature the mirror was written with. */
+  signature: string | null
+  /** Vector dimension the mirror holds. */
+  dim: number | null
+  /** `true` when the last sync recorded an incomplete or mixed mirror. */
+  stale: boolean
+}
+
+/**
+ * Read the persisted mirror identity for a fresh adapter.
+ *
+ * @param db Open memory database.
+ * @returns The seed a new adapter starts from, or `null` when no sync has run.
+ */
+export function readColdIndexSeed(db: DatabaseSync): ColdIndexMetaSeed | null {
+  const meta = readColdIndexMeta(db)
+  if (meta === null) return null
+  return {
+    entries: meta.entries,
+    signature: meta.signature,
+    dim: meta.dim,
+    stale: meta.stale,
   }
 }
 
@@ -765,7 +826,13 @@ export async function syncColdIndex(
     )
   }
 
-  const previousEntries = before?.entries ?? previous?.entries ?? 0
+  // Compare against the larger of the adapter's knowledge and the persisted
+  // identity. A fresh adapter that has not opened the table yet reports the
+  // meta-seeded count (or 0 when the caller gave no seed), and the persisted
+  // document is authoritative about how large the mirror used to be: without
+  // this a restart would silently skip the shrink/over-cap replace and keep
+  // dead ids in the mirror.
+  const previousEntries = Math.max(before?.entries ?? 0, previous?.entries ?? 0)
   const replace =
     previous === null ||
     previous.kind !== resolvedKind ||

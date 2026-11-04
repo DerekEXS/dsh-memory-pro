@@ -37,6 +37,7 @@ import { scanProject } from './project/scan.ts'
 import {
   createBruteforceColdIndex,
   createLazyColdIndex,
+  readColdIndexSeed,
   type ColdVectorIndex,
 } from './retrieval/cold-index.ts'
 import { createColdIndex, isLanceDbInstalled } from './retrieval/lancedb-index.ts'
@@ -1205,6 +1206,9 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     )
   }
   if (lanceInstalled) {
+    // A fresh process has no table handle; the identity row written by the last
+    // sync is what lets the adapter report the real entry count instead of 0.
+    const coldSeed = readColdIndexSeed(db)
     const load = createColdIndex(coldBackend === 'lancedb' ? 'lancedb' : 'auto', {
       dir: join(dataDir, 'cold-index'),
       table: coldConfig.table,
@@ -1212,6 +1216,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       // adapter itself is not pinned to a signature it cannot know yet.
       signature: null,
       ...(config.embedding.dimensions > 0 ? { dim: config.embedding.dimensions } : {}),
+      ...(coldSeed === null ? {} : { meta: coldSeed }),
       logger: {
         warn(message: string) {
           warnExtraction(ctx, message)

@@ -275,6 +275,13 @@ const COLD_UNHEALTHY = 'cold-unhealthy'
 /** Diagnostic reason used when the mirror is wired but has no entries yet. */
 const COLD_EMPTY = 'cold-empty'
 
+/**
+ * Diagnostic reason used when the mirror reports entries but its search returned
+ * no ids. That is an anomaly (a populated table can answer), not the normal
+ * pre-first-dream empty state.
+ */
+const COLD_SEARCH_EMPTY = 'cold-search-empty'
+
 /** Candidates requested from the cold mirror before fusion and MMR. */
 const COLD_CANDIDATE_LIMIT = 200
 
@@ -562,8 +569,8 @@ export function createPipeline(
   // The dimension this search/vector index speaks. A mirror written for another
   // dimension can never answer this query, regardless of what it claims.
   const pipelineDim = dimensionFromSignature(expectedSignature ?? null)
-  let coldHealthCache: { at: number; health: ColdIndexHealth } | undefined
-  let coldHealthFailure: { at: number; error: unknown } | undefined
+  let coldHealthCache: { at: number; health: ColdIndexHealth; version: number } | undefined
+  let coldHealthFailure: { at: number; error: unknown; version: number } | undefined
 
   /** Forget a cached mirror probe (after a failed attempt or a sync). */
   function resetColdHealthCache(): void {
@@ -574,34 +581,47 @@ export function createPipeline(
   /**
    * Read the mirror health, caching the probe briefly.
    *
-   * The LanceDB health call can count table rows, so an L2-answered search must
-   * not pay for it again. Failures are cached for the same window so a crashed
-   * native module is not re-probed on every search; any failed attempt below
-   * resets the cache so the next search observes a recovered mirror.
+   * The LanceDB health call can open and count table rows, so an L2-answered
+   * search must not pay for it again. The snapshot is tied to the adapter's
+   * write generation: a dream sync changes the mirror immediately, and the next
+   * search must observe the new state instead of serving a healthy snapshot that
+   * expired only after {@link PipelineDeps.coldHealthTtlMs}. Failures are cached
+   * for the same window so a crashed native module is not re-probed on every
+   * search; any failed attempt below resets the cache so the next search observes
+   * a recovered mirror.
    *
    * @returns The current health snapshot.
    * @throws Whatever the adapter throws; the caller degrades.
    */
   async function coldHealth(): Promise<ColdIndexHealth> {
     const now = clock()
+    const version = deps.coldIndex!.version
     if (coldHealthCache !== undefined) {
-      if (coldHealthTtlMs > 0 && now - coldHealthCache.at < coldHealthTtlMs) {
+      if (
+        coldHealthCache.version === version &&
+        coldHealthTtlMs > 0 &&
+        now - coldHealthCache.at < coldHealthTtlMs
+      ) {
         return coldHealthCache.health
       }
       coldHealthCache = undefined
     }
     if (coldHealthFailure !== undefined) {
-      if (coldHealthTtlMs > 0 && now - coldHealthFailure.at < coldHealthTtlMs) {
+      if (
+        coldHealthFailure.version === version &&
+        coldHealthTtlMs > 0 &&
+        now - coldHealthFailure.at < coldHealthTtlMs
+      ) {
         throw coldHealthFailure.error
       }
       coldHealthFailure = undefined
     }
     try {
       const health = await deps.coldIndex!.health()
-      coldHealthCache = { at: now, health }
+      coldHealthCache = { at: now, health, version }
       return health
     } catch (error) {
-      coldHealthFailure = { at: now, error }
+      coldHealthFailure = { at: now, error, version }
       throw error
     }
   }
@@ -626,7 +646,8 @@ export function createPipeline(
    * empty mirror answer all return `pool: null` so the caller falls back to the
    * hybrid L3 scan without losing a match. The attempt reports the exact reason
    * so diagnostics distinguish `cold-empty` (normal before the first dream) from
-   * `cold-fallback`/`cold-stale`/`cold-unhealthy`.
+   * `cold-search-empty` (a mirror that holds entries but returned no ids) and
+   * from `cold-fallback`/`cold-stale`/`cold-unhealthy`.
    *
    * @param input Caller search input (query, filters and signal).
    * @param filter L3 pool filter, shared with the hybrid FTS/vector pools.
@@ -666,7 +687,9 @@ export function createPipeline(
       return { pool: null, degraded: true, cold: 'fallback', reason: COLD_UNHEALTHY }
     }
     if (health.entries === 0) {
-      // Normal before the first dream: no fallback, no degradation. The hybrid
+      // Normal before the first dream: no fallback, no degradation. `health()`
+      // verifies the persisted table, so this is a truly empty mirror — a fresh
+      // process over a populated one reports its real count instead. The hybrid
       // scan still finds L3 vectors the mirror has not mirrored yet.
       return { pool: null, degraded: false, cold: 'empty', reason: COLD_EMPTY }
     }
@@ -732,11 +755,13 @@ export function createPipeline(
       }
     }
     if (hits.length === 0) {
+      // The mirror reports entries, so an empty answer is an anomaly rather than
+      // the normal pre-first-dream state: fall back and say so distinctly.
       return {
         pool: null,
-        degraded: false,
+        degraded: true,
         cold: 'fallback',
-        reason: COLD_FALLBACK,
+        reason: COLD_SEARCH_EMPTY,
         vector,
         ftsHits,
       }
