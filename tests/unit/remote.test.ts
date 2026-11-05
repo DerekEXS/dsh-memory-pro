@@ -897,7 +897,7 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   ]) {
     assert.ok(manifest.dsh.client?.inject?.includes(dependency), dependency)
   }
-  assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-typert-protocol'], '0.2.1-rc.5')
+  assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-typert-protocol'], '^0.2.1-rc.5')
   assert.equal(manifest.devDependencies['@deepseek-ai/dsh-typert-protocol'], '0.2.1-rc.5')
 })
 

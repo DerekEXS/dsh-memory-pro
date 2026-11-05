@@ -1207,6 +1207,7 @@ export interface ApplyDeps {
  * @param deps Optional injected dependencies; production loads without any.
  */
 export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}): void {
+  // `dataDir` is not settings-mutable (no MUTABLE_FIELDS path), so these paths stay pre-override.
   const dataDir = resolveDataDir(config.dataDir)
   const db = openDb(dataDir)
   const lockPath = join(dataDir, 'memory.lock')

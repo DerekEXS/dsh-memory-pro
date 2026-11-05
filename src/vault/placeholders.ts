@@ -40,10 +40,6 @@ export function placeholderRegex(): RegExp {
 /** A fixed-anchor matcher: the whole string must be exactly one placeholder. */
 const EXACT_RE = new RegExp(`^${SOURCE}$`)
 
-function freshMatcher(): RegExp {
-  return new RegExp(SOURCE, 'g')
-}
-
 function assertText(text: unknown): asserts text is string {
   if (typeof text !== 'string') {
     throw new TypeError('vault placeholder text must be a string')
@@ -81,7 +77,7 @@ export function makePlaceholder(id: string): string {
 export function findPlaceholders(text: string): string[] {
   assertText(text)
   const ids: string[] = []
-  for (const match of text.matchAll(freshMatcher())) ids.push(idOf(match[0]))
+  for (const match of text.matchAll(placeholderRegex())) ids.push(idOf(match[0]))
   return ids
 }
 
@@ -104,7 +100,7 @@ export function replacePlaceholders(
   if (typeof resolve !== 'function') {
     throw new TypeError('vault placeholder resolver must be a function')
   }
-  return text.replace(freshMatcher(), (match: string) => {
+  return text.replace(placeholderRegex(), (match: string) => {
     const replacement = resolve(idOf(match))
     return replacement === undefined ? match : replacement
   })

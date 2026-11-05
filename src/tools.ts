@@ -1973,7 +1973,8 @@ export function createVaultTools(
  * @param db Open memory database.
  * @param options Optional retrieval service and provider configuration flags.
  * @returns Definitions for `memory_save`, `memory_get`, `memory_delete`,
- *   `memory_search` and `memory_stats`.
+ *   `memory_pin`, `memory_unpin`, `memory_search`, `memory_stats`,
+ *   `memory_reindex`, `memory_export` and `memory_import`.
  */
 export function createMemoryTools(
   db: DatabaseSync,
@@ -2038,6 +2039,8 @@ export function createMemoryTools(
         })
         return dataFailure(error.code, 'the vault secret disclosure was not approved')
       }
+      // Not an approval decision: surface the Host/approval-service error exactly
+      // as `vault_export`/`vault_delete` do instead of reporting approval-denied.
       throw error
     }
     auditData({
