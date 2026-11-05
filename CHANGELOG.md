@@ -5,6 +5,24 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## Unreleased
+
+### Fixed
+
+- The memory browser renders again: pages receive a plain Remote view instead of `ctx.remote`, so
+  the Cordis guard no longer rejects `remote.memory` — the namespace this plugin mounts itself and
+  therefore cannot declare in its static `inject` list.
+- The memory tab bar clears its active underline: every tab declares an explicit bottom border
+  color and only the selected tab overrides it.
+
+### Added
+
+- Settings → Memory edits the three model routes: embedding (protocol, endpoint, model, dimensions,
+  timeout, credential reference), rerank (protocol, endpoint, model, topN, timeout, blend weight,
+  credential reference) and extraction (provider, model, temperature, input budget, debounce and
+  candidate caps). A per-provider "Save API key" row writes the key to the DSH credential store and
+  never echoes it back; the plugin configuration only stores the reference name.
+
 ## 0.1.0 — 2026-11-05
 
 First functional milestone: a complete local memory system for DeepSeek Harness (M0–M6 plus Web UI,

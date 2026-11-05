@@ -4,8 +4,9 @@
  * The class is the single business entry point behind the wire namespace
  * `memory`: the Web settings page and the memory browser call these methods
  * through `ctx.remote.memory.*`. Every method is read-only or an explicit user
- * action, and no method returns a credential, a key reference, a provider URL
- * or raw vector bytes.
+ * action, and no method returns a credential or raw vector bytes. Provider
+ * endpoints and credential *references* are configuration names the settings
+ * page edits; the values they name never cross this surface.
  *
  * Remote markers are attached at module load through {@link markRemoteMethods}
  * instead of decorator syntax. The protocol stores markers in a versioned,
@@ -26,7 +27,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { PluginConfig } from './config.ts'
-import { Config } from './config.ts'
+import { Config, EMBEDDING_PROTOCOLS, RERANK_PROTOCOLS } from './config.ts'
 import type { DreamStats } from './dream/mechanical.ts'
 import {
   ExportError,
@@ -442,9 +443,35 @@ export interface SetSettingsResult {
 /** Complete public settings summary returned by `getSettings`. */
 export interface SettingsView {
   models: {
-    embedding: { enabled: boolean; protocol: string; model: string; dimensions: number }
-    rerank: { enabled: boolean; protocol: string; model: string; topN: number }
-    extraction: { enabled: boolean; model: string }
+    embedding: {
+      enabled: boolean
+      protocol: string
+      baseURL: string
+      model: string
+      dimensions: number
+      timeoutMs: number
+      apiKeyRef: string
+    }
+    rerank: {
+      enabled: boolean
+      protocol: string
+      baseURL: string
+      model: string
+      topN: number
+      timeoutMs: number
+      blendWeight: number
+      apiKeyRef: string
+    }
+    extraction: {
+      enabled: boolean
+      provider: string
+      model: string
+      temperature: number
+      maxInputTokens: number
+      minNewMessages: number
+      debounceMs: number
+      maxCandidates: number
+    }
   }
   injection: {
     enabled: boolean
@@ -668,11 +695,78 @@ function clockField(path: string): MutableField {
 }
 
 /**
+ * A string settings field.
+ *
+ * The value is trimmed before it is stored (a pasted endpoint otherwise keeps
+ * its surrounding whitespace forever) and may be empty: `baseURL`, `model`,
+ * `provider` and `apiKeyRef` all default to `''` in the schema, so refusing an
+ * empty value would make the "clear this field" edit unsaveable.
+ */
+function stringField(path: string, maxChars: number): MutableField {
+  return {
+    path,
+    parse(value: unknown): string | undefined {
+      if (typeof value !== 'string') return undefined
+      const trimmed = value.trim()
+      return trimmed.length <= maxChars ? trimmed : undefined
+    },
+  }
+}
+
+/** A finite number field inside `[min, max]`; fractions are allowed. */
+function numberField(path: string, min: number, max: number): MutableField {
+  return {
+    path,
+    parse(value: unknown): number | undefined {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+      return value >= min && value <= max ? value : undefined
+    },
+  }
+}
+
+/** A string field restricted to one of `allowed`. */
+function enumField<T extends string>(path: string, allowed: readonly T[]): MutableField {
+  return {
+    path,
+    parse(value: unknown): T | undefined {
+      return typeof value === 'string' && (allowed as readonly string[]).includes(value)
+        ? (value as T)
+        : undefined
+    },
+  }
+}
+
+/**
  * Whitelist of settings fields the UI may persist. Everything else is
  * read-only: it belongs to the Loader config row and a patch naming it is
  * reported as rejected.
  */
 const MUTABLE_FIELDS: readonly MutableField[] = [
+  // Model configuration: provider routing, endpoint, credential reference and
+  // sampling knobs the Settings page's three model sections edit.
+  booleanField('embedding.enabled'),
+  enumField('embedding.protocol', EMBEDDING_PROTOCOLS),
+  stringField('embedding.baseURL', 2048),
+  stringField('embedding.model', 200),
+  integerField('embedding.dimensions', 0, 8192),
+  integerField('embedding.timeoutMs', 1000, 120000),
+  stringField('embedding.apiKeyRef', 200),
+  booleanField('rerank.enabled'),
+  enumField('rerank.protocol', RERANK_PROTOCOLS),
+  stringField('rerank.baseURL', 2048),
+  stringField('rerank.model', 200),
+  integerField('rerank.topN', 1, 100),
+  integerField('rerank.timeoutMs', 1000, 120000),
+  numberField('rerank.blendWeight', 0, 1),
+  stringField('rerank.apiKeyRef', 200),
+  booleanField('extraction.enabled'),
+  stringField('extraction.provider', 200),
+  stringField('extraction.model', 200),
+  numberField('extraction.temperature', 0, 2),
+  integerField('extraction.maxInputTokens', 100, 1000000),
+  integerField('extraction.minNewMessages', 0, 100),
+  integerField('extraction.debounceMs', 0, 600000),
+  integerField('extraction.maxCandidates', 1, 50),
   booleanField('injection.enabled'),
   integerField('injection.l1MaxItems', 0, 1000),
   integerField('injection.l1MaxTokens', 0, 100000),
@@ -1228,10 +1322,12 @@ export class MemoryRemote extends TypertRemoteService {
   /**
    * Public settings summary.
    *
-   * Secrets never enter this view: provider URLs, key references and raw key
-   * material are omitted; only enabled flags, protocol and model names are
-   * exposed. Persisted overrides from the settings page are projected here so
-   * the page can round-trip its saved values before the next plugin reload.
+   * Secrets never enter this view: raw key material is omitted and only the
+   * credential *reference* name is exposed. Provider endpoints and model
+   * routing are configuration values the settings page edits, so they are
+   * returned as-is. Persisted overrides from the settings page are projected
+   * here so the page can round-trip its saved values before the next plugin
+   * reload.
    *
    * @param signal Caller cancellation.
    * @returns The public summary.
@@ -1263,18 +1359,31 @@ export class MemoryRemote extends TypertRemoteService {
         embedding: {
           enabled: booleanOf(read, 'embedding.enabled'),
           protocol: textOf(read, 'embedding.protocol'),
+          baseURL: textOf(read, 'embedding.baseURL'),
           model: textOf(read, 'embedding.model'),
           dimensions: numberOf(read, 'embedding.dimensions'),
+          timeoutMs: numberOf(read, 'embedding.timeoutMs'),
+          apiKeyRef: textOf(read, 'embedding.apiKeyRef'),
         },
         rerank: {
           enabled: booleanOf(read, 'rerank.enabled'),
           protocol: textOf(read, 'rerank.protocol'),
+          baseURL: textOf(read, 'rerank.baseURL'),
           model: textOf(read, 'rerank.model'),
           topN: numberOf(read, 'rerank.topN'),
+          timeoutMs: numberOf(read, 'rerank.timeoutMs'),
+          blendWeight: numberOf(read, 'rerank.blendWeight'),
+          apiKeyRef: textOf(read, 'rerank.apiKeyRef'),
         },
         extraction: {
           enabled: booleanOf(read, 'extraction.enabled'),
+          provider: textOf(read, 'extraction.provider'),
           model: textOf(read, 'extraction.model'),
+          temperature: numberOf(read, 'extraction.temperature'),
+          maxInputTokens: numberOf(read, 'extraction.maxInputTokens'),
+          minNewMessages: numberOf(read, 'extraction.minNewMessages'),
+          debounceMs: numberOf(read, 'extraction.debounceMs'),
+          maxCandidates: numberOf(read, 'extraction.maxCandidates'),
         },
       },
       injection: {

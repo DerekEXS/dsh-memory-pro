@@ -282,9 +282,21 @@ These dotted paths can be persisted from **Settings → Memory** and apply after
 - `retrieval.topK`, `retrieval.candidateLimit`, `retrieval.decayHalfLifeDays`
 - `project.enabled`, `project.refreshMinutes`
 - `dream.enabled`, `dream.idleMinutes`, `dream.dailyAt`
+- `embedding.enabled`, `embedding.protocol`, `embedding.baseURL`, `embedding.model`,
+  `embedding.dimensions`, `embedding.timeoutMs`, `embedding.apiKeyRef`
+- `rerank.enabled`, `rerank.protocol`, `rerank.baseURL`, `rerank.model`, `rerank.topN`,
+  `rerank.timeoutMs`, `rerank.blendWeight`, `rerank.apiKeyRef`
+- `extraction.enabled`, `extraction.provider`, `extraction.model`, `extraction.temperature`,
+  `extraction.maxInputTokens`, `extraction.minNewMessages`, `extraction.debounceMs`,
+  `extraction.maxCandidates`
 
-Any other field is read-only in the UI and must be changed in the plugin configuration row. Provider
-URLs, key references and secrets are never displayed or persisted by the settings page.
+The three model sections also have a **Save API key** row: the key is written to the DSH credential
+store under the configured `apiKeyRef` (or the row's default reference), and the page shows only the
+reference name. It never reads a stored value back.
+
+Any other field is read-only in the UI and must be changed in the plugin configuration row. The
+credential values themselves are never displayed or persisted by the settings page; provider
+endpoints, models and key *references* are configuration and can be edited there.
 
 ## Credentials and environment
 

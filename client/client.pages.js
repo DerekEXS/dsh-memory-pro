@@ -262,6 +262,11 @@ window.__ModuleLoader__.load({
             marginBottom: -1,
             border: 'none',
             borderBottom: '2px solid transparent',
+            // The reset is explicit: React's inline-style diffing can leave a cleared
+            // longhand behind a shorthand, so every tab always declares the color and
+            // `tabActive` is the only thing that switches it. Exactly one tab is
+            // underlined at a time.
+            borderBottomColor: 'transparent',
             background: 'transparent',
             color: 'var(--dsw-alias-label-secondary)',
             fontFamily: 'inherit',
@@ -925,8 +930,10 @@ window.__ModuleLoader__.load({
          *
          * Reads `getSettings()` from the `memory` Remote namespace, shows the public
          * summary (models, injection, retrieval, dream, project and vault state) and
-         * edits the whitelisted subset through `setSettings()`. Immutable fields are
-         * displayed read-only because they belong to the Loader config row.
+         * edits the whitelisted subset through `setSettings()`. The three model
+         * sections also store a provider key in the DSH credential store; the key value
+         * is sent once and never read back or echoed. Immutable fields are displayed
+         * read-only because they belong to the Loader config row.
          *
          * The page is a page module wrapped into the package-local `client.pages.js`
          * chunk by `client/build-pages.mjs`; see `client/pages/shared.js` for the loader
@@ -944,14 +951,207 @@ window.__ModuleLoader__.load({
           Field,
           TextInput,
           NumberInput,
+          Select,
           Checkbox,
           Badge,
           Section,
-          KeyValues,
         } = require('./shared.js')
 
+        /**
+         * Default credential references of the key rows.
+         *
+         * The DSH credential namespace validates references against its own grammar
+         * (`[A-Za-z_][A-Za-z0-9_]*`), so the fallback looks like an environment
+         * variable; a path-like name would be rejected by the Host. The row uses the
+         * configured `apiKeyRef` whenever it is non-empty, because that is the name the
+         * Host resolves on the next plugin load.
+         */
+        const DEFAULT_EMBEDDING_KEY_REF = 'MEMORY_EMBEDDING_API_KEY'
+        const DEFAULT_RERANK_KEY_REF = 'MEMORY_RERANK_API_KEY'
+
+        /**
+         * Point model fields at the `models` container of the `getSettings` view.
+         *
+         * The draft is keyed by the *config* path (`embedding.model`) because that is
+         * what `setSettings` accepts, while the view groups model routing under
+         * `models.embedding.model`. Without the extra view path every model draft would
+         * start as `undefined` and the form would render empty.
+         */
+        function modelViewFields(fields) {
+          return fields.map((field) => Object.assign({}, field, { viewPath: `models.${field.path}` }))
+        }
+
+        /** Editable model sections: provider routing, endpoint, credential and tuning. */
+        const MODEL_SECTIONS = [
+          {
+            id: 'embedding',
+            titleKey: 'embeddingModelTitle',
+            hintKey: 'embeddingModelHint',
+            apiKey: {
+              refPath: 'embedding.apiKeyRef',
+              defaultRef: DEFAULT_EMBEDDING_KEY_REF,
+              hintKey: 'embeddingKeyHint',
+            },
+            fields: modelViewFields([
+              { path: 'embedding.enabled', kind: 'boolean', labelKey: 'enabled' },
+              {
+                path: 'embedding.protocol',
+                kind: 'select',
+                labelKey: 'protocol',
+                options: [
+                  { value: 'openai-compatible', labelKey: 'protocolOpenaiCompatible' },
+                  { value: 'dashscope', labelKey: 'protocolDashscope' },
+                  { value: 'custom', labelKey: 'protocolCustom' },
+                ],
+              },
+              {
+                path: 'embedding.baseURL',
+                kind: 'text',
+                labelKey: 'baseURL',
+                placeholderKey: 'baseURLPlaceholder',
+              },
+              {
+                path: 'embedding.model',
+                kind: 'text',
+                labelKey: 'model',
+                placeholderKey: 'modelPlaceholder',
+              },
+              { path: 'embedding.dimensions', kind: 'number', labelKey: 'dimensions', min: 0, max: 8192 },
+              {
+                path: 'embedding.timeoutMs',
+                kind: 'number',
+                labelKey: 'timeoutMs',
+                min: 1000,
+                max: 120000,
+              },
+              {
+                path: 'embedding.apiKeyRef',
+                kind: 'text',
+                labelKey: 'apiKeyRef',
+                placeholderKey: 'apiKeyRefPlaceholder',
+              },
+            ]),
+          },
+          {
+            id: 'rerank',
+            titleKey: 'rerankModelTitle',
+            hintKey: 'rerankModelHint',
+            apiKey: {
+              refPath: 'rerank.apiKeyRef',
+              defaultRef: DEFAULT_RERANK_KEY_REF,
+              hintKey: 'rerankKeyHint',
+            },
+            fields: modelViewFields([
+              { path: 'rerank.enabled', kind: 'boolean', labelKey: 'enabled' },
+              {
+                path: 'rerank.protocol',
+                kind: 'select',
+                labelKey: 'protocol',
+                options: [
+                  { value: 'dashscope', labelKey: 'protocolDashscope' },
+                  { value: 'jina', labelKey: 'protocolJina' },
+                  { value: 'cohere', labelKey: 'protocolCohere' },
+                  { value: 'tei', labelKey: 'protocolTei' },
+                  { value: 'generic', labelKey: 'protocolGeneric' },
+                ],
+              },
+              {
+                path: 'rerank.baseURL',
+                kind: 'text',
+                labelKey: 'baseURL',
+                placeholderKey: 'baseURLPlaceholder',
+              },
+              {
+                path: 'rerank.model',
+                kind: 'text',
+                labelKey: 'model',
+                placeholderKey: 'modelPlaceholder',
+              },
+              { path: 'rerank.topN', kind: 'number', labelKey: 'rerankTopN', min: 1, max: 100 },
+              {
+                path: 'rerank.timeoutMs',
+                kind: 'number',
+                labelKey: 'timeoutMs',
+                min: 1000,
+                max: 120000,
+              },
+              {
+                path: 'rerank.blendWeight',
+                kind: 'number',
+                labelKey: 'blendWeight',
+                min: 0,
+                max: 1,
+                step: 0.01,
+              },
+              {
+                path: 'rerank.apiKeyRef',
+                kind: 'text',
+                labelKey: 'apiKeyRef',
+                placeholderKey: 'apiKeyRefPlaceholder',
+              },
+            ]),
+          },
+          {
+            id: 'extraction',
+            titleKey: 'extractionModelTitle',
+            hintKey: 'extractionModelHint',
+            noteKey: 'extractionNoKeyNote',
+            fields: modelViewFields([
+              { path: 'extraction.enabled', kind: 'boolean', labelKey: 'enabled' },
+              {
+                path: 'extraction.provider',
+                kind: 'text',
+                labelKey: 'provider',
+                placeholderKey: 'providerPlaceholder',
+              },
+              {
+                path: 'extraction.model',
+                kind: 'text',
+                labelKey: 'model',
+                placeholderKey: 'extractionModelPlaceholder',
+              },
+              {
+                path: 'extraction.temperature',
+                kind: 'number',
+                labelKey: 'temperature',
+                min: 0,
+                max: 2,
+                step: 0.1,
+              },
+              {
+                path: 'extraction.maxInputTokens',
+                kind: 'number',
+                labelKey: 'maxInputTokens',
+                min: 100,
+                max: 1000000,
+              },
+              {
+                path: 'extraction.minNewMessages',
+                kind: 'number',
+                labelKey: 'minNewMessages',
+                min: 0,
+                max: 100,
+              },
+              {
+                path: 'extraction.debounceMs',
+                kind: 'number',
+                labelKey: 'debounceMs',
+                min: 0,
+                max: 600000,
+              },
+              {
+                path: 'extraction.maxCandidates',
+                kind: 'number',
+                labelKey: 'maxCandidates',
+                min: 1,
+                max: 50,
+              },
+            ]),
+          },
+        ]
+
         /** Mutable section descriptors: field path, control kind and locale key. */
-        const MUTABLE_SECTIONS = [
+        const MUTABLE_SECTIONS = MODEL_SECTIONS.concat([
           {
             id: 'injection',
             titleKey: 'injectionTitle',
@@ -991,7 +1191,7 @@ window.__ModuleLoader__.load({
               { path: 'dream.dailyAt', kind: 'clock', labelKey: 'dailyAt' },
             ],
           },
-        ]
+        ])
 
         /** Every mutable field flattened, for labels and the initial draft. */
         const MUTABLE_FIELDS = MUTABLE_SECTIONS.reduce(
@@ -1002,10 +1202,17 @@ window.__ModuleLoader__.load({
         /** Mutable field path → locale key. */
         const LABEL_BY_PATH = new Map(MUTABLE_FIELDS.map((field) => [field.path, field.labelKey]))
 
-        /** The editable draft of one settings snapshot. */
+        /**
+         * The editable draft of one settings snapshot.
+         *
+         * Keys are config paths (`setSettings` speaks those); model fields read their
+         * value from the `models.*` container of the view through `viewPath`.
+         */
         function draftOf(settings) {
           const draft = {}
-          for (const field of MUTABLE_FIELDS) draft[field.path] = valueAt(settings, field.path)
+          for (const field of MUTABLE_FIELDS) {
+            draft[field.path] = valueAt(settings, field.viewPath === undefined ? field.path : field.viewPath)
+          }
           return draft
         }
 
@@ -1025,6 +1232,172 @@ window.__ModuleLoader__.load({
           return key === undefined ? path : t(key)
         }
 
+        /**
+         * Store one API key in the DSH credential store.
+         *
+         * The value crosses the wire once and is never read back: the result only says
+         * whether the write happened, so the page cannot echo the key. A Remote
+         * rejection carries the Host's message (which never contains the value); an
+         * invalid reference is mapped to localized copy.
+         *
+         * @returns `{ ok: true }` or `{ ok: false, message }` with display copy.
+         */
+        async function saveCredential(remote, ref, key, t) {
+          const value = typeof key === 'string' ? key.trim() : ''
+          if (value === '') return { ok: false, message: t('apiKeyRequired') }
+          const credentials =
+            remote === undefined || remote === null ? undefined : remote.credentials
+          if (credentials === undefined || typeof credentials.set !== 'function') {
+            return { ok: false, message: t('apiKeyUnavailable') }
+          }
+          try {
+            const result = await credentials.set(ref, value)
+            if (result !== null && typeof result === 'object' && result.ok === false) {
+              const message =
+                result.error !== undefined && typeof result.error.message === 'string'
+                  ? result.error.message
+                  : t('apiKeyFailed')
+              return { ok: false, message }
+            }
+            return { ok: true }
+          } catch (error) {
+            if (error !== null && typeof error === 'object' && error.code === 'gateway/bad-request') {
+              return { ok: false, message: t('apiKeyRefInvalid') }
+            }
+            return {
+              ok: false,
+              message: error instanceof Error ? error.message : t('apiKeyFailed'),
+            }
+          }
+        }
+
+        /** One editable control of a mutable field. */
+        function FieldControl(props) {
+          const field = props.field
+          const value = props.value
+          const t = props.t
+          if (field.kind === 'boolean') {
+            return h(Checkbox, {
+              checked: value === true,
+              label: t(field.labelKey),
+              onChange: (next) => props.onChange(field.path, next),
+            })
+          }
+          if (field.kind === 'clock') {
+            return h(
+              Field,
+              { label: t(field.labelKey) },
+              h(TextInput, {
+                type: 'time',
+                value: typeof value === 'string' ? value : '',
+                onChange: (next) => props.onChange(field.path, next),
+              }),
+            )
+          }
+          if (field.kind === 'select') {
+            return h(
+              Field,
+              { label: t(field.labelKey) },
+              h(Select, {
+                value: typeof value === 'string' ? value : '',
+                options: (field.options || []).map((option) => ({
+                  value: option.value,
+                  label: t(option.labelKey),
+                })),
+                onChange: (next) => props.onChange(field.path, next),
+              }),
+            )
+          }
+          if (field.kind === 'text') {
+            return h(
+              Field,
+              { label: t(field.labelKey) },
+              h(TextInput, {
+                value: typeof value === 'string' ? value : '',
+                placeholder: field.placeholderKey === undefined ? undefined : t(field.placeholderKey),
+                onChange: (next) => props.onChange(field.path, next),
+              }),
+            )
+          }
+          return h(
+            Field,
+            { label: t(field.labelKey) },
+            h(NumberInput, {
+              value: typeof value === 'number' ? value : '',
+              min: field.min,
+              max: field.max,
+              step: field.step,
+              onChange: (next) => props.onChange(field.path, next),
+            }),
+          )
+        }
+
+        /**
+         * Per-provider "Save API key" row.
+         *
+         * The key is written to the DSH credential store under the reference the
+         * configuration names (or the default reference when that field is empty), and
+         * the field is filled with that reference so the next settings save persists
+         * it. Saved/failed feedback is inline and localized; the value is cleared on
+         * success and never rendered.
+         */
+        function ApiKeyRow(props) {
+          const t = props.t
+          const [key, setKey] = React.useState('')
+          const [saving, setSaving] = React.useState(false)
+          const [status, setStatus] = React.useState(null)
+          const configuredRef = typeof props.currentRef === 'string' ? props.currentRef.trim() : ''
+          const ref = configuredRef === '' ? props.defaultRef : configuredRef
+          const onSave = async () => {
+            if (saving) return
+            setSaving(true)
+            setStatus(null)
+            try {
+              const outcome = await saveCredential(props.remote, ref, key, t)
+              if (outcome.ok) {
+                setKey('')
+                setStatus({ tone: 'ok', message: t('apiKeySaved') })
+                if (ref !== configuredRef) props.onUseRef(ref)
+              } else {
+                setStatus({ tone: 'error', message: outcome.message })
+              }
+            } finally {
+              setSaving(false)
+            }
+          }
+          return h(
+            'div',
+            { style: styles.toolbar },
+            h('span', { style: styles.label }, `${t('apiKeyRefInUse')}: ${ref}`),
+            h('input', {
+              type: 'password',
+              style: styles.input,
+              value: key,
+              placeholder: t('apiKeyPlaceholder'),
+              autoComplete: 'off',
+              'aria-label': t('apiKey'),
+              onChange: (event) => setKey(event.target.value),
+            }),
+            h(Button, {
+              label: saving ? t('savingApiKey') : t('saveApiKey'),
+              disabled: saving,
+              onClick: onSave,
+            }),
+            status === null
+              ? null
+              : h(
+                  'span',
+                  {
+                    style: status.tone === 'ok' ? styles.notice : styles.warning,
+                    role: 'status',
+                    'aria-live': 'polite',
+                  },
+                  status.message,
+                ),
+            h('span', { style: styles.hint }, t(props.hintKey)),
+          )
+        }
+
         /** One mutable section with its controls. */
         function MutableSection(props) {
           const section = props.section
@@ -1035,93 +1408,29 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { style: styles.grid },
-              section.fields.map((field) => {
-                const value = draft[field.path]
-                const label = props.t(field.labelKey)
-                if (field.kind === 'boolean') {
-                  return h(Checkbox, {
-                    key: field.path,
-                    checked: value === true,
-                    label,
-                    onChange: (next) => props.onChange(field.path, next),
-                  })
-                }
-                if (field.kind === 'clock') {
-                  return h(
-                    Field,
-                    { key: field.path, label },
-                    h(TextInput, {
-                      type: 'time',
-                      value: typeof value === 'string' ? value : '',
-                      onChange: (next) => props.onChange(field.path, next),
-                    }),
-                  )
-                }
-                return h(
-                  Field,
-                  { key: field.path, label },
-                  h(NumberInput, {
-                    value: typeof value === 'number' ? value : '',
-                    min: field.min,
-                    max: field.max,
-                    onChange: (next) => props.onChange(field.path, next),
-                  }),
-                )
-              }),
-            ),
-          )
-        }
-
-        /** Read-only model routing summary. */
-        function ModelsSection(props) {
-          const settings = props.data
-          const t = props.t
-          const models = settings.models
-          return h(
-            Section,
-            { title: t('modelsTitle'), hint: t('modelsHint') },
-            h(
-              'div',
-              { style: styles.grid },
-              h(
-                'div',
-                null,
-                h('div', { style: styles.label }, t('embeddingTitle')),
-                h(KeyValues, {
-                  entries: [
-                    { key: 'enabled', label: t('enabled'), value: models.embedding.enabled ? t('yes') : t('no') },
-                    { key: 'protocol', label: t('protocol'), value: models.embedding.protocol },
-                    { key: 'model', label: t('model'), value: models.embedding.model || t('none') },
-                    { key: 'dimensions', label: t('dimensions'), value: String(models.embedding.dimensions) },
-                  ],
-                }),
-              ),
-              h(
-                'div',
-                null,
-                h('div', { style: styles.label }, t('rerankTitle')),
-                h(KeyValues, {
-                  entries: [
-                    { key: 'enabled', label: t('enabled'), value: models.rerank.enabled ? t('yes') : t('no') },
-                    { key: 'protocol', label: t('protocol'), value: models.rerank.protocol },
-                    { key: 'model', label: t('model'), value: models.rerank.model || t('none') },
-                    { key: 'topN', label: t('rerankTopN'), value: String(models.rerank.topN) },
-                  ],
-                }),
-              ),
-              h(
-                'div',
-                null,
-                h('div', { style: styles.label }, t('extractionTitle')),
-                h(KeyValues, {
-                  entries: [
-                    { key: 'enabled', label: t('enabled'), value: models.extraction.enabled ? t('yes') : t('no') },
-                    { key: 'model', label: t('model'), value: models.extraction.model || t('none') },
-                  ],
+              section.fields.map((field) =>
+                h(FieldControl, {
+                  key: field.path,
+                  t: props.t,
+                  field,
+                  value: draft[field.path],
+                  onChange: props.onChange,
                 }),
               ),
             ),
-            h('p', { style: styles.hint }, t('modelsSecretNote')),
+            section.apiKey === undefined
+              ? null
+              : h(ApiKeyRow, {
+                  t: props.t,
+                  remote: props.remote,
+                  currentRef: draft[section.apiKey.refPath],
+                  defaultRef: section.apiKey.defaultRef,
+                  hintKey: section.apiKey.hintKey,
+                  onUseRef: (next) => props.onChange(section.apiKey.refPath, next),
+                }),
+            section.noteKey === undefined
+              ? null
+              : h('p', { style: styles.hint }, props.t(section.noteKey)),
           )
         }
 
@@ -1221,8 +1530,7 @@ window.__ModuleLoader__.load({
             { style: styles.page },
             h('h1', { style: styles.pageTitle }, t('settingsTitle')),
             h('p', { style: styles.pageLead }, t('settingsIntro')),
-
-            h(ModelsSection, { t, data }),
+            h('p', { style: styles.hint }, t('modelsSecretNote')),
 
             MUTABLE_SECTIONS.map((section) =>
               h(MutableSection, {
@@ -1230,6 +1538,7 @@ window.__ModuleLoader__.load({
                 t,
                 section,
                 draft,
+                remote,
                 onChange,
               }),
             ),
@@ -1280,7 +1589,15 @@ window.__ModuleLoader__.load({
           )
         }
 
-        module.exports = { SettingsPage }
+        module.exports = {
+          SettingsPage,
+          MUTABLE_SECTIONS,
+          MODEL_SECTIONS,
+          DEFAULT_EMBEDDING_KEY_REF,
+          DEFAULT_RERANK_KEY_REF,
+          draftOf,
+          saveCredential,
+        }
       })(module, module.exports, localRequire)
       return module.exports
     })()
@@ -3433,11 +3750,52 @@ window.__ModuleLoader__.load({
         "memoriesTitle": "Memory browser",
         "settingsIntro": "Review how the memory plugin is configured. This page saves only the fields marked as editable; every other value comes from the plugin configuration row.",
         "modelsTitle": "Models",
-        "modelsHint": "Provider routing (read-only)",
-        "modelsSecretNote": "Credentials, key references and provider URLs are never displayed here.",
+        "modelsHint": "Provider routing",
+        "modelsSecretNote": "Credentials are never displayed: the key rows store a value in the DSH credential store and the configuration only keeps its reference.",
         "embeddingTitle": "Embedding",
         "rerankTitle": "Rerank",
         "extractionTitle": "Extraction",
+        "embeddingModelTitle": "Embedding model",
+        "embeddingModelHint": "Vector provider, endpoint and credential reference. Saved values apply after the plugin reloads.",
+        "rerankModelTitle": "Rerank model",
+        "rerankModelHint": "Rerank provider and score blending. Saved values apply after the plugin reloads.",
+        "extractionModelTitle": "Extraction model",
+        "extractionModelHint": "The DSH LLM route used to extract memories from the conversation. Saved values apply after the plugin reloads.",
+        "protocolOpenaiCompatible": "OpenAI compatible",
+        "protocolDashscope": "DashScope",
+        "protocolCustom": "Custom",
+        "protocolJina": "Jina",
+        "protocolCohere": "Cohere",
+        "protocolTei": "TEI",
+        "protocolGeneric": "Generic",
+        "baseURL": "Endpoint URL",
+        "baseURLPlaceholder": "https://host/v1 — leave empty to disable this provider",
+        "modelPlaceholder": "Provider model id",
+        "timeoutMs": "Timeout (ms)",
+        "blendWeight": "Rerank weight (0–1)",
+        "apiKeyRef": "API key reference",
+        "apiKeyRefPlaceholder": "Letters, digits and underscores (e.g. MEMORY_EMBEDDING_API_KEY)",
+        "apiKeyRefInUse": "Reference",
+        "apiKey": "API key",
+        "apiKeyPlaceholder": "Paste the key to store it",
+        "saveApiKey": "Save API key",
+        "savingApiKey": "Saving…",
+        "apiKeySaved": "API key saved to the DSH credential store.",
+        "apiKeyRequired": "Enter an API key first.",
+        "apiKeyUnavailable": "The DSH credential store is unavailable in this session.",
+        "apiKeyFailed": "The API key could not be saved.",
+        "apiKeyRefInvalid": "The key reference must use letters, digits and underscores only.",
+        "embeddingKeyHint": "The key itself is never shown here; the plugin configuration stores only this reference.",
+        "rerankKeyHint": "The key itself is never shown here; the plugin configuration stores only this reference.",
+        "provider": "Provider",
+        "providerPlaceholder": "Empty uses the DSH default model routing",
+        "extractionModelPlaceholder": "session follows the conversation model",
+        "extractionNoKeyNote": "Extraction runs through the DSH LLM service, so it needs no separate API key; choose the provider and model above.",
+        "temperature": "Temperature (0–2)",
+        "maxInputTokens": "Max input tokens",
+        "minNewMessages": "Minimum new messages",
+        "debounceMs": "Quiet period (ms)",
+        "maxCandidates": "Max candidates",
         "enabled": "Enabled",
         "protocol": "Protocol",
         "model": "Model",
@@ -3753,11 +4111,52 @@ window.__ModuleLoader__.load({
         "memoriesTitle": "记忆浏览",
         "settingsIntro": "查看记忆插件的配置。本页只保存标记为可编辑的字段，其余值来自插件配置项。",
         "modelsTitle": "模型",
-        "modelsHint": "提供方路由（只读）",
-        "modelsSecretNote": "这里不会显示凭据、密钥引用或提供方地址。",
+        "modelsHint": "提供方路由",
+        "modelsSecretNote": "凭据本身永远不会显示：密钥行只把值写入 DSH 凭据库，配置中只保存引用名。",
         "embeddingTitle": "向量嵌入",
         "rerankTitle": "重排序",
         "extractionTitle": "记忆抽取",
+        "embeddingModelTitle": "向量嵌入模型",
+        "embeddingModelHint": "向量提供方、端点与凭据引用。保存的值在插件重载后生效。",
+        "rerankModelTitle": "重排序模型",
+        "rerankModelHint": "重排序提供方与分数融合权重。保存的值在插件重载后生效。",
+        "extractionModelTitle": "记忆抽取模型",
+        "extractionModelHint": "从对话中抽取记忆所用的 DSH LLM 路由。保存的值在插件重载后生效。",
+        "protocolOpenaiCompatible": "OpenAI 兼容",
+        "protocolDashscope": "DashScope（百炼）",
+        "protocolCustom": "自定义",
+        "protocolJina": "Jina",
+        "protocolCohere": "Cohere",
+        "protocolTei": "TEI",
+        "protocolGeneric": "通用",
+        "baseURL": "端点地址",
+        "baseURLPlaceholder": "https://host/v1 —— 留空即停用该提供方",
+        "modelPlaceholder": "提供方模型 id",
+        "timeoutMs": "超时（毫秒）",
+        "blendWeight": "重排权重（0–1）",
+        "apiKeyRef": "API key 引用名",
+        "apiKeyRefPlaceholder": "只能使用字母、数字与下划线（如 MEMORY_EMBEDDING_API_KEY）",
+        "apiKeyRefInUse": "引用名",
+        "apiKey": "API 密钥",
+        "apiKeyPlaceholder": "粘贴密钥后保存",
+        "saveApiKey": "保存 API 密钥",
+        "savingApiKey": "保存中…",
+        "apiKeySaved": "API 密钥已保存到 DSH 凭据库。",
+        "apiKeyRequired": "请先输入 API 密钥。",
+        "apiKeyUnavailable": "当前会话无法访问 DSH 凭据库。",
+        "apiKeyFailed": "API 密钥保存失败。",
+        "apiKeyRefInvalid": "引用名只能包含字母、数字与下划线。",
+        "embeddingKeyHint": "这里永远不显示密钥本身；插件配置中只保存这个引用名。",
+        "rerankKeyHint": "这里永远不显示密钥本身；插件配置中只保存这个引用名。",
+        "provider": "提供方",
+        "providerPlaceholder": "留空则使用 DSH 默认模型路由",
+        "extractionModelPlaceholder": "session 表示跟随当前会话模型",
+        "extractionNoKeyNote": "记忆抽取走 DSH LLM 服务，不需要单独的 API 密钥；在上方选择提供方与模型即可。",
+        "temperature": "温度（0–2）",
+        "maxInputTokens": "最大输入 token",
+        "minNewMessages": "最少新消息数",
+        "debounceMs": "静默等待（毫秒）",
+        "maxCandidates": "最多候选数",
         "enabled": "启用",
         "protocol": "协议",
         "model": "模型",

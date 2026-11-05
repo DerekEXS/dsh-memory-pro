@@ -263,14 +263,22 @@ test('getSettings returns a public summary without any secret material', async (
     assert.equal(settings.injection.enabled, true)
     assert.equal(typeof settings.retrieval.topK, 'number')
     assert.equal(typeof settings.models.embedding.model, 'string')
+    // The model configuration page edits the endpoint, the model and the
+    // credential *reference*; those are configuration names, not secrets.
+    assert.equal(settings.models.embedding.baseURL, '')
+    assert.equal(settings.models.embedding.apiKeyRef, 'bailian')
+    assert.equal(settings.models.embedding.timeoutMs, 20000)
+    assert.equal(settings.models.rerank.blendWeight, 0.6)
+    assert.equal(settings.models.extraction.temperature, 0)
+    assert.equal(settings.models.extraction.maxCandidates, 5)
     assert.equal(settings.vault.enabled, true)
     assert.equal(settings.vault.unlocked, false)
 
     const json = JSON.stringify(settings)
     assert.equal(json.includes('sk-test-secret-do-not-leak'), false)
-    assert.equal(json.includes('apiKey'), false)
+    // The credential value and its environment-variable name never appear; the
+    // reference name the user configured is configuration, not a secret.
     assert.equal(json.includes('BAILIAN'), false)
-    assert.equal(json.includes('baseURL'), false)
     assert.equal(json.includes('baseUrl'), false)
   } finally {
     if (previous === undefined) delete process.env.BAILIAN
@@ -319,6 +327,29 @@ test('setSettings applies whitelisted fields, rejects immutable ones and persist
 test('every settings field setSettings accepts is applied by applySettingsOverrides', () => {
   const config = Config({})
   const samples: SettingsOverrides = {
+    'embedding.enabled': false,
+    'embedding.protocol': 'dashscope',
+    'embedding.baseURL': 'https://embedding.example.test/v1',
+    'embedding.model': 'text-embedding-v3',
+    'embedding.dimensions': 768,
+    'embedding.timeoutMs': 9000,
+    'embedding.apiKeyRef': 'MEMORY_EMBEDDING_API_KEY',
+    'rerank.enabled': false,
+    'rerank.protocol': 'jina',
+    'rerank.baseURL': 'https://rerank.example.test/v1',
+    'rerank.model': 'bge-reranker-v2',
+    'rerank.topN': 10,
+    'rerank.timeoutMs': 4000,
+    'rerank.blendWeight': 0.5,
+    'rerank.apiKeyRef': 'MEMORY_RERANK_API_KEY',
+    'extraction.enabled': false,
+    'extraction.provider': 'deepseek',
+    'extraction.model': 'deepseek-flash',
+    'extraction.temperature': 0.2,
+    'extraction.maxInputTokens': 8000,
+    'extraction.minNewMessages': 1,
+    'extraction.debounceMs': 1500,
+    'extraction.maxCandidates': 3,
     'injection.enabled': false,
     'injection.l1MaxItems': 4,
     'injection.l1MaxTokens': 400,
@@ -331,6 +362,11 @@ test('every settings field setSettings accepts is applied by applySettingsOverri
     'dream.idleMinutes': 0,
     'dream.dailyAt': '05:30',
   }
+  assert.equal(
+    MUTABLE_SETTINGS_PATHS.length,
+    34,
+    'the model configuration page adds 23 editable model fields to the original 11',
+  )
   assert.deepEqual(
     Object.keys(samples).sort(),
     [...MUTABLE_SETTINGS_PATHS].sort(),
@@ -352,6 +388,58 @@ test('every settings field setSettings accepts is applied by applySettingsOverri
   // Everything else keeps the Loader value.
   assert.equal(effective.config.injection.includeProjectIndex, true)
   assert.equal(effective.config.retrieval.minVectorSimilarity, 0.2)
+  assert.equal(effective.config.embedding.batchSize, 16)
+})
+
+test('model settings reject unknown protocols, malformed numbers and out-of-range values', async () => {
+  const fixture = makeFixture()
+  try {
+    const result = await fixture.remote.setSettings({
+      'embedding.protocol': 'anthropic',
+      'embedding.dimensions': 8193,
+      'embedding.timeoutMs': 200,
+      'embedding.model': 'text-embedding-v3',
+      'rerank.protocol': 'jina',
+      'rerank.topN': 0,
+      'rerank.blendWeight': 1.5,
+      'extraction.temperature': 3,
+      'extraction.maxCandidates': 0,
+      'extraction.debounceMs': 'later',
+    })
+    assert.deepEqual(result.applied.sort(), [
+      'embedding.model',
+      'rerank.protocol',
+    ])
+    assert.deepEqual(result.rejected.sort(), [
+      'embedding.dimensions',
+      'embedding.protocol',
+      'embedding.timeoutMs',
+      'extraction.debounceMs',
+      'extraction.maxCandidates',
+      'extraction.temperature',
+      'rerank.blendWeight',
+      'rerank.topN',
+    ])
+
+    // The accepted values survived the whole-config re-validation.
+    const settings = await fixture.remote.getSettings()
+    assert.equal(settings.models.embedding.model, 'text-embedding-v3')
+    assert.equal(settings.models.rerank.protocol, 'jina')
+    assert.equal(settings.models.embedding.protocol, 'openai-compatible')
+    assert.equal(settings.models.rerank.blendWeight, 0.6)
+
+    // A hand-edited override document with an invalid value is ignored, not fatal.
+    const manual: SettingsOverrides = {
+      'embedding.protocol': 'anthropic',
+      'extraction.temperature': 9,
+      'embedding.timeoutMs': 30000,
+    }
+    const effective = applySettingsOverrides(Config({}), manual)
+    assert.deepEqual(effective.applied, ['embedding.timeoutMs'])
+    assert.deepEqual(effective.ignored.sort(), ['embedding.protocol', 'extraction.temperature'])
+  } finally {
+    fixture.db.close()
+  }
 })
 
 test('setSettings rejects invalid values without writing them', async () => {
@@ -730,6 +818,19 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   const settingsSource = readFileSync(join(root, 'client', 'pages', 'settings.js'), 'utf8')
   assert.equal(settingsSource.includes('saveResult.note'), false)
   assert.ok(settingsSource.includes("t('saveNote')"))
+  // The model configuration UI stores provider keys through the credentials
+  // remote, masks the input and never echoes the value back.
+  assert.ok(settingsSource.includes("type: 'password'"), 'the API key input is masked')
+  assert.ok(settingsSource.includes('saveCredential'), 'the key row uses the credentials remote')
+  for (const marker of [
+    'embeddingModelTitle',
+    'rerankModelTitle',
+    'extractionModelTitle',
+    'protocolOpenaiCompatible',
+    'extractionNoKeyNote',
+  ]) {
+    assert.ok(settingsSource.includes(marker), `settings.js renders ${marker}`)
+  }
 
   // T17 surfaces: the tier board calls its four Remote methods, the vault page
   // never reads a secret/ciphertext field from a response and masks its input,
@@ -757,9 +858,13 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   assert.ok(dreamSource.includes('healthView.alerts'), 'the dream page renders health alerts')
   assert.ok(dreamSource.includes('healthView.recentHits'), 'the dream page renders recent hits')
   const entrySource = readFileSync(join(root, 'client', 'index.js'), 'utf8')
-  for (const marker of ['Tabs', 'TiersPage', 'VaultPage', 'DreamPage', 'tierBoard', 'vaultUnlock', 'dreamHistory', 'health']) {
+  for (const marker of ['Tabs', 'TiersPage', 'VaultPage', 'DreamPage', 'tierBoard', 'vaultUnlock', 'dreamHistory', 'health', 'remote.credentials', 'remoteNamespace']) {
     assert.ok(entrySource.includes(marker), `client/index.js wires ${marker}`)
   }
+  // The pages receive a plain Remote view; handing them `ctx.remote` made every
+  // render throw "cannot get property remote.memory without inject" because the
+  // plugin mounts that namespace itself.
+  assert.equal(entrySource.includes('remote: ctx.remote'), false)
 
   // The generated chunk must stay in sync with the authored pages and locale JSON.
   execFileSync(process.execPath, [join(root, 'client', 'build-pages.mjs'), '--check'], {
@@ -1057,7 +1162,7 @@ test('client entry mounts the memory contribution and registers its UI surfaces'
       inject: string[]
       apply(ctx: unknown): Promise<void>
     }
-    assert.deepEqual(plugin.inject, ['slots', 'locale', 'remote'])
+    assert.deepEqual(plugin.inject, ['slots', 'locale', 'remote', 'remote.credentials'])
 
     // Run the real Client Remote stack: the installed Typert registry and API
     // Gateway browser bundles, one stub carrier connection, and stub slot/locale
@@ -1089,6 +1194,16 @@ test('client entry mounts the memory contribution and registers its UI surfaces'
     }
     const ctx = new Context()
     ctx.provide('connection', connection)
+    // The host-provided credentials namespace the model sections save keys
+    // through. It exists at load, so the client plugin may inject it statically.
+    const credentialCalls: Array<{ ref: string; value: string }> = []
+    const credentials = {
+      async set(ref: string, value: string): Promise<undefined> {
+        credentialCalls.push({ ref, value })
+        return undefined
+      },
+    }
+    ctx.provide('remote.credentials', credentials)
     ctx.provide('slots', {
       inject(_name: string, callback: () => unknown) {
         return callback()
@@ -1143,6 +1258,24 @@ test('client entry mounts the memory contribution and registers its UI surfaces'
     assert.equal(settings.options.locale, 'memory')
     assert.equal((settings.options.label as () => string)(), 'settingsTitle')
     assert.equal(settings.component, pages.settings.SettingsPage)
+
+    // Regression guard for the live "cannot get property remote.memory without
+    // inject" failure: the injected face hands the page a plain view whose
+    // `memory` member resolves to the mounted namespace. Serving `ctx.remote`
+    // directly made every page render throw, because this plugin mounts
+    // `remote.memory` itself and therefore cannot declare it in `inject`.
+    const face = (settings.options.inject as () => {
+      t(key: string): string
+      remote: {
+        memory?: Record<string, (...args: unknown[]) => Promise<unknown>>
+        credentials?: unknown
+      }
+      ready: Promise<void>
+    })()
+    await face.ready
+    assert.equal(typeof face.remote.memory?.getSettings, 'function')
+    assert.equal(typeof face.remote.memory?.setSettings, 'function')
+    assert.equal(face.remote.credentials, credentials)
     const panel = byName.get('main')!
     assert.equal(panel.options.key, 'memory')
     // The main panel is the tab shell; the individual pages are asserted above.
@@ -2689,6 +2822,7 @@ test('apply drives the real passphrase keyguard and auto-capture shares its sess
 /** Load the generated page chunk with a recording `createElement`. */
 async function loadPagesWithRecorder(): Promise<{
   shared: Record<string, any>
+  settings: Record<string, any>
   tiers: Record<string, any>
   vault: Record<string, any>
   dream: Record<string, any>
@@ -2752,6 +2886,13 @@ test('shared tabs expose the tablist contract and keyboard navigation', async ()
   assert.equal(active.props.tabIndex, 0)
   assert.equal(buttons[0]!.props.tabIndex, -1)
   assert.equal(active.children[0], 'tabTiers')
+  // Exactly one tab carries the indicator: the base style always sets an
+  // explicit color, and the active style is the only one that changes it.
+  assert.equal(active.props.style.borderBottomColor, 'var(--dsw-alias-label-primary)')
+  for (const inactive of [buttons[0]!, buttons[2]!, buttons[3]!]) {
+    assert.equal(inactive.props.style.borderBottomColor, 'transparent')
+    assert.equal(inactive.props.style.fontWeight, undefined)
+  }
 
   const press = (key: string): void => {
     bar.props.onKeyDown({ key, preventDefault: () => (prevented += 1) })
@@ -2767,6 +2908,155 @@ test('shared tabs expose the tablist contract and keyboard navigation', async ()
 
   buttons[3]!.props.onClick()
   assert.deepEqual(changed, ['vault', 'memories', 'memories', 'dream', 'dream'])
+})
+
+test('callRemote reports the localized unavailable state when the namespace never mounts', async () => {
+  const pages = await loadPagesWithRecorder()
+  const t = (key: string): string => key
+  await assert.rejects(
+    () => pages.shared.callRemote({ memory: undefined }, Promise.resolve(), 'getSettings', [], t),
+    (error: unknown) =>
+      error instanceof Error &&
+      (error as Error & { code?: string }).code === 'memory/remote-unavailable' &&
+      error.message === 'remoteUnavailable',
+  )
+})
+
+test('the model configuration sections cover every editable model setting', async () => {
+  const pages = await loadPagesWithRecorder()
+  const sections = pages.settings.MUTABLE_SECTIONS as Array<{
+    id: string
+    apiKey?: { refPath: string; defaultRef: string }
+    fields: Array<{ path: string; kind: string; viewPath?: string }>
+  }>
+  assert.deepEqual(
+    sections.map((section) => section.id),
+    ['embedding', 'rerank', 'extraction', 'injection', 'retrieval', 'project', 'dream'],
+  )
+  // The draft is keyed by config paths, but the model fields live under the
+  // `models` container of the settings view.
+  for (const section of sections.slice(0, 3)) {
+    for (const field of section.fields) {
+      assert.equal(field.viewPath, `models.${field.path}`, `the view path of ${field.path}`)
+    }
+  }
+  for (const section of sections.slice(3)) {
+    assert.equal(
+      section.fields.every((field) => field.viewPath === undefined),
+      true,
+      `${section.id} fields keep their top-level view path`,
+    )
+  }
+  const paths = sections.flatMap((section) => section.fields.map((field) => field.path)).sort()
+  assert.deepEqual(paths, [...MUTABLE_SETTINGS_PATHS].sort())
+  // The key rows point at the config field that names the reference, and their
+  // fallback names satisfy the DSH credential reference grammar.
+  const embedding = sections.find((section) => section.id === 'embedding')!
+  const rerank = sections.find((section) => section.id === 'rerank')!
+  assert.equal(embedding.apiKey?.refPath, 'embedding.apiKeyRef')
+  assert.equal(rerank.apiKey?.refPath, 'rerank.apiKeyRef')
+  for (const ref of [embedding.apiKey?.defaultRef, rerank.apiKey?.defaultRef]) {
+    assert.match(String(ref), /^[A-Za-z_][A-Za-z0-9_]*$/)
+  }
+  const kinds = new Set(sections.flatMap((section) => section.fields.map((field) => field.kind)))
+  for (const kind of ['boolean', 'select', 'text', 'number', 'clock']) {
+    assert.equal(kinds.has(kind), true, `the ${kind} control is used`)
+  }
+})
+
+test('the settings page draft round-trips the real Host settings view', async () => {
+  const fixture = makeFixture()
+  try {
+    const before = await fixture.remote.getSettings()
+    const pages = await loadPagesWithRecorder()
+    const draft = pages.settings.draftOf(
+      before as unknown as Record<string, unknown>,
+    ) as Record<string, unknown>
+    // Every editable field is read out of the view: model fields come from the
+    // `models` container, so a missing mapping would leave the form blank.
+    for (const path of MUTABLE_SETTINGS_PATHS) {
+      assert.notEqual(draft[path], undefined, `the draft carries ${path}`)
+    }
+    assert.deepEqual(Object.keys(draft).sort(), [...MUTABLE_SETTINGS_PATHS].sort())
+
+    // Change one field per model section and save the complete draft exactly as
+    // the page's Save button does; every unchanged field must round-trip too.
+    draft['embedding.model'] = 'embedded-model'
+    draft['rerank.topN'] = 7
+    draft['extraction.temperature'] = 0.4
+    const result = await fixture.remote.setSettings(draft)
+    assert.deepEqual(result.rejected, [])
+    assert.deepEqual(result.applied.sort(), [...MUTABLE_SETTINGS_PATHS].sort())
+
+    const after = await fixture.remote.getSettings()
+    assert.equal(after.models.embedding.model, 'embedded-model')
+    assert.equal(after.models.embedding.protocol, before.models.embedding.protocol)
+    assert.equal(after.models.embedding.dimensions, before.models.embedding.dimensions)
+    assert.equal(after.models.rerank.topN, 7)
+    assert.equal(after.models.rerank.blendWeight, before.models.rerank.blendWeight)
+    assert.equal(after.models.extraction.temperature, 0.4)
+    assert.equal(after.models.extraction.model, before.models.extraction.model)
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('the key rows store a credential through the remote without echoing it', async () => {
+  const pages = await loadPagesWithRecorder()
+  const t = (key: string): string => key
+  const calls: Array<[string, string]> = []
+  const remote = {
+    credentials: {
+      async set(ref: string, value: string): Promise<undefined> {
+        calls.push([ref, value])
+        return undefined
+      },
+    },
+  }
+  assert.deepEqual(await pages.settings.saveCredential(remote, 'MEMORY_EMBEDDING_API_KEY', '  sk-live  ', t), {
+    ok: true,
+  })
+  assert.deepEqual(calls, [['MEMORY_EMBEDDING_API_KEY', 'sk-live']])
+
+  // An empty key never reaches the Host.
+  assert.deepEqual(await pages.settings.saveCredential(remote, 'REF', '   ', t), {
+    ok: false,
+    message: 'apiKeyRequired',
+  })
+  assert.equal(calls.length, 1)
+
+  // A host without the credentials namespace reports localized copy.
+  assert.deepEqual(await pages.settings.saveCredential({}, 'REF', 'sk', t), {
+    ok: false,
+    message: 'apiKeyUnavailable',
+  })
+
+  // The host rejection message is shown verbatim; an invalid reference is mapped.
+  assert.deepEqual(
+    await pages.settings.saveCredential(
+      { credentials: { set: async () => ({ ok: false, error: { message: 'rejected by host' } }) } },
+      'REF',
+      'sk',
+      t,
+    ),
+    { ok: false, message: 'rejected by host' },
+  )
+  const invalidRef = Object.assign(new Error('bad'), { code: 'gateway/bad-request' })
+  assert.deepEqual(
+    await pages.settings.saveCredential(
+      {
+        credentials: {
+          set: async () => {
+            throw invalidRef
+          },
+        },
+      },
+      'REF',
+      'sk',
+      t,
+    ),
+    { ok: false, message: 'apiKeyRefInvalid' },
+  )
 })
 
 test('advanced pages expose localization and formatting helpers', async () => {

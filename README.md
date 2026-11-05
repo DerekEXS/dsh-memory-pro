@@ -152,12 +152,14 @@ the vault are available; embedding/rerank/extraction need a provider and a crede
 ```
 
 Credentials are **references**: `apiKeyRef` names an entry in the DSH credential store, and the
-plugin resolves it at request time. Provider URLs, key references and raw keys never appear in tool
-results, UI settings or logs. See [docs/en/configuration.md](docs/en/configuration.md) for every
-field, the provider examples and the credential model.
+plugin resolves it at request time. Raw keys never appear in tool results, UI settings or logs; the
+settings page edits endpoints, models and the *reference* names, and can write a key straight into
+the credential store. See [docs/en/configuration.md](docs/en/configuration.md) for every field, the
+provider examples and the credential model.
 
-The settings page may edit a small, explicitly whitelisted subset (injection budget, retrieval
-sizing, project refresh, dream schedule). Those overrides are persisted in the database and apply
+The settings page may edit a small, explicitly whitelisted subset: the three model routes
+(embedding, rerank and extraction, including the credential reference), injection budget, retrieval
+sizing, project refresh and dream schedule. Those overrides are persisted in the database and apply
 after the plugin reloads; every other value is read from the plugin configuration row.
 
 ---
@@ -195,7 +197,7 @@ after the plugin reloads; every other value is read from the plugin configuratio
 
 | Surface | Content |
 | --- | --- |
-| Settings → Memory | Read-only provider summary and vault state; editable injection, retrieval, project and dream settings. |
+| Settings → Memory | Editable embedding, rerank and extraction model routes (endpoint, model, credential reference, tuning) with per-provider "Save API key" rows, plus injection, retrieval, project and dream settings; vault state is shown read-only. |
 | Memory → Memories | Search and filter, paginate, open a memory, edit text/tags/importance, delete, restore archived rows. Viewing a memory is not counted as a hit. |
 | Memory → Tiers | L1/L2/L3 columns, manual promote/demote, pin/unpin, recent tier transitions, "run dream now". |
 | Memory → Vault | Create/unlock/lock the vault, list entry metadata, add/rotate/delete entries, edit host allowlists, read the vault audit log, and use the backup section to download a backup document or import one (optional passphrase). Secrets are never displayed. |

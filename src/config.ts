@@ -1,8 +1,10 @@
 import z from '@deepseek-ai/schemastery'
 import { DEFAULT_IGNORED_DIRECTORIES } from './project/scan.ts'
 
-const EMBEDDING_PROTOCOLS = ['openai-compatible', 'dashscope', 'custom'] as const
-const RERANK_PROTOCOLS = ['dashscope', 'jina', 'cohere', 'tei', 'generic'] as const
+/** Embedding protocols accepted by the adapter and the settings page. */
+export const EMBEDDING_PROTOCOLS = ['openai-compatible', 'dashscope', 'custom'] as const
+/** Rerank protocols accepted by the adapter and the settings page. */
+export const RERANK_PROTOCOLS = ['dashscope', 'jina', 'cohere', 'tei', 'generic'] as const
 const VAULT_KEY_PROTECTORS = ['auto', 'dpapi', 'passphrase'] as const
 
 /**

@@ -126,6 +126,53 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Resolve one mounted Remote namespace without declaring it in `inject`.
+     *
+     * Cordis guards `ctx.remote.<namespace>` unless the consuming context
+     * declares that namespace service. This plugin mounts `remote.memory`
+     * itself, so a static `remote.memory` dependency would wait for a service
+     * that only appears after `apply` runs (a deadlock). `ctx.get` reads the
+     * service store directly and returns `undefined` until the mount resolves.
+     *
+     * @param ctx Browser plugin context.
+     * @param name Service name, for example `remote.memory`.
+     * @returns The mounted namespace service, or `undefined`.
+     */
+    function remoteNamespace(ctx, name) {
+      if (typeof ctx.get !== 'function') return undefined
+      try {
+        return ctx.get(name)
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
+     * The plain Remote view handed to every page.
+     *
+     * Both members resolve lazily: a page reads `memory` after awaiting
+     * `ready`, so it observes the namespace mounted during startup, or
+     * `undefined` when the mount failed and the page shows its localized
+     * "unavailable" state. A lazy read also survives a namespace remount (for
+     * example a host plugin reload) instead of pinning a disposed service.
+     * `remote.credentials` is host-provided and declared in `inject`, so it is
+     * guaranteed to exist while this plugin is loaded; the store never returns
+     * a stored value.
+     *
+     * @param ctx Browser plugin context.
+     */
+    function remoteView(ctx) {
+      return {
+        get memory() {
+          return remoteNamespace(ctx, 'remote.memory')
+        },
+        get credentials() {
+          return remoteNamespace(ctx, 'remote.credentials')
+        },
+      }
+    }
+
+    /**
      * Mount the memory namespace once, unless a generated contribution already
      * provides it. Mount failures are reported to the console and leave the
      * pages with their localized "remote unavailable" message instead of
@@ -136,7 +183,8 @@ window.__ModuleLoader__.load({
     async function mountMemoryNamespace(ctx) {
       const remote = ctx.remote
       if (remote === undefined || remote === null) return
-      if (remote.memory !== undefined && typeof remote.memory.getSettings === 'function') return
+      const existing = remoteNamespace(ctx, 'remote.memory')
+      if (existing !== undefined && typeof existing.getSettings === 'function') return
       if (typeof remote.$mount !== 'function') return
       try {
         await remote.$mount(CONTRIBUTION)
@@ -230,8 +278,12 @@ window.__ModuleLoader__.load({
       // failed mount still leaves Settings → Memory reachable with an inline
       // error, and each page awaits `ready` before its first Remote call.
       const ready = mountMemoryNamespace(ctx)
+      // `remote.credentials` exists from startup (the settings controller
+      // mounts it), so the static inject below is safe; the memory namespace is
+      // resolved through `remoteView` because this plugin mounts it itself.
+      const remote = remoteView(ctx)
       /** Props injected into every page component. */
-      const face = () => ({ t, remote: ctx.remote, ready })
+      const face = () => ({ t, remote, ready })
 
       ctx.effect(
         () =>
@@ -286,7 +338,11 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'remote'],
+      // `remote.credentials` is host-provided (the settings controller mounts
+      // it before this plugin loads) and lets the model sections store a key
+      // without ever writing it into the plugin config. `remote.memory` is
+      // deliberately absent: this plugin mounts that namespace itself.
+      inject: ['slots', 'locale', 'remote', 'remote.credentials'],
       apply,
     }
   },

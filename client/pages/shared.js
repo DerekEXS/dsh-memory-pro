@@ -247,6 +247,11 @@ const styles = {
     marginBottom: -1,
     border: 'none',
     borderBottom: '2px solid transparent',
+    // The reset is explicit: React's inline-style diffing can leave a cleared
+    // longhand behind a shorthand, so every tab always declares the color and
+    // `tabActive` is the only thing that switches it. Exactly one tab is
+    // underlined at a time.
+    borderBottomColor: 'transparent',
     background: 'transparent',
     color: 'var(--dsw-alias-label-secondary)',
     fontFamily: 'inherit',

@@ -272,9 +272,19 @@ passphrase 在 Vault 页面输入，只用于解锁/导出/导入；永不写日
 - `retrieval.topK`、`retrieval.candidateLimit`、`retrieval.decayHalfLifeDays`
 - `project.enabled`、`project.refreshMinutes`
 - `dream.enabled`、`dream.idleMinutes`、`dream.dailyAt`
+- `embedding.enabled`、`embedding.protocol`、`embedding.baseURL`、`embedding.model`、
+  `embedding.dimensions`、`embedding.timeoutMs`、`embedding.apiKeyRef`
+- `rerank.enabled`、`rerank.protocol`、`rerank.baseURL`、`rerank.model`、`rerank.topN`、
+  `rerank.timeoutMs`、`rerank.blendWeight`、`rerank.apiKeyRef`
+- `extraction.enabled`、`extraction.provider`、`extraction.model`、`extraction.temperature`、
+  `extraction.maxInputTokens`、`extraction.minNewMessages`、`extraction.debounceMs`、
+  `extraction.maxCandidates`
 
-其余字段在 UI 中只读，必须修改插件配置行。provider URL、key 引用与 secret 永远不会被设置页显示或
-持久化。
+三个模型分区各有 **保存 API 密钥** 行：密钥写入 DSH credential store 中配置的 `apiKeyRef`
+（或该行的默认引用名），页面只显示引用名，从不读回已存的值。
+
+其余字段在 UI 中只读，必须修改插件配置行。凭据值本身永远不会被设置页显示或持久化；provider
+端点、模型与 key **引用名** 属于配置，可以在设置页编辑。
 
 ## 凭据与环境
 
