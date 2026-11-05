@@ -1708,7 +1708,11 @@ export function createVaultTools(
       parameters: VAULT_ADD_PARAMETERS,
       output: {
         schema: VAULT_ADD_OUTPUT,
-        render: (_args, value) => text(`Stored vault entry ${(value as { id: string }).id}`),
+        render: (_args, value) => {
+          const result = value as { ok?: boolean; id?: string }
+          if (result !== null && typeof result === 'object' && result.ok === false) return text(value)
+          return text(`Stored vault entry ${result.id}`)
+        },
       },
       async execute(args: unknown): Promise<unknown> {
         return guard(async (vault) => {
@@ -1788,7 +1792,11 @@ export function createVaultTools(
       parameters: VAULT_ID_PARAMETERS,
       output: {
         schema: VAULT_ROTATE_OUTPUT,
-        render: (_args, value) => text(`Rotated vault entry ${(value as { id: string }).id}`),
+        render: (_args, value) => {
+          const result = value as { ok?: boolean; id?: string }
+          if (result !== null && typeof result === 'object' && result.ok === false) return text(value)
+          return text(`Rotated vault entry ${result.id}`)
+        },
       },
       async execute(args: unknown): Promise<unknown> {
         return guard(async (vault) => {
@@ -1819,7 +1827,8 @@ export function createVaultTools(
       output: {
         schema: VAULT_DELETE_OUTPUT,
         render: (_args, value) => {
-          const result = value as { id: string; deleted: boolean }
+          const result = value as { ok?: boolean; id?: string; deleted?: boolean }
+          if (result !== null && typeof result === 'object' && result.ok === false) return text(value)
           return text(result.deleted ? `Deleted vault entry ${result.id}` : `Vault entry ${result.id} not found`)
         },
       },
@@ -1908,8 +1917,11 @@ export function createVaultTools(
       parameters: VAULT_EXPORT_PARAMETERS,
       output: {
         schema: VAULT_EXPORT_OUTPUT,
-        render: (_args, value) =>
-          text(`Exported ${(value as { entries: number }).entries} vault entries`),
+        render: (_args, value) => {
+          const result = value as { ok?: boolean; entries?: number }
+          if (result !== null && typeof result === 'object' && result.ok === false) return text(value)
+          return text(`Exported ${result.entries} vault entries`)
+        },
       },
       async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         return guard(async (vault) => {
@@ -1943,7 +1955,8 @@ export function createVaultTools(
       output: {
         schema: VAULT_IMPORT_OUTPUT,
         render: (_args, value) => {
-          const result = value as { imported: number; skipped: number }
+          const result = value as { ok?: boolean; imported?: number; skipped?: number }
+          if (result !== null && typeof result === 'object' && result.ok === false) return text(value)
           return text(`Imported ${result.imported} vault entries, skipped ${result.skipped}`)
         },
       },

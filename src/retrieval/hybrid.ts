@@ -30,6 +30,8 @@ export interface HybridFilter {
   projectKey?: string | null
   /** Allowed memory kinds; an empty or omitted list means every kind. */
   kind?: string | string[]
+  /** Kinds excluded from both pools (project pointers by default). */
+  excludeKind?: string | string[]
   /** Allowed memory tiers; an empty or omitted list means every tier. */
   tiers?: number[]
   /** Status to consider; defaults to `'active'`, `'all'` disables the check. */
@@ -60,6 +62,7 @@ export interface HybridDeps {
       scopes?: string[]
       projectKey?: string | null
       kind?: string | string[]
+      excludeKind?: string | string[]
       tiers?: number[]
       status?: 'active' | 'archived' | 'all'
       limit?: number
@@ -315,6 +318,7 @@ export function createHybridRetriever(deps: HybridDeps): {
         scopes: filter.scopes,
         projectKey: filter.projectKey,
         kind: filter.kind,
+        excludeKind: filter.excludeKind,
         tiers: filter.tiers,
         status: filter.status ?? 'active',
         limit: ftsLimit,

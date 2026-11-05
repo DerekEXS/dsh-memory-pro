@@ -677,3 +677,26 @@ test('the hit dedupe window follows tiers.hitDedupWindowMinutes', async () => {
     db.close()
   }
 })
+
+test('project_index rows are excluded from ordinary search unless the kind is requested', async () => {
+  const db = openDb(makeTempDir())
+  try {
+    const index = createBruteForceIndex({ signature: SIGNATURE })
+    const note = seedMemory(db, index, { l0: 'zebra launch note', vector: AXIS_X })
+    const pointer = seedMemory(db, index, {
+      l0: 'docs/zebra.md — zebra guide',
+      kind: 'project_index',
+      vector: AXIS_X,
+    })
+    const pipeline = makePipeline(db, index, { embedder: embedderFor(AXIS_X) })
+
+    const ordinary = await pipeline.search({ query: 'zebra' })
+    assert.deepEqual(ids(ordinary.items), [note], 'the project pointer is not a default result')
+
+    const explicit = await pipeline.search({ query: 'zebra', filter: { kind: 'project_index' } })
+    assert.deepEqual(ids(explicit.items), [pointer], 'an explicit kind filter still finds it')
+    assert.equal(getMemory(db, pointer)!.hitCount, 1)
+  } finally {
+    db.close()
+  }
+})

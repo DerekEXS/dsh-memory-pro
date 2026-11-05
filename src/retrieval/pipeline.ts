@@ -60,6 +60,7 @@ import { loadMemoriesByIds, recordHits } from '../store/hits.ts'
 import { searchFts } from '../store/fts.ts'
 import type { MemoryRow } from '../store/memories.ts'
 import { nowMs } from '../util/time.ts'
+import { PROJECT_INDEX_KIND } from '../constants.ts'
 import type { ColdIndexHealth, ColdVectorIndex } from './cold-index.ts'
 import { applyDecay } from './decay.ts'
 import {
@@ -500,6 +501,16 @@ function loadColdCandidates(
     conditions.push(`kind IN (${kinds.map(() => '?').join(', ')})`)
     parameters.push(...kinds)
   }
+  const excluded =
+    filter.excludeKind === undefined
+      ? undefined
+      : Array.isArray(filter.excludeKind)
+        ? filter.excludeKind
+        : [filter.excludeKind]
+  if (excluded !== undefined && excluded.length > 0) {
+    conditions.push(`kind NOT IN (${excluded.map(() => '?').join(', ')})`)
+    parameters.push(...excluded)
+  }
   // Archived rows are excluded by default, exactly like the FTS and vector
   // pools; `all` is the only value that disables the status condition.
   const status = filter.status ?? 'active'
@@ -738,6 +749,7 @@ export function createPipeline(
       scopes: filter.scopes,
       projectKey: filter.projectKey,
       kind: filter.kind,
+      excludeKind: filter.excludeKind,
       tiers: filter.tiers,
       status: filter.status ?? 'active',
       limit: candidateLimit,
@@ -905,6 +917,7 @@ export function createPipeline(
       scopes: input.filter?.scopes,
       projectKey: input.filter?.projectKey,
       kind: input.filter?.kind,
+      excludeKind: input.filter?.kind === undefined ? PROJECT_INDEX_KIND : undefined,
       tiers: [tier],
       status: input.filter?.status,
     }

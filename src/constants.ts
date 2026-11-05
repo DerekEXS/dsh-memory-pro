@@ -15,3 +15,12 @@
  * merge-extensible, so it is exported rather than inlined at the call sites.
  */
 export const MEMORY_CONTEXT_KIND = 'memory-context'
+
+/**
+ * `kind` of a project knowledge pointer row.
+ *
+ * Project index rows live in `memories` for FTS and the project block, but they
+ * are path pointers rather than memories: ordinary retrieval excludes them so a
+ * default search is not flooded by hundreds of file summaries.
+ */
+export const PROJECT_INDEX_KIND = 'project_index'

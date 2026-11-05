@@ -29,6 +29,8 @@ export interface VectorFilter {
   projectKey?: string | null
   /** Allowed memory kinds; an empty list means every kind. */
   kind?: string | string[]
+  /** Kinds excluded from the search; used to keep project pointers out. */
+  excludeKind?: string | string[]
   /** Allowed memory tiers; an empty or omitted list means every tier. */
   tiers?: number[]
   /** Status to consider; defaults to `'active'`, `'all'` disables the check. */
@@ -290,6 +292,12 @@ function buildWhereClause(
   if (kinds !== undefined) {
     conditions.push(`kind IN (${kinds.map(() => '?').join(', ')})`)
     params.push(...kinds)
+  }
+
+  const excludedKinds = normalizeKinds(filter?.excludeKind)
+  if (excludedKinds !== undefined) {
+    conditions.push(`kind NOT IN (${excludedKinds.map(() => '?').join(', ')})`)
+    params.push(...excludedKinds)
   }
 
   const tiers = filter?.tiers

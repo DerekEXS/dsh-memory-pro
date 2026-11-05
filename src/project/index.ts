@@ -349,7 +349,10 @@ function overviewOf(file: ProjectFile, title: string): string {
  */
 function indexInputOf(projectKey: string, file: ProjectFile): SaveMemoryInput {
   const title = redactSecrets(titleOf(file))
-  const l0 = redactSecrets(`${file.path} — ${title}`)
+  // The path is a pointer the model reads (`read`/`glob`), not content: redact
+  // the title but never the path, or a date/hash-shaped file name would become
+  // an unusable `[REDACTED:high-entropy]` pointer.
+  const l0 = `${file.path} — ${title}`
   const l1 = redactSecrets(overviewOf(file, title))
   const l2 = redactSecrets(truncate(file.text, MAX_BODY_CHARS))
   return {

@@ -18,6 +18,8 @@ export interface SearchFtsOptions {
   projectKey?: string | null
   /** Allowed memory kinds; an empty list means every kind. */
   kind?: string | string[]
+  /** Kinds excluded from the search; used to keep project pointers out. */
+  excludeKind?: string | string[]
   /** Allowed memory tiers; an empty or omitted list means every tier. */
   tiers?: readonly number[]
   /** Status to consider; defaults to `'active'`, `'all'` disables the check. */
@@ -124,6 +126,11 @@ export function searchFts(
   if (kinds !== undefined) {
     conditions.push(`m.kind IN (${kinds.map(() => '?').join(', ')})`)
     parameters.push(...kinds)
+  }
+  const excludedKinds = normalizeKinds(options.excludeKind)
+  if (excludedKinds !== undefined) {
+    conditions.push(`m.kind NOT IN (${excludedKinds.map(() => '?').join(', ')})`)
+    parameters.push(...excludedKinds)
   }
   if (options.tiers !== undefined && options.tiers.length > 0) {
     conditions.push(`m.tier IN (${options.tiers.map(() => '?').join(', ')})`)
