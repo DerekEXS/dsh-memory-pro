@@ -102,17 +102,35 @@ export { Config } from './config.ts'
  * @param ctx Plugin context, which may provide the `credentials` service.
  * @returns A resolver usable as `getApiKey` by both adapters.
  */
-function createKeyResolver(ctx: Context): (ref: string) => Promise<string | undefined> {
+export function createKeyResolver(ctx: Context): (ref: string) => Promise<string | undefined> {
   return async (ref: string) => {
-    // A minimal host (or a test context) may not expose `get` at all.
+    // The host service is `resolve(ref)` returning `{ value, source }`; older
+    // minimal hosts exposed `get(ref)`. Accept both shapes before the ambient
+    // environment fallback, so a credential saved in DSH reaches the adapter.
     const credentials =
       typeof ctx.get === 'function'
-        ? (ctx.get('credentials') as { get?: (name: string) => unknown } | undefined)
+        ? (ctx.get('credentials') as
+            | {
+                resolve?: (name: string) => unknown
+                get?: (name: string) => unknown
+              }
+            | undefined)
         : undefined
-    if (credentials !== undefined && typeof credentials.get === 'function') {
+    if (credentials !== undefined) {
       try {
-        const stored = await credentials.get(ref)
-        if (typeof stored === 'string' && stored.trim() !== '') return stored
+        const resolved =
+          typeof credentials.resolve === 'function'
+            ? await credentials.resolve(ref)
+            : typeof credentials.get === 'function'
+              ? await credentials.get(ref)
+              : undefined
+        const value =
+          typeof resolved === 'string'
+            ? resolved
+            : resolved !== null && typeof resolved === 'object'
+              ? (resolved as { value?: unknown }).value
+              : undefined
+        if (typeof value === 'string' && value.trim() !== '') return value
       } catch {
         // An unavailable credential store is not fatal; try the environment.
       }
