@@ -615,6 +615,10 @@ function createLlmGenerator(
         system: request.system,
         messages: [{ role: 'user', content: [{ type: 'text', text: request.user }] }],
         temperature: extraction.temperature,
+        // Without an explicit cap the provider may use a small default and
+        // truncate the JSON mid-object (`invalid-json`). The extractor itself
+        // bounds the input; the answer is at most `maxCandidates` short rows.
+        maxTokens: 4096,
       }
       if (request.signal !== undefined) options.signal = request.signal
 

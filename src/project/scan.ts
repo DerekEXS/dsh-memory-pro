@@ -107,6 +107,8 @@ export const DEFAULT_IGNORED_DIRECTORIES: readonly string[] = [
   '.venv',
   'tmp',
   'temp',
+  '.tmp',
+  '.temp',
 ]
 
 /**

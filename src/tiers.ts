@@ -152,11 +152,17 @@ export function evaluateTiers(db: DatabaseSync, now: number, cfg: TierConfig): T
   for (const row of db
     .prepare(
       `SELECT memory_id AS id, COUNT(*) AS hits
-         FROM memory_hits
+         FROM memory_hits h
         WHERE at >= ? AND kind IN ('tool', 'manual')
+          AND at >= COALESCE(
+            (SELECT MAX(a.at) FROM audit_log a
+              WHERE a.memory_id = h.memory_id
+                AND a.action IN ('l1-idle', 'l1-manual-demote')),
+            ?
+          )
         GROUP BY memory_id`,
     )
-    .all(promoteStart)) {
+    .all(promoteStart, promoteStart)) {
     promoteCounts.set(String(row.id), Number(row.hits))
   }
 

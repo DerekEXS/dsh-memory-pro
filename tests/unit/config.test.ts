@@ -85,6 +85,8 @@ test('Config resolves the design defaults for every group', () => {
     '.venv',
     'tmp',
     'temp',
+    '.tmp',
+    '.temp',
   ])
   assert.ok(!config.project.ignoreDirs.includes('dist'), 'build output is not skipped by default')
   assert.ok(!config.project.ignoreDirs.includes('vendor'))

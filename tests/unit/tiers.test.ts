@@ -488,3 +488,25 @@ test('pinMemory forces tier 1, records audit and unpinMemory releases it', () =>
     assert.equal(unpinMemory(db, 'missing-id', NOW), false)
   })
 })
+
+test('hits recorded before an l1-idle demotion do not re-promote the memory', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'demotion cooldown')
+    place(db, id, { tier: 2, updatedAt: NOW - 60 * DAY })
+    rawHit(db, id, NOW - 10 * DAY)
+    rawHit(db, id, NOW - 9 * DAY)
+    rawHit(db, id, NOW - 8 * DAY)
+    db.prepare(
+      "INSERT INTO audit_log (at, actor, action, memory_id, detail) VALUES (?, 'tiers', 'l1-idle', ?, NULL)",
+    ).run(NOW - 5 * DAY, id)
+
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [], 'old hits belong to the previous L1 stint')
+
+    recordHit(db, id, 'tool', { now: NOW - DAY })
+    recordHit(db, id, 'tool', { now: NOW - DAY + 1 })
+    recordHit(db, id, 'tool', { now: NOW - DAY + 2 })
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [
+      { id, from: 2, to: 1, reason: 'promote' },
+    ])
+  })
+})
