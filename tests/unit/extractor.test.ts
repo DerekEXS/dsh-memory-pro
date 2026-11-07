@@ -348,13 +348,14 @@ test('extract enforces minNewMessages against supplied message ids', async () =>
 })
 
 test('extract propagates an invalid model response as ExtractionError', async () => {
-  const generator = createFakeGenerator(['I cannot help with that.'])
+  const generator = createFakeGenerator(['I cannot help with that.', 'Still not JSON.'])
   const extractor = createExtractor(baseDeps(generator))
 
   await assert.rejects(
     extractor.extract({ text: '[user] hello' }),
     (error: unknown) => error instanceof ExtractionError && error.code === 'invalid-json',
   )
+  assert.equal(generator.callCount, 2, 'invalid JSON gets one repair attempt')
 })
 
 test('extract bounds the request to maxInputTokens', async () => {

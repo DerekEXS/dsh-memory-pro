@@ -489,7 +489,19 @@ export function createExtractor(deps: ExtractorDeps): {
     if (opts.signal !== undefined) request.signal = opts.signal
 
     const response = await deps.generate.generate(request)
-    return parseCandidates(response, deps.config.maxCandidates)
+    try {
+      return parseCandidates(response, deps.config.maxCandidates)
+    } catch (error) {
+      if (!(error instanceof ExtractionError) || error.code !== 'invalid-json') throw error
+      // One repair attempt: a provider can occasionally wrap the JSON in prose
+      // or truncate it; a stricter second ask is cheaper than losing the turn.
+      const repaired = await deps.generate.generate({
+        system: `${request.system}\n\nIMPORTANT: the previous answer was not valid JSON. Return ONLY one JSON object with a "memories" array, no prose and no markdown fences.`,
+        user: request.user,
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      })
+      return parseCandidates(repaired, deps.config.maxCandidates)
+    }
   }
 
   return { extract }
