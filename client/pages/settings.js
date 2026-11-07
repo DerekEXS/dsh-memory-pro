@@ -196,7 +196,7 @@ const MODEL_SECTIONS = [
         kind: 'number',
         labelKey: 'maxInputTokens',
         min: 100,
-        max: 1000000,
+        max: 32000,
       },
       {
         path: 'extraction.minNewMessages',

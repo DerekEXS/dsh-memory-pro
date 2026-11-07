@@ -715,8 +715,35 @@ function stringField(path: string, maxChars: number): MutableField {
   }
 }
 
-/** A finite number field inside `[min, max]`; fractions are allowed. */
-function numberField(path: string, min: number, max: number): MutableField {
+/**
+ * An endpoint field: empty, or an absolute `http(s)` URL with no embedded
+ * userinfo.
+ *
+ * `getSettings` returns the endpoint to the settings page, so a URL like
+ * `https://user:token@host` would echo a credential into the UI (and any debug
+ * report that copies it). Rejecting userinfo keeps a pasted credential from
+ * being stored as configuration at all.
+ */
+function urlField(path: string): MutableField {
+  return {
+    path,
+    parse(value: unknown): string | undefined {
+      if (typeof value !== 'string') return undefined
+      const trimmed = value.trim()
+      if (trimmed === '') return ''
+      try {
+        const parsed = new URL(trimmed)
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
+        if (parsed.username !== '' || parsed.password !== '') return undefined
+        return trimmed
+      } catch {
+        return undefined
+      }
+    },
+  }
+}
+
+/** A finite number field inside `[min, max]`; fractions are allowed. */function numberField(path: string, min: number, max: number): MutableField {
   return {
     path,
     parse(value: unknown): number | undefined {
@@ -748,14 +775,13 @@ const MUTABLE_FIELDS: readonly MutableField[] = [
   // sampling knobs the Settings page's three model sections edit.
   booleanField('embedding.enabled'),
   enumField('embedding.protocol', EMBEDDING_PROTOCOLS),
-  stringField('embedding.baseURL', 2048),
-  stringField('embedding.model', 200),
+  urlField('embedding.baseURL'),  stringField('embedding.model', 200),
   integerField('embedding.dimensions', 0, 8192),
   integerField('embedding.timeoutMs', 1000, 120000),
   stringField('embedding.apiKeyRef', 200),
   booleanField('rerank.enabled'),
   enumField('rerank.protocol', RERANK_PROTOCOLS),
-  stringField('rerank.baseURL', 2048),
+  urlField('rerank.baseURL'),
   stringField('rerank.model', 200),
   integerField('rerank.topN', 1, 100),
   integerField('rerank.timeoutMs', 1000, 120000),

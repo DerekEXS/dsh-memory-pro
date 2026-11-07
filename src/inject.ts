@@ -700,9 +700,11 @@ export function createInjector(
    * @param scopes Eligible scopes for this agent.
    * @param allowedIds Candidate ids (already scope-filtered).
    * @param rowsById Loaded candidate rows.
-   * @returns `null` when no embedder exists (static mode); otherwise the ranked
-   *   rows (possibly empty when nothing matched or the embedding path failed).
-   *   An empty list is the caller's cue to keep the static order.
+   * @returns `null` when no embedder exists or the ranking path degraded
+   *   (static order is the fallback); otherwise the ranked rows, possibly empty
+   *   when the embedder worked and nothing matched. An empty list must not be
+   *   treated as static mode, or unrelated turns would still inject promoted
+   *   rows.
    */
   async function rankByQuery(
     userMessage: string,
@@ -723,7 +725,7 @@ export function createInjector(
       vector = await embedder.embedOne(query, { inputType: 'query' })
     } catch {
       // A broken embedder is a degradation: fall back to the static order.
-      return []
+      return null
     }
 
     let vectorHits: { id: string; score: number }[]
@@ -735,7 +737,7 @@ export function createInjector(
         L1_POOL_LIMIT,
       ).hits
     } catch {
-      return []
+      return null
     }
 
     let ftsHits: { id: string; score: number }[]
@@ -747,7 +749,7 @@ export function createInjector(
         limit: L1_POOL_LIMIT,
       })
     } catch {
-      return []
+      return null
     }
 
     const fused = fuseRrf([
@@ -813,18 +815,24 @@ export function createInjector(
       typeof config.l1MinRelevance === 'number' && Number.isFinite(config.l1MinRelevance)
         ? Math.min(1, Math.max(0, config.l1MinRelevance))
         : DEFAULT_L1_MIN_RELEVANCE
-    const baseOrder =
-      rankedRows.length > 0 ? rankedRows.map((entry) => entry.row) : staticOrder
+    // `ranked === null` is the static mode (no embedder); an empty array is a
+    // working embedder that matched nothing and must not be treated as static,
+    // or an unrelated turn would still surface capped promoted rows.
+    const staticMode = ranked === null
+    const baseOrder = staticMode || rankedRows.length === 0
+      ? staticOrder
+      : rankedRows.map((entry) => entry.row)
     const pinned = baseOrder.filter((row) => row.pinned)
     // A pinned row can be missing from a relevance ranking that only returns the
     // matched candidates; the pin is absolute, so append the rest statically.
     for (const row of staticOrder) {
       if (row.pinned && !pinned.includes(row)) pinned.push(row)
     }
-    const promotedSource = baseOrder.filter((row) => !row.pinned)
+    const promotedSource = staticMode
+      ? staticOrder.filter((row) => !row.pinned)
+      : rankedRows.map((entry) => entry.row).filter((row) => !row.pinned)
     const promoted = promotedSource
-      .filter((row) => !row.pinned)
-      .filter((row) => rankedRows.length === 0 || (scores.get(row.id) ?? 0) >= minRelevance)
+      .filter((row) => staticMode || (scores.get(row.id) ?? 0) >= minRelevance)
       .slice(0, Math.max(0, promotedCap))
     const ordered = [...pinned, ...promoted]
 

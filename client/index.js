@@ -167,7 +167,16 @@ window.__ModuleLoader__.load({
           return remoteNamespace(ctx, 'remote.memory')
         },
         get credentials() {
-          return remoteNamespace(ctx, 'remote.credentials')
+          // Host-provided and declared in `inject`, so the guarded property is
+          // the reliable read; `ctx.get` is only needed for the namespace this
+          // plugin mounts itself.
+          try {
+            return ctx.remote === undefined || ctx.remote === null
+              ? undefined
+              : ctx.remote.credentials
+          } catch {
+            return undefined
+          }
         },
       }
     }
