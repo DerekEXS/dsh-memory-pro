@@ -31,6 +31,7 @@
  */
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { applyTierChanges, evaluateTiers, type TierConfig } from '../tiers.ts'
+import { recordAudit } from '../store/audit.ts'
 import { nowMs } from '../util/time.ts'
 import {
   syncColdIndex,
@@ -45,6 +46,8 @@ export interface DreamMechConfig {
   hitRetentionDays?: number
   /** Days between `VACUUM` runs; defaults to 7. */
   vacuumEveryDays?: number
+  /** Days of real use before an active memory is archived to the cold pool. */
+  coldAfterDays?: number
 }
 
 /** Report of one mechanical run, stored on the `dream_runs` row. */
@@ -254,16 +257,45 @@ export async function runMechanical(db: DatabaseSync, cfg: MechanicalConfig): Pr
     throw error
   }
 
-  // The cold vector mirror (M8) is refreshed after the tier batch, so the
-  // batch's final L3 membership is what gets mirrored. It is optional by
-  // design: a missing native module, a foreign embedding signature or a broken
-  // table is one warning on an otherwise successful run, never a failed dream.
-  //
-  // Only the LanceDB adapter is served by retrieval, so only it is worth
-  // syncing. A dependency-free brute-force mirror is a factory fallback that
-  // retrieval deliberately ignores (the SQLite L3 scan is already exact), and
-  // `retrieval.cold.maxEntries: 0` disables the sync instead of silently
-  // becoming the default cap.
+  // v0.2: active → cold is the only lifecycle exit. It is driven by real use
+  // (tool/manual) or, for never-used rows, the last content update. Pinned/core
+  // and thread digests are exempt.
+  const coldAfterDays = daysOf(cfg.dream.coldAfterDays, 90)
+  const coldCutoff = now - coldAfterDays * DAY_MS
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const stale = db
+      .prepare(
+        `SELECT id FROM memories
+          WHERE pool = 'active' AND status = 'active' AND pinned = 0
+            AND role <> 'thread'
+            AND COALESCE(last_used_at, updated_at) < ?`,
+      )
+      .all(coldCutoff) as Array<{ id?: unknown }>
+    const archive = db.prepare(
+      `UPDATE memories SET pool = 'cold', cold_since = ? WHERE id = ? AND pool = 'active'`,
+    )
+    for (const row of stale) {
+      if (typeof row.id !== 'string') continue
+      const changed = archive.run(now, row.id)
+      if (Number(changed.changes) === 0) continue
+      recordAudit(db, {
+        actor: 'tiers',
+        action: 'cold-archive',
+        memoryId: row.id,
+        detail: { afterDays: coldAfterDays },
+      })
+    }
+    db.exec('COMMIT')
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // The original failure is the one to report.
+    }
+    throw error
+  }
+
   let cold: DreamStats['cold']
   if (cfg.coldIndex !== undefined) {
     const index = cfg.coldIndex

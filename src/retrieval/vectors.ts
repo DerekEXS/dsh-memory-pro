@@ -31,6 +31,10 @@ export interface VectorFilter {
   kind?: string | string[]
   /** Kinds excluded from the search; used to keep project pointers out. */
   excludeKind?: string | string[]
+  /** Physical pools to search; omitted means active. */
+  pool?: string | string[]
+  /** Retrieval roles to search; omitted means every role. */
+  role?: string | string[]
   /** Allowed memory tiers; an empty or omitted list means every tier. */
   tiers?: number[]
   /** Status to consider; defaults to `'active'`, `'all'` disables the check. */
@@ -298,6 +302,17 @@ function buildWhereClause(
   if (excludedKinds !== undefined) {
     conditions.push(`kind NOT IN (${excludedKinds.map(() => '?').join(', ')})`)
     params.push(...excludedKinds)
+  }
+
+  const pools = normalizeKinds(filter?.pool)
+  if (pools !== undefined) {
+    conditions.push(`pool IN (${pools.map(() => '?').join(', ')})`)
+    params.push(...pools)
+  }
+  const roles = normalizeKinds(filter?.role)
+  if (roles !== undefined) {
+    conditions.push(`role IN (${roles.map(() => '?').join(', ')})`)
+    params.push(...roles)
   }
 
   const tiers = filter?.tiers

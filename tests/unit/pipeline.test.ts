@@ -106,7 +106,11 @@ function seedMemory(db: DatabaseSync, index: VectorIndex, input: SeedInput): str
   })
   const tier = input.tier ?? 2
   if (tier !== 2) {
-    db.prepare('UPDATE memories SET tier = ? WHERE id = ?').run(tier, id)
+    db.prepare('UPDATE memories SET tier = ?, pool = ? WHERE id = ?').run(
+      tier,
+      tier === 3 ? 'cold' : 'active',
+      id,
+    )
   }
   if (input.vector !== undefined) index.upsert(db, id, Float32Array.from(input.vector))
   return id

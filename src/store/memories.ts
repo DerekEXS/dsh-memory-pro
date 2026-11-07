@@ -17,8 +17,17 @@ export const MEMORY_KINDS = [
   'pattern',
   'profile',
   'project_index',
+  'thread_digest',
 ] as const
 export type MemoryKind = (typeof MEMORY_KINDS)[number]
+
+/** Physical pool of a memory row (v0.2). */
+export const MEMORY_POOLS = ['active', 'cold'] as const
+export type MemoryPool = (typeof MEMORY_POOLS)[number]
+
+/** Retrieval/injection role of an active memory (v0.2). */
+export const MEMORY_ROLES = ['core', 'project', 'thread', 'broad'] as const
+export type MemoryRole = (typeof MEMORY_ROLES)[number]
 
 /** Input accepted by {@link saveMemory}. */
 export interface SaveMemoryInput {
@@ -36,6 +45,12 @@ export interface SaveMemoryInput {
   importance?: number
   confidence?: number
   provenance?: unknown
+  /** v0.2 role; omitted means derive from kind/scope (pinned rows are set later). */
+  role?: MemoryRole
+  /** v0.2 stable cross-session thread key. */
+  threadKey?: string | null
+  /** v0.2 writer source: desktop/acp/wechat/... */
+  source?: string | null
   /**
    * Include `l2` in the FTS source text. Project index rows opt in (T13): their
    * `l1` is only a structural overview, so a searchable body is the difference
@@ -88,6 +103,18 @@ export interface MemoryRow {
   projectKey: string | null
   tier: number
   status: string
+  /** v0.2 physical pool; `cold` rows are never auto-injected. */
+  pool: MemoryPool
+  /** v0.2 retrieval/injection role. */
+  role: MemoryRole
+  /** v0.2 stable cross-session thread key, when known. */
+  threadKey: string | null
+  /** v0.2 writer source (desktop/acp/wechat/...), when known. */
+  source: string | null
+  /** v0.2 last real use (tool/manual); injection does not move it. */
+  lastUsedAt: number | null
+  /** v0.2 time the row entered the cold pool. */
+  coldSince: number | null
   /** Manually pinned: exempt from automatic tier transitions (design §7.3). */
   pinned: boolean
   l0: string
@@ -206,13 +233,58 @@ function insertMemory(
     throw new Error('memory projectKey is required when scope is "project"')
   }
   const tags = input.tags ?? []
+  const role: MemoryRole =
+    input.role ??
+    (kind === 'thread_digest' ? 'thread' : scope === 'project' ? 'project' : 'broad')
+  const pool: MemoryPool = 'active'
+  const threadKey = input.threadKey?.trim() || null
+  const source = input.source?.trim() || null
+  const searchText = buildSearchText({
+    l0: input.l0,
+    l1: input.l1,
+    ...(input.indexBody === true ? { body: input.l2 ?? '' } : {}),
+    tags: [...tags],
+  })
+
+  // Migration tests write rows against v1/v2 fixtures before the v7 columns
+  // exist; keep the legacy INSERT shape for those databases instead of making
+  // `saveMemory` unusable there.
+  if (!hasColumn(db, 'memories', 'pool')) {
+    db.prepare(
+      `INSERT INTO memories (
+         id, scope, kind, project_key, tier, status, l0, l1, l2, category,
+         importance, confidence, tags, provenance, search_text, created_at, updated_at,
+         last_hit_at, last_injected_at, hit_count, promote_score, embedding_signature, vector
+       ) VALUES (?, ?, ?, ?, 2, 'active', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?)`,
+    ).run(
+      id,
+      scope,
+      kind,
+      projectKey,
+      input.l0,
+      input.l1,
+      input.l2 ?? null,
+      input.importance ?? 0.5,
+      input.confidence ?? 0.5,
+      JSON.stringify(tags),
+      input.provenance === undefined ? null : JSON.stringify(input.provenance),
+      searchText,
+      now,
+      now,
+      signature,
+      vector,
+    )
+    return id
+  }
 
   db.prepare(
     `INSERT INTO memories (
        id, scope, kind, project_key, tier, status, l0, l1, l2, category,
        importance, confidence, tags, provenance, search_text, created_at, updated_at,
-       last_hit_at, last_injected_at, hit_count, promote_score, embedding_signature, vector
-     ) VALUES (?, ?, ?, ?, 2, 'active', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?)`,
+       last_hit_at, last_injected_at, hit_count, promote_score, embedding_signature, vector,
+       pool, role, thread_key, source, last_used_at, cold_since
+     ) VALUES (?, ?, ?, ?, 2, 'active', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?,
+               ?, ?, ?, ?, NULL, NULL)`,
   ).run(
     id,
     scope,
@@ -225,23 +297,31 @@ function insertMemory(
     input.confidence ?? 0.5,
     JSON.stringify(tags),
     input.provenance === undefined ? null : JSON.stringify(input.provenance),
-    buildSearchText({
-      l0: input.l0,
-      l1: input.l1,
-      ...(input.indexBody === true ? { body: input.l2 ?? '' } : {}),
-      tags: [...tags],
-    }),
+    searchText,
     now,
     now,
     signature,
     vector,
+    pool,
+    role,
+    threadKey,
+    source,
   )
 
   return id
 }
 
-function asText(value: SQLOutputValue): string {
-  return typeof value === 'string' ? value : ''
+/** Whether a column exists; used to keep pre-v7 fixtures writable. */
+function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
+  try {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: unknown }>
+    return rows.some((row) => row.name === column)
+  } catch {
+    return false
+  }
+}
+
+function asText(value: SQLOutputValue): string {  return typeof value === 'string' ? value : ''
 }
 
 function asNullableText(value: SQLOutputValue): string | null {
@@ -288,6 +368,16 @@ export function toMemoryRow(row: Record<string, SQLOutputValue>): MemoryRow {
     projectKey: asNullableText(row.project_key),
     tier: asNumber(row.tier, 2),
     status: asText(row.status),
+    pool: (asText(row.pool) === 'cold' ? 'cold' : 'active') as MemoryPool,
+    role: (
+      ['core', 'project', 'thread', 'broad'].includes(asText(row.role))
+        ? asText(row.role)
+        : 'broad'
+    ) as MemoryRole,
+    threadKey: asNullableText(row.thread_key),
+    source: asNullableText(row.source),
+    lastUsedAt: asNullableNumber(row.last_used_at),
+    coldSince: asNullableNumber(row.cold_since),
     pinned: asNumber(row.pinned, 0) === 1,
     l0: asText(row.l0),
     l1: asText(row.l1),

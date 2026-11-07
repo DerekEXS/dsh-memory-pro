@@ -16,6 +16,18 @@ export const Config = z.object({
   /** Memory database directory. Empty means `<DSH_HOME>/memory-pro`. */
   dataDir: z.string().default(''),
 
+  /**
+   * v0.2 write policy. ACP workers share the same DB but may only add project
+   * memories; core/global writes stay a desktop/user action.
+   */
+  write: z
+    .object({
+      projectOnly: z.boolean().default(false),
+      /** Writer source recorded on new rows (desktop/acp/wechat/...). */
+      source: z.string().default(''),
+    })
+    .default({}),
+
   injection: z
     .object({
       enabled: z.boolean().default(true),
@@ -31,6 +43,20 @@ export const Config = z.object({
        * `0` disables L1 injection entirely.
        */
       l1MaxTokens: z.natural().default(1200),
+      /** v0.2 total automatic budget (core + project + thread). */
+      autoMaxTokens: z.natural().default(2400),
+      /** Automatically promoted project-role memories per turn. */
+      projectMaxItems: z.natural().default(4),
+      /** Token budget of the project section. */
+      projectMaxTokens: z.natural().default(1000),
+      /** Minimum normalized relevance for a project memory. */
+      projectMinScore: z.percent().default(0.35),
+      /** Cross-session thread digest rows per turn. */
+      threadMaxItems: z.natural().default(2),
+      /** Token budget of the thread-index section. */
+      threadMaxTokens: z.natural().default(400),
+      /** Hours since the thread's last activity before it is surfaced again. */
+      threadIdleHours: z.natural().default(12),
       /**
        * Maximum number of automatically promoted (not pinned) L1 memories in
        * one block. Pinned memories are always injected; this cap keeps a
@@ -54,8 +80,7 @@ export const Config = z.object({
     .default({}),
 
   tiers: z
-    .object({
-      l1IdleDays: z.natural().default(7),
+    .object({      l1IdleDays: z.natural().default(7),
       l2IdleDays: z.natural().default(30),
       promoteHits: z.natural().default(3),
       promoteWindowDays: z.natural().default(30),
@@ -150,8 +175,7 @@ export const Config = z.object({
     .default({}),
 
   extraction: z
-    .object({
-      enabled: z.boolean().default(true),
+    .object({      enabled: z.boolean().default(true),
       /** "session" falls back to the current conversation model. */
       model: z.string().default('session'),
       provider: z.string().default(''),
@@ -222,6 +246,8 @@ export const Config = z.object({
       /** Local HH:MM of the daily maintenance run. */
       dailyAt: z.string().default('04:00'),
       idleMinutes: z.natural().default(15),
+      /** Days of real use before an active memory is archived to the cold pool. */
+      coldAfterDays: z.natural().default(90),
       hitRetentionDays: z.natural().default(180),
       /** Days between two VACUUM runs; 0 vacuums on every dream run. */
       vacuumEveryDays: z.natural().default(7),

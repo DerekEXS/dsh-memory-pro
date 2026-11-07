@@ -4,7 +4,7 @@ import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 6
+export const SCHEMA_VERSION = 7
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -318,6 +318,68 @@ function upgradeVaultEntriesV6(db: DatabaseSync): void {
   db.exec('CREATE INDEX IF NOT EXISTS idx_vault_entries_fingerprint ON vault_entries(fingerprint)')
 }
 
+/**
+ * Schema v7: physical pools (`active`/`cold`) and retrieval roles
+ * (`core`/`project`/`thread`/`broad`).
+ *
+ * `tier` remains for one release as a read-only migration aid. Existing rows are
+ * mapped once: project index pointers stay `broad`, pinned social memories
+ * become `core`, active project memories become `project`, archived/cold rows
+ * become `cold`, everything else is `broad`.
+ */
+function upgradePoolsAndRolesV7(db: DatabaseSync): void {
+  const columns = new Set(
+    (db.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>).map(
+      (column) => column.name,
+    ),
+  )
+  for (const [name, sql] of [
+    ['pool', "ALTER TABLE memories ADD COLUMN pool TEXT NOT NULL DEFAULT 'active'"],
+    ['role', "ALTER TABLE memories ADD COLUMN role TEXT NOT NULL DEFAULT 'broad'"],
+    ['thread_key', 'ALTER TABLE memories ADD COLUMN thread_key TEXT'],
+    ['source', 'ALTER TABLE memories ADD COLUMN source TEXT'],
+    ['last_used_at', 'ALTER TABLE memories ADD COLUMN last_used_at INTEGER'],
+    ['cold_since', 'ALTER TABLE memories ADD COLUMN cold_since INTEGER'],
+  ] as const) {
+    if (!columns.has(name)) db.exec(sql)
+  }
+  db.exec(`
+    UPDATE memories
+       SET role = CASE
+         WHEN kind = 'project_index' THEN 'broad'
+         WHEN kind = 'thread_digest' THEN 'thread'
+         WHEN pinned = 1 THEN 'core'
+         WHEN scope = 'project' AND status = 'active' AND tier <> 3 THEN 'project'
+         ELSE 'broad'
+       END;
+  `)
+  db.exec(`
+    UPDATE memories
+       SET pool = CASE
+         WHEN status = 'archived' OR tier = 3 THEN 'cold'
+         ELSE 'active'
+       END,
+       cold_since = CASE
+         WHEN status = 'archived' OR tier = 3 THEN updated_at
+         ELSE NULL
+       END;
+  `)
+  db.exec(`
+    UPDATE memories
+       SET last_used_at = (
+         SELECT MAX(h.at) FROM memory_hits h
+          WHERE h.memory_id = memories.id AND h.kind IN ('tool', 'manual')
+       )
+     WHERE last_used_at IS NULL;
+  `)
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_mem_pool_role
+      ON memories(pool, role, status);
+    CREATE INDEX IF NOT EXISTS idx_mem_thread
+      ON memories(thread_key, status);
+  `)
+}
+
 const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   1: V1_DDL,
   2: V2_DDL,
@@ -325,6 +387,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   4: normalizeProjectKeysV4,
   5: upgradeVaultEntriesV5,
   6: upgradeVaultEntriesV6,
+  7: upgradePoolsAndRolesV7,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {

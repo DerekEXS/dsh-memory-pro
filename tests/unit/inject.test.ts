@@ -46,6 +46,7 @@ interface MemoryOptions {
   importance?: number
   promoteScore?: number
   pinned?: boolean
+  role?: 'core' | 'project' | 'thread' | 'broad'
 }
 
 /** Save one memory and force it into the L1 tier with a fixed update time. */
@@ -58,7 +59,8 @@ function saveL1(db: DatabaseSync, options: MemoryOptions = {}): string {
     projectKey: options.projectKey,
     importance: options.importance,
   })
-  db.prepare('UPDATE memories SET tier = 1, pinned = ?, promote_score = ?, updated_at = ? WHERE id = ?').run(
+  db.prepare('UPDATE memories SET tier = 1, role = ?, pinned = ?, promote_score = ?, updated_at = ? WHERE id = ?').run(
+    options.role ?? 'core',
     options.pinned === false ? 0 : 1,
     options.promoteScore ?? 0,
     UPDATED_AT,
@@ -229,7 +231,7 @@ test('the tier-1 candidate set is capped before rows are loaded', async () => {
 
     const injector = createInjector(
       { db },
-      injectionConfig({ l1MaxItems: 1000, l1MaxTokens: 100_000, injectMaxTokens: 100_000 }),
+      injectionConfig({ l1MaxItems: 1000, l1MaxTokens: 100_000, injectMaxTokens: 100_000, autoMaxTokens: 100_000 }),
     )
     const selection = await injector.selectFor(makeAgent(), 'anything')
 
@@ -251,6 +253,8 @@ test('a disabled injector or a budget below one block injects nothing', async ()
     const disabled = createInjector({ db }, injectionConfig({ enabled: false }))
     assert.deepEqual(await disabled.selectFor(makeAgent(), 'hello'), {
       items: [],
+      projectItems: [],
+      threadItems: [],
       truncated: 0,
     })
 
@@ -493,7 +497,7 @@ test('a zero item cap disables l1 injection exactly like a zero token budget', a
       { db },
       injectionConfig({ l1MaxItems: 0, l1MaxTokens: 100_000 }),
     )
-    assert.deepEqual(await noItems.selectFor(makeAgent(), 'hello'), { items: [], truncated: 0 })
+    assert.deepEqual(await noItems.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], threadItems: [], truncated: 0 })
     const decision = await noItems.handlePreStep(
       { agent: makeAgent() },
       async () => enter(userMessage('hello')),
@@ -501,7 +505,7 @@ test('a zero item cap disables l1 injection exactly like a zero token budget', a
     assert.equal(memoryTexts(decision).length, 1, 'no empty block is appended')
 
     const noTokens = createInjector({ db }, injectionConfig({ l1MaxTokens: 0 }))
-    assert.deepEqual(await noTokens.selectFor(makeAgent(), 'hello'), { items: [], truncated: 0 })
+    assert.deepEqual(await noTokens.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], threadItems: [], truncated: 0 })
   } finally {
     db.close()
   }
@@ -995,6 +999,57 @@ test('pinned l1 memories always inject while promoted rows obey their cap', asyn
     const ids = idsOf(selection)
     assert.ok(ids.includes(pinned), 'the pinned memory is always present')
     assert.equal(ids.length, 3, 'two promoted rows plus the pinned row')
+  } finally {
+    db.close()
+  }
+})
+
+test('project role memories are auto-recalled for the current project only', async () => {
+  const db = makeDb()
+  try {
+    const project = saveMemory(db, {
+      scope: 'project',
+      kind: 'decision',
+      projectKey: 'e:/repo',
+      l0: 'Project-only decision',
+      l1: 'This belongs to e:/repo.',
+    })
+    saveMemory(db, {
+      scope: 'project',
+      kind: 'decision',
+      projectKey: 'e:/other',
+      l0: 'Other project decision',
+      l1: 'Must not leak.',
+    })
+    const injector = createInjector({ db }, injectionConfig())
+    const selection = await injector.selectFor(
+      { session: { header: { cwd: 'E:/repo' }, deriveMessages: () => [] } },
+      'project decision',
+    )
+    assert.deepEqual(selection.projectItems.map((row) => row.id), [project])
+  } finally {
+    db.close()
+  }
+})
+
+test('thread digests surface on the first turn and respect the project key', async () => {
+  const db = makeDb()
+  try {
+    const digest = saveMemory(db, {
+      scope: 'project',
+      kind: 'thread_digest',
+      projectKey: 'e:/repo',
+      role: 'thread',
+      threadKey: 'e:/repo',
+      l0: '跨对话 · repo',
+      l1: '- earlier decision',
+    })
+    const injector = createInjector({ db }, injectionConfig())
+    const selection = await injector.selectFor(
+      { session: { header: { cwd: 'E:/repo' }, deriveMessages: () => [] } },
+      'hello',
+    )
+    assert.deepEqual(selection.threadItems.map((row) => row.id), [digest])
   } finally {
     db.close()
   }

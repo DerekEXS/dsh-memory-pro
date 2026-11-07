@@ -162,8 +162,12 @@ export interface InjectorDeps {
 
 /** One selected L1 block, before rendering. */
 export interface L1Selection {
-  /** Memories kept inside both budgets, in ranking order. */
+  /** L1 memories kept inside both budgets, in ranking order. */
   items: MemoryRow[]
+  /** v0.2 L2 project-role memories selected for this turn. */
+  projectItems: MemoryRow[]
+  /** v0.2 L3 thread digest rows selected for this turn. */
+  threadItems: MemoryRow[]
   /** How many selected memories the token budget dropped. */
   truncated: number
 }
@@ -355,7 +359,7 @@ function candidateIds(db: DatabaseSync, scopes: string[], projectKeys: string[])
   }
   if (scopeList.length === 0) return []
 
-  const conditions = ['tier = 1', "status = 'active'"]
+  const conditions = ["role = 'core'", "pool = 'active'", "status = 'active'"]
   const parameters: (string | number)[] = []
   conditions.push(`scope IN (${scopeList.map(() => '?').join(', ')})`)
   parameters.push(...scopeList)
@@ -376,6 +380,66 @@ function candidateIds(db: DatabaseSync, scopes: string[], projectKeys: string[])
     )
     .all(...parameters)
   return rows.flatMap((row) => (typeof row.id === 'string' ? [row.id] : []))
+}
+
+/**
+ * Candidate ids of one v0.2 role, scoped to the agent.
+ *
+ * Project-role rows are filtered by project key; a missing key means no rows
+ * rather than every project (the same leak guard as L1).
+ */
+function roleCandidateIds(
+  db: DatabaseSync,
+  scopes: string[],
+  projectKeys: string[],
+  role: string,
+  limit: number,
+): string[] {
+  const conditions = ["pool = 'active'", "status = 'active'", 'role = ?']
+  const parameters: (string | number)[] = [role]
+  if (role === 'project' || role === 'thread') {
+    if (projectKeys.length === 0) return []
+    conditions.push(`project_key IN (${projectKeys.map(() => '?').join(', ')})`)
+    parameters.push(...projectKeys)
+  } else if (scopes.length > 0) {
+    conditions.push(`scope IN (${scopes.map(() => '?').join(', ')})`)
+    parameters.push(...scopes)
+  }
+  parameters.push(limit)
+  const rows = db
+    .prepare(
+      `SELECT id FROM memories
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY updated_at DESC, importance DESC, id ASC
+        LIMIT ?`,
+    )
+    .all(...parameters)
+  return rows.flatMap((row) => (typeof row.id === 'string' ? [row.id] : []))
+}
+
+/** First turn or an explicit continuation keyword is when a thread digest is useful. */
+function shouldSurfaceThread(agent: unknown, userMessage: string, projectKeys: string[]): boolean {
+  if (projectKeys.length === 0) return false
+  try {
+    const history = (agent as { session?: { deriveMessages?: () => unknown } } | undefined)?.session
+    if (history !== undefined && typeof history.deriveMessages === 'function') {
+      const messages = history.deriveMessages()
+      if (Array.isArray(messages)) {
+        const users = messages.filter(
+          (message) => (message as { role?: unknown } | null)?.role === 'user',
+        )
+        if (users.length <= 1) return true
+      }
+    }
+  } catch {
+    // An unreadable history only loses the first-turn shortcut.
+  }
+  const text = userMessage.toLowerCase()
+  if (/上次|之前|继续|我们聊过|之前说|接着|last time|previously|continue/.test(text)) return true
+  return projectKeys.some((key) => {
+    const name = key.split('/').filter(Boolean).at(-1)?.toLowerCase()
+    return name !== undefined && name !== '' && text.includes(name)
+  })
 }
 
 /**
@@ -531,8 +595,9 @@ function sanitizeMemoryText(text: string): string {
  * @param index Zero-based position in the block.
  * @returns The `[MEMORY n]` line.
  */
-function memoryLine(row: MemoryRow, index: number): string {
-  return `[MEMORY ${index + 1}] (tier=${row.tier} scope=${row.scope} kind=${row.kind} updated=${formatUpdatedAt(row.updatedAt)}) ${sanitizeMemoryText(oneLine(row.l0))}`
+function memoryLine(row: MemoryRow, index: number, section?: string): string {
+  const prefix = section === undefined ? '' : `[${section}] `
+  return `${prefix}[MEMORY ${index + 1}] (tier=${row.tier} scope=${row.scope} kind=${row.kind} updated=${formatUpdatedAt(row.updatedAt)}) ${sanitizeMemoryText(oneLine(row.l0))}`
 }
 
 /**
@@ -543,12 +608,19 @@ function memoryLine(row: MemoryRow, index: number): string {
  * @param truncated Number of budget-dropped memories to report.
  * @returns The message text, or `''` when there is nothing to inject.
  */
-function renderBlock(items: readonly MemoryRow[], hash: string, truncated: number): string {
-  if (items.length === 0) return ''
+function renderBlock(
+  items: readonly MemoryRow[],
+  hash: string,
+  truncated: number,
+  projectItems: readonly MemoryRow[] = [],
+  threadItems: readonly MemoryRow[] = [],
+): string {
+  if (items.length === 0 && projectItems.length === 0 && threadItems.length === 0) return ''
   const lines = [UNTRUSTED_OPEN]
-  for (let index = 0; index < items.length; index += 1) {
-    lines.push(memoryLine(items[index], index))
-  }
+  let index = 0
+  for (const row of items) lines.push(memoryLine(row, index++))
+  for (const row of projectItems) lines.push(memoryLine(row, index++, 'L2 project'))
+  for (const row of threadItems) lines.push(memoryLine(row, index++, 'L3 thread'))
   if (truncated > 0) lines.push(`... [truncated ${truncated} memories]`)
   lines.push(`[${HASH_MARKER_PREFIX}${hash}]`)
   lines.push(UNTRUSTED_CLOSE)
@@ -711,6 +783,12 @@ export function createInjector(
     scopes: readonly string[],
     allowedIds: readonly string[],
     rowsById: Map<string, MemoryRow>,
+    filter: {
+      tiers?: number[]
+      role?: string[]
+      pool?: string[]
+      projectKey?: string | null
+    } = { tiers: [1] },
   ): Promise<{ row: MemoryRow; score: number }[] | null> {
     const runtime = vectorRuntime()
     const embedder = runtime?.embedder ?? null
@@ -733,7 +811,7 @@ export function createInjector(
       vectorHits = runtime.vectorIndex.search(
         deps.db,
         Float32Array.from(vector),
-        { scopes: [...scopes], tiers: [1], status: 'active' },
+        { scopes: [...scopes], tiers: filter.tiers, role: filter.role, pool: filter.pool, projectKey: filter.projectKey, status: 'active' },
         L1_POOL_LIMIT,
       ).hits
     } catch {
@@ -744,7 +822,10 @@ export function createInjector(
     try {
       ftsHits = searchFts(deps.db, query, {
         scopes: [...scopes],
-        tiers: [1],
+        tiers: filter.tiers,
+        role: filter.role,
+        pool: filter.pool,
+        ...(filter.projectKey === undefined ? {} : { projectKey: filter.projectKey }),
         status: 'active',
         limit: L1_POOL_LIMIT,
       })
@@ -777,16 +858,19 @@ export function createInjector(
    * @returns Kept memories and the budget-drop count.
    */
   async function selectFor(agent: unknown, userMessage: string): Promise<L1Selection> {
-    if (config.enabled === false) return { items: [], truncated: 0 }
-    if (typeof userMessage !== 'string') return { items: [], truncated: 0 }
+    const empty = (): L1Selection => ({ items: [], projectItems: [], threadItems: [], truncated: 0 })
+    if (config.enabled === false) return empty()
+    if (typeof userMessage !== 'string') return empty()
     // `0` is an explicit opt-out for both limits: no L1 injection at all.
     const cap = itemCap(config)
     const budget = tokenBudget(config)
-    if (cap === 0 || budget === 0) return { items: [], truncated: 0 }
+    if (cap === 0 || budget === 0) return empty()
 
     const scopes = scopesFor(agent as AgentLike, config)
-    const ids = candidateIds(deps.db, scopes, projectKeysOf(agent as AgentLike))
-    if (ids.length === 0) return { items: [], truncated: 0 }
+    const projectKeys = projectKeysOf(agent as AgentLike)
+    const ids = candidateIds(deps.db, scopes, projectKeys)
+    // Core may be empty while project/thread rows still exist; do not return
+    // early or a fresh project would never get its L2 recall.
 
     const rows = loadMemoriesByIds(deps.db, ids)
     const rowsById = new Map(rows.map((row) => [row.id, row]))
@@ -848,16 +932,100 @@ export function createInjector(
       truncated += 1
     }
 
+    // v0.2 L2: project-role memories for the current project, ranked against the
+    // user's message. Without an embedder the bounded static order is used; an
+    // embedder that matched nothing must not fall back to static (it would
+    // surface unrelated project rows on every turn).
+    const selected = new Set(items.map((row) => row.id))
+    const projectMaxItems = Math.max(0, Math.floor(config.projectMaxItems ?? 4))
+    const projectMinScore =
+      typeof config.projectMinScore === 'number' && Number.isFinite(config.projectMinScore)
+        ? Math.min(1, Math.max(0, config.projectMinScore))
+        : 0.35
+    let projectItems: MemoryRow[] = []
+    if (projectKeys.length > 0 && projectMaxItems > 0) {
+      const pidIds = roleCandidateIds(deps.db, scopes, projectKeys, 'project', L1_CANDIDATE_LIMIT)
+      if (pidIds.length > 0) {
+        const pRows = loadMemoriesByIds(deps.db, pidIds)
+        const pMap = new Map(pRows.map((row) => [row.id, row]))
+        const pRanked = await rankByQuery(userMessage, scopes, pidIds, pMap, {
+          role: ['project'],
+          pool: ['active'],
+        })
+        const staticProject = pidIds.flatMap((id) => {
+          const row = pMap.get(id)
+          return row === undefined || selected.has(id) ? [] : [row]
+        })
+        const rankedProject =
+          pRanked === null
+            ? staticProject
+            : pRanked
+                .map((entry) => entry.row)
+                .filter((row) => !selected.has(row.id) && (pRanked.find((entry) => entry.row.id === row.id)?.score ?? 0) >= projectMinScore)
+        projectItems = rankedProject.slice(0, projectMaxItems)
+        const projectBudget = Math.max(0, Math.floor(config.projectMaxTokens ?? 1000))
+        while (
+          projectItems.length > 0 &&
+          estimateTokens(renderBlock([], hash, 0, projectItems)) > projectBudget
+        ) {
+          projectItems = projectItems.slice(0, -1)
+        }
+        for (const row of projectItems) selected.add(row.id)
+      }
+    }
+
+    // v0.2 L3: one or two thread digests, only on a first turn / continuation
+    // keyword / project-name mention. Never on every turn.
+    let threadItems: MemoryRow[] = []
+    const threadMaxItems = Math.max(0, Math.floor(config.threadMaxItems ?? 2))
+    if (
+      threadMaxItems > 0 &&
+      projectKeys.length > 0 &&
+      shouldSurfaceThread(agent, userMessage, projectKeys)
+    ) {
+      const tids = roleCandidateIds(deps.db, scopes, projectKeys, 'thread', 10)
+      const tRows = loadMemoriesByIds(deps.db, tids)
+        .filter((row) => !selected.has(row.id))
+        .slice(0, threadMaxItems)
+      threadItems = tRows
+      const threadBudget = Math.max(0, Math.floor(config.threadMaxTokens ?? 400))
+      while (
+        threadItems.length > 0 &&
+        estimateTokens(renderBlock([], hash, 0, [], threadItems)) > threadBudget
+      ) {
+        threadItems = threadItems.slice(0, -1)
+      }
+    }
+
+    const totalBudget =
+      typeof config.autoMaxTokens === 'number' && Number.isFinite(config.autoMaxTokens) && config.autoMaxTokens > 0
+        ? Math.floor(config.autoMaxTokens)
+        : 2400
+    while (
+      (threadItems.length > 0 || projectItems.length > 0 || items.length > 0) &&
+      estimateTokens(renderBlock(items, hash, truncated, projectItems, threadItems)) > totalBudget
+    ) {
+      if (threadItems.length > 0) threadItems = threadItems.slice(0, -1)
+      else if (projectItems.length > 0) projectItems = projectItems.slice(0, -1)
+      else {
+        items = items.slice(0, -1)
+        truncated += 1
+      }
+    }
+
     const now = clock()
     try {
       // One transaction for the whole block: a failed hit write must not cost
       // the turn its memory block, and it must not leave a half-recorded page.
-      recordHits(deps.db, items, 'inject', { now, dedupeWindowMs: 0 })
+      recordHits(deps.db, [...items, ...projectItems, ...threadItems], 'inject', {
+        now,
+        dedupeWindowMs: 0,
+      })
     } catch {
       // The block was already computed; injection history is bookkeeping.
     }
 
-    return { items, truncated }
+    return { items, projectItems, threadItems, truncated }
   }
 
   /**
@@ -901,9 +1069,17 @@ export function createInjector(
     const computation = (async () => {
       const selection = await selectFor(agent, userMessage)
       const memoryText =
-        selection.items.length === 0
+        selection.items.length === 0 &&
+        selection.projectItems.length === 0 &&
+        selection.threadItems.length === 0
           ? ''
-          : renderBlock(selection.items, hash, selection.truncated)
+          : renderBlock(
+              selection.items,
+              hash,
+              selection.truncated,
+              selection.projectItems,
+              selection.threadItems,
+            )
       const projectText = await projectTextFor(agent)
       let text = memoryText
       if (projectText !== '') {

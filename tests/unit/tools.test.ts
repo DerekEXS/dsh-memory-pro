@@ -594,7 +594,7 @@ test('a search that revives an L3 memory promotes it back to L2', async () => {
     )) as { id: string }
     const side = openDb(dataDir)
     try {
-      side.prepare("UPDATE memories SET tier = 3 WHERE id = ?").run(saved.id)
+      side.prepare("UPDATE memories SET tier = 3, pool = 'cold' WHERE id = ?").run(saved.id)
     } finally {
       side.close()
     }
@@ -881,7 +881,7 @@ test('persisted settings overrides are applied on the next plugin load', async (
         l1: `injectable detail ${index}`,
       })
     }
-    seedDb.prepare("UPDATE memories SET tier = 1 WHERE kind = 'decision'").run()
+    seedDb.prepare("UPDATE memories SET tier = 1, role = 'core' WHERE kind = 'decision'").run()
   } finally {
     seedDb.close()
   }

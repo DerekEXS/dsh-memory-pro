@@ -32,6 +32,10 @@ export interface HybridFilter {
   kind?: string | string[]
   /** Kinds excluded from both pools (project pointers by default). */
   excludeKind?: string | string[]
+  /** Physical pools to search; omitted means every pool at this layer. */
+  pool?: string | string[]
+  /** Retrieval roles to search; omitted means every role. */
+  role?: string | string[]
   /** Allowed memory tiers; an empty or omitted list means every tier. */
   tiers?: number[]
   /** Status to consider; defaults to `'active'`, `'all'` disables the check. */
@@ -63,6 +67,8 @@ export interface HybridDeps {
       projectKey?: string | null
       kind?: string | string[]
       excludeKind?: string | string[]
+      pool?: string | string[]
+      role?: string | string[]
       tiers?: number[]
       status?: 'active' | 'archived' | 'all'
       limit?: number
@@ -319,6 +325,8 @@ export function createHybridRetriever(deps: HybridDeps): {
         projectKey: filter.projectKey,
         kind: filter.kind,
         excludeKind: filter.excludeKind,
+        pool: filter.pool,
+        role: filter.role,
         tiers: filter.tiers,
         status: filter.status ?? 'active',
         limit: ftsLimit,

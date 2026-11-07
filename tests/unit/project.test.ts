@@ -782,9 +782,9 @@ test('the v4 migration makes a legacy raw-cwd project row visible to the injecto
       'anything',
     )
     assert.deepEqual(
-      selection.items.map((item) => item.id),
+      selection.projectItems.map((item) => item.id),
       [legacyId],
-      'the migrated row is found through the normalized session cwd',
+      'the migrated row is found through the normalized session cwd as an L2 project memory',
     )
   } finally {
     db.close()

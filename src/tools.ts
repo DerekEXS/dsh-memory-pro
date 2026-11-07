@@ -122,6 +122,19 @@ const SAVE_PARAMETERS = {
       type: 'object',
       description: 'Source pointer: sessionId, messageIds, file, lineRange, url or agentId.',
     },
+    role: {
+      type: 'string',
+      enum: ['core', 'project', 'thread', 'broad'],
+      description: 'v0.2 retrieval role; omitted means derive from scope/kind.',
+    },
+    threadKey: {
+      type: 'string',
+      description: 'Stable cross-session thread key (not a session id).',
+    },
+    source: {
+      type: 'string',
+      description: 'Writer source, for example desktop, acp or wechat.',
+    },
   },
   required: ['scope', 'kind', 'l0', 'l1'],
   additionalProperties: false,
@@ -207,7 +220,13 @@ const SEARCH_PARAMETERS = {
       type: 'integer',
       enum: [2, 3],
       description:
-        'Restrict to one pool: 2 = normal memories, 3 = cold storage. Omit to search L2 and fall back to L3.',
+        'Restrict to one legacy tier: 2 = normal memories, 3 = cold storage. Omit to search L2 and fall back to L3.',
+    },
+    pool: {
+      type: 'string',
+      enum: ['active', 'cold'],
+      description:
+        'Physical pool. Cold is never searched by default; pass "cold" to search archived memories explicitly.',
     },
     limit: { type: 'integer', description: 'Maximum number of memories to return.' },
   },
@@ -346,6 +365,8 @@ export interface MemoryToolsOptions {
   search?: MemorySearchService
   /** Provider configuration snapshot for `memory_stats`. */
   providers?: MemoryToolProviders
+  /** v0.2: reject non-project writes (ACP worker policy). */
+  writeProjectOnly?: boolean
   /** Vault collaborators; omitted means the vault tools are not registered. */
   vault?: VaultToolsOptions
   /**
@@ -487,6 +508,13 @@ function parseSearchArgs(args: unknown): SearchInput {
   // The filter is compared against stored project keys, so it goes through the
   // same canonicalizer every writer uses (R14a).
   if (project !== undefined) filter.projectKey = normalizeProjectKey(project)
+  const pool = optionalString(record, 'pool')
+  if (pool !== undefined) {
+    if (pool !== 'active' && pool !== 'cold') {
+      throw new Error('argument "pool" must be "active" or "cold"')
+    }
+    filter.pool = [pool]
+  }
   if (Object.keys(filter).length > 0) input.filter = filter
 
   const tier = record.tier
@@ -495,6 +523,8 @@ function parseSearchArgs(args: unknown): SearchInput {
     else if (tier === 3 || tier === 'L3') input.tier = 'L3'
     else throw new Error('argument "tier" must be 2 (L2) or 3 (L3)')
   }
+  // An explicit cold pool is a direct cold search: skip the L2 → L3 fallback.
+  if (pool === 'cold') input.tier = 'L3'
 
   const limit = optionalPositiveInteger(record, 'limit')
   if (limit !== undefined) input.limit = limit
@@ -621,6 +651,17 @@ function parseSaveArgs(args: unknown): SaveMemoryInput {
   const confidence = optionalScore(record, 'confidence')
   if (confidence !== undefined) input.confidence = confidence
   if (provenance !== undefined) input.provenance = provenance
+  const role = optionalString(record, 'role')
+  if (role !== undefined) {
+    if (!['core', 'project', 'thread', 'broad'].includes(role)) {
+      throw new Error('argument "role" must be one of core, project, thread, broad')
+    }
+    input.role = role as SaveMemoryInput['role']
+  }
+  const threadKey = optionalString(record, 'threadKey')
+  if (threadKey !== undefined) input.threadKey = threadKey
+  const source = optionalString(record, 'source')
+  if (source !== undefined) input.source = source
   return input
 }
 
@@ -2075,7 +2116,11 @@ export function createMemoryTools(
         render: (_args, value) => text(`Saved memory ${(value as { id: string }).id}`),
       },
       async execute(args: unknown): Promise<unknown> {
-        return { id: saveMemory(db, redactSaveInput(parseSaveArgs(args))) }
+        const input = redactSaveInput(parseSaveArgs(args))
+        if (options.writeProjectOnly === true && input.scope !== 'project') {
+          throw new Error('this profile may only write project-scoped memories')
+        }
+        return { id: saveMemory(db, input) }
       },
     },
     {

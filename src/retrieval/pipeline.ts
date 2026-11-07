@@ -142,6 +142,8 @@ export interface SearchFilter {
   projectKey?: string | null
   /** Restrict to one kind or a list of kinds, filtered inside both pools. */
   kind?: string | string[]
+  /** Physical pools to search; omitted means the tier's natural pool. */
+  pool?: string | string[]
   /** Status to consider; defaults to active. */
   status?: 'active' | 'archived' | 'all'
 }
@@ -510,6 +512,11 @@ function loadColdCandidates(
   if (excluded !== undefined && excluded.length > 0) {
     conditions.push(`kind NOT IN (${excluded.map(() => '?').join(', ')})`)
     parameters.push(...excluded)
+  }
+  const pools = filter.pool === undefined ? undefined : Array.isArray(filter.pool) ? filter.pool : [filter.pool]
+  if (pools !== undefined && pools.length > 0) {
+    conditions.push(`pool IN (${pools.map(() => '?').join(', ')})`)
+    parameters.push(...pools)
   }
   // Archived rows are excluded by default, exactly like the FTS and vector
   // pools; `all` is the only value that disables the status condition.
@@ -918,6 +925,7 @@ export function createPipeline(
       projectKey: input.filter?.projectKey,
       kind: input.filter?.kind,
       excludeKind: input.filter?.kind === undefined ? PROJECT_INDEX_KIND : undefined,
+      pool: input.filter?.pool ?? (tier === 3 ? ['cold', 'active'] : ['active']),
       tiers: [tier],
       status: input.filter?.status,
     }

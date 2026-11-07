@@ -18,6 +18,10 @@ export interface SearchFtsOptions {
   projectKey?: string | null
   /** Allowed memory kinds; an empty list means every kind. */
   kind?: string | string[]
+  /** Physical pools to search; omitted means active. */
+  pool?: string | string[]
+  /** Retrieval roles to search; omitted means every role. */
+  role?: string | string[]
   /** Kinds excluded from the search; used to keep project pointers out. */
   excludeKind?: string | string[]
   /** Allowed memory tiers; an empty or omitted list means every tier. */
@@ -131,6 +135,16 @@ export function searchFts(
   if (excludedKinds !== undefined) {
     conditions.push(`m.kind NOT IN (${excludedKinds.map(() => '?').join(', ')})`)
     parameters.push(...excludedKinds)
+  }
+  const pools = normalizeKinds(options.pool)
+  if (pools !== undefined) {
+    conditions.push(`m.pool IN (${pools.map(() => '?').join(', ')})`)
+    parameters.push(...pools)
+  }
+  const roles = normalizeKinds(options.role)
+  if (roles !== undefined) {
+    conditions.push(`m.role IN (${roles.map(() => '?').join(', ')})`)
+    parameters.push(...roles)
   }
   if (options.tiers !== undefined && options.tiers.length > 0) {
     conditions.push(`m.tier IN (${options.tiers.map(() => '?').join(', ')})`)

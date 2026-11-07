@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Vault API tests (T15): schema v6, the entry store, placeholder resolution,
  * automatic capture, HTTP-only `vault_use`, reveal approval, export/import and
  * the eight vault tools.
@@ -161,7 +161,7 @@ function auditRows(db: DatabaseSync, action: string): Array<{ actor: string; act
 test('schema v6 adds vault entry metadata columns and keeps v5 rows', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 6)
+    assert.equal(SCHEMA_VERSION, 7)
     migrate(db, 5)
     assert.equal(schemaVersionOf(db), '5')
     assert.deepEqual(

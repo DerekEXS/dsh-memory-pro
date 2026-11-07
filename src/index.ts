@@ -73,6 +73,7 @@ import { applyRevivals } from './tiers.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets, replaceSecrets, scanSecrets, type AutoCaptureHook } from './util/redact.ts'
 import { createRuntimeLogger, type RuntimeLogger } from './util/log.ts'
+import { refreshThreadDigest } from './thread.ts'
 import { nowMs } from './util/time.ts'
 import type { ScryptParams } from './vault/crypto.ts'
 import { createVault, VAULT_KEY_FILE, VaultError, type Vault, type VaultConfig } from './vault/keyguard.ts'
@@ -675,6 +676,8 @@ interface PersistDeps {
   similarity: SimilarityRuntime | null
   /** Generator used for dedupe decisions (the extraction route). */
   generate: LlmJsonGenerator
+  /** v0.2 write policy: ACP workers may only add project-scoped memories. */
+  writePolicy?: { projectOnly: boolean }
 }
 
 /** Audit actor recorded for every automatic write. */
@@ -752,6 +755,7 @@ function memoryInputOf(
     importance: candidate.importance,
     confidence: candidate.confidence,
     provenance: provenanceOf(candidate, payload),
+    ...(scope === 'project' ? { role: 'project' as const } : {}),
   }
 }
 
@@ -1097,6 +1101,7 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
   if (admitted.length === 0) return
 
   const { scope, projectKey } = scopeOf(payload)
+  if (deps.writePolicy?.projectOnly === true && scope !== 'project') return
   const topK =
     typeof extraction.dedupTopK === 'number' && Number.isFinite(extraction.dedupTopK)
       ? Math.min(MAX_DEDUP_TOP_K, Math.max(0, Math.floor(extraction.dedupTopK)))
@@ -2018,12 +2023,22 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           extraction,
           similarity: similarityFor(),
           generate,
+          writePolicy: config.write,
         })
         pluginLogger?.info('extraction turn persisted', {
           sessionId: payload.sessionId,
           messages: payload.messageIds.length,
           candidates: candidates.length,
         })
+        if (payload.projectKey !== undefined) {
+          try {
+            refreshThreadDigest({ db, projectKey: payload.projectKey })
+          } catch (error) {
+            pluginLogger?.warn('thread digest refresh failed', {
+              error: error instanceof Error ? error.message : String(error),
+            })
+          }
+        }
       } catch (error) {
         pluginLogger?.error('extraction failed', {
           sessionId: payload.sessionId,
@@ -2090,6 +2105,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       embeddingConfigured: isEmbeddingConfigured(config),
       rerankConfigured: isRerankConfigured(config),
     },
+    writeProjectOnly: config.write.projectOnly,
     vault: vaultTools,
     // `memory_reindex` shares the one retrieval runtime: no second embedder is
     // ever constructed, and a missing provider degrades instead of failing.

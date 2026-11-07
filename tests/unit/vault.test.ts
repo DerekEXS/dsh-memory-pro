@@ -1,4 +1,4 @@
-import { after, test } from 'node:test'
+﻿import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -1207,12 +1207,12 @@ test('injection text keeps placeholders while a resolver can reveal them', () =>
 // Schema v5/v6
 // ---------------------------------------------------------------------------
 
-test('schema v6 gives vault_entries its final columns on a fresh database', () => {
+test('schema v7 gives vault_entries its final columns on a fresh database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 6)
+    assert.equal(SCHEMA_VERSION, 7)
     migrate(db)
-    assert.equal(schemaVersionOf(db), '6')
+    assert.equal(schemaVersionOf(db), '7')
     const columns = tableColumns(db, 'vault_entries')
     for (const column of [
       'id',
