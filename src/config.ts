@@ -31,6 +31,17 @@ export const Config = z.object({
        * `0` disables L1 injection entirely.
        */
       l1MaxTokens: z.natural().default(1200),
+      /**
+       * Maximum number of automatically promoted (not pinned) L1 memories in
+       * one block. Pinned memories are always injected; this cap keeps a
+       * promoted set from crowding out identity/user-pinned entries.
+       */
+      promotedL1MaxItems: z.natural().default(4),
+      /**
+       * Minimum normalized query relevance for an automatically promoted L1
+       * memory. Pinned memories ignore this threshold. `0` disables gating.
+       */
+      l1MinRelevance: z.percent().default(0.2),
       /** System-prompt section order. */
       order: z.natural().default(100),
       includeProjectMemories: z.boolean().default(true),
@@ -147,7 +158,7 @@ export const Config = z.object({
       apiKeyRef: z.string().default('bailian'),
       temperature: z.number().min(0).max(2).default(0),
       thinking: z.boolean().default(false),
-      maxInputTokens: z.natural().default(6000),
+      maxInputTokens: z.natural().max(32000).default(6000),
       minNewMessages: z.natural().default(2),
       dedupThreshold: z.percent().default(0.7),
       /** Similar memories considered by the dedupe model per candidate. */

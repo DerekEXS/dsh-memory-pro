@@ -38,6 +38,8 @@ matters.
 | `injectMaxTokens` | `1200` | Token budget for the whole injected memory block. |
 | `l1MaxItems` | `12` | Maximum L1 memories in the block; `0` disables L1 injection. |
 | `l1MaxTokens` | `1200` | Token budget of the L1 part; `0` disables L1 injection. |
+| `promotedL1MaxItems` | `4` | Maximum automatically promoted (not pinned) L1 rows per block. Pinned rows ignore this cap. |
+| `l1MinRelevance` | `0.2` | Minimum normalized query relevance for a promoted L1 row; pinned rows bypass it. `0` disables gating. |
 | `order` | `100` | Order of the static memory-usage system-prompt section. |
 | `includeProjectMemories` | `true` | Include project-scoped memories for the current workspace. |
 | `includeProjectIndex` | `true` | Include the `<project-context>` block. |
@@ -193,7 +195,7 @@ real native install must pass.
 | `apiKeyRef` | `bailian` | Reserved for a dedicated provider adapter; the built-in route uses the DSH `llm` service and its credentials. |
 | `temperature` | `0` | Sampling temperature (0–2). |
 | `thinking` | `false` | Reserved for a dedicated adapter; the built-in `llm.stream` route has no thinking toggle. |
-| `maxInputTokens` | `6000` | Input budget for one extraction call. |
+| `maxInputTokens` | `6000` | Input budget for one extraction call; capped at `32000`. |
 | `minNewMessages` | `2` | Minimum new messages before a turn is eligible for extraction. |
 | `dedupThreshold` | `0.7` | Cosine similarity above which an existing memory is a dedupe candidate. |
 | `dedupTopK` | `3` | Similar memories offered to the dedupe decision per candidate. |

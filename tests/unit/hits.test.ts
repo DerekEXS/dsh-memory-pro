@@ -60,8 +60,8 @@ test('recordHit marks injections with last_injected_at', () => {
     recordHit(db, id, 'inject', { now: NOW })
 
     const row = getMemory(db, id)!
-    assert.equal(row.hitCount, 1)
-    assert.equal(row.lastHitAt, NOW)
+    assert.equal(row.hitCount, 0, 'an injection is exposure, not a use')
+    assert.equal(row.lastHitAt, null, 'an injection must not refresh the use clock')
     assert.equal(row.lastInjectedAt, NOW)
     assert.deepEqual(hitRows(db, id), [{ at: NOW, kind: 'inject' }])
   } finally {
@@ -78,7 +78,7 @@ test('recordHit keeps last_injected_at when the new hit is not an injection', ()
     recordHit(db, id, 'manual', { now: NOW })
 
     const row = getMemory(db, id)!
-    assert.equal(row.hitCount, 2)
+    assert.equal(row.hitCount, 1)
     assert.equal(row.lastHitAt, NOW)
     assert.equal(row.lastInjectedAt, NOW - MINUTE)
   } finally {

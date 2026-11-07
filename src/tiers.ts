@@ -153,16 +153,30 @@ export function evaluateTiers(db: DatabaseSync, now: number, cfg: TierConfig): T
     .prepare(
       `SELECT memory_id AS id, COUNT(*) AS hits
          FROM memory_hits
-        WHERE at >= ?
+        WHERE at >= ? AND kind IN ('tool', 'manual')
         GROUP BY memory_id`,
     )
     .all(promoteStart)) {
     promoteCounts.set(String(row.id), Number(row.hits))
   }
 
+  // Injection is exposure, not use. Tier survival reads the last real use so a
+  // memory that is only re-injected each turn still ages out of L1.
+  const lastUsed = new Map<string, number>()
+  for (const row of db
+    .prepare(
+      `SELECT memory_id AS id, MAX(at) AS last
+         FROM memory_hits
+        WHERE kind IN ('tool', 'manual')
+        GROUP BY memory_id`,
+    )
+    .all()) {
+    lastUsed.set(String(row.id), Number(row.last))
+  }
+
   const recentlyHit = new Set<string>()
   for (const row of db
-    .prepare('SELECT DISTINCT memory_id AS id FROM memory_hits WHERE at >= ?')
+    .prepare("SELECT DISTINCT memory_id AS id FROM memory_hits WHERE at >= ? AND kind IN ('tool', 'manual')")
     .all(reviveStart)) {
     recentlyHit.add(String(row.id))
   }
@@ -184,7 +198,10 @@ export function evaluateTiers(db: DatabaseSync, now: number, cfg: TierConfig): T
   for (const row of rows) {
     const id = String(row.id)
     const tier = numberOr(row.tier, 2)
-    const lastActivity = lastActivityOf(row.last_hit_at, row.updated_at)
+    const lastActivity = Math.max(
+      lastUsed.get(id) ?? 0,
+      lastActivityOf(row.last_hit_at, row.updated_at),
+    )
 
     if (tier === 1) {
       if (lastActivity < windowStart(at, cfg.l1IdleDays)) {

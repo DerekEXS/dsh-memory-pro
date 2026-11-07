@@ -126,6 +126,28 @@ test('evaluateTiers uses last_hit_at as last activity when it is set', () => {
   })
 })
 
+test('injection hits cannot promote an L2 row', () => {
+  withDb((db) => {
+    const l2 = makeMemory(db, 'inject-only l2')
+    place(db, l2, { tier: 2, updatedAt: NOW - 60 * DAY })
+    recordHit(db, l2, 'inject', { now: NOW })
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [
+      { id: l2, from: 2, to: 3, reason: 'l2-idle' },
+    ])
+  })
+})
+
+test('injection hits cannot keep an L1 row alive', () => {
+  withDb((db) => {
+    const l1 = makeMemory(db, 'inject-only l1')
+    place(db, l1, { tier: 1, updatedAt: NOW - 60 * DAY })
+    recordHit(db, l1, 'inject', { now: NOW })
+    assert.deepEqual(evaluateTiers(db, NOW, CFG), [
+      { id: l1, from: 1, to: 2, reason: 'l1-idle' },
+    ])
+  })
+})
+
 test('evaluateTiers demotes an idle L2 memory to L3', () => {
   withDb((db) => {
     const id = makeMemory(db, 'idle l2')
@@ -144,6 +166,7 @@ test('evaluateTiers promotes an L2 memory with enough hits inside the window', (
     recordHit(db, id, 'tool', { now: NOW - 20 * DAY })
     recordHit(db, id, 'inject', { now: NOW - 10 * DAY })
     recordHit(db, id, 'manual', { now: NOW - DAY })
+    recordHit(db, id, 'manual', { now: NOW })
 
     assert.deepEqual(evaluateTiers(db, NOW, CFG), [
       { id, from: 2, to: 1, reason: 'promote' },

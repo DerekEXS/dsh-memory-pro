@@ -108,6 +108,11 @@ export function recordHits(
             last_injected_at = CASE WHEN ? = 'inject' THEN ? ELSE last_injected_at END
       WHERE id = ?`,
   )
+  // An injection is an exposure, not a use: it must not inflate `hit_count` or
+  // move `last_hit_at`, because tier promotion and L1 idle demotion read those
+  // values. Otherwise every injected L1 row proves itself useful each turn and
+  // can never age out (the self-reinforcing L1 lock).
+  const injectStatement = db.prepare('UPDATE memories SET last_injected_at = ? WHERE id = ?')
   const insertStatement = db.prepare(
     'INSERT INTO memory_hits (memory_id, at, kind) VALUES (?, ?, ?)',
   )
@@ -122,7 +127,9 @@ export function recordHits(
         const recent = recentStatement.get(id, kind, now - window)
         if (recent !== undefined) continue
       }
-      const updated = updateStatement.run(now, kind, now, id)
+      const updated = kind === 'inject'
+        ? injectStatement.run(now, id)
+        : updateStatement.run(now, kind, now, id)
       if (Number(updated.changes) === 0) continue
       insertStatement.run(id, now, kind)
       recorded += 1

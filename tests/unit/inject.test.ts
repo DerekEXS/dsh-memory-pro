@@ -45,6 +45,7 @@ interface MemoryOptions {
   projectKey?: string
   importance?: number
   promoteScore?: number
+  pinned?: boolean
 }
 
 /** Save one memory and force it into the L1 tier with a fixed update time. */
@@ -57,7 +58,8 @@ function saveL1(db: DatabaseSync, options: MemoryOptions = {}): string {
     projectKey: options.projectKey,
     importance: options.importance,
   })
-  db.prepare('UPDATE memories SET tier = 1, promote_score = ?, updated_at = ? WHERE id = ?').run(
+  db.prepare('UPDATE memories SET tier = 1, pinned = ?, promote_score = ?, updated_at = ? WHERE id = ?').run(
+    options.pinned === false ? 0 : 1,
     options.promoteScore ?? 0,
     UPDATED_AT,
     id,
@@ -545,7 +547,7 @@ test('the rendered block is cached per agent until its ttl expires', async () =>
     const injector = createInjector({ db, now: () => now }, injectionConfig())
     const agent = makeAgent()
     const hitCount = () =>
-      (db.prepare('SELECT hit_count AS total FROM memories WHERE id = ?').get(id) as {
+      (db.prepare("SELECT COUNT(*) AS total FROM memory_hits WHERE memory_id = ? AND kind = 'inject'").get(id) as {
         total: number
       }).total
 
@@ -574,7 +576,7 @@ test('the per-agent block cache is capped so a long-lived process does not keep 
     const id = saveL1(db, { l0: 'Prefers dark mode' })
     const injector = createInjector({ db }, injectionConfig())
     const hitCount = () =>
-      (db.prepare('SELECT hit_count AS total FROM memories WHERE id = ?').get(id) as {
+      (db.prepare("SELECT COUNT(*) AS total FROM memory_hits WHERE memory_id = ? AND kind = 'inject'").get(id) as {
         total: number
       }).total
     const ask = (agent: FakeAgent) =>
@@ -609,7 +611,7 @@ test('concurrent pre-steps of the same turn share one selection and one hit', as
     assert.equal(memoryTexts(first).length, 2)
     assert.equal(memoryTexts(second).length, 2)
     const hitTotal = db
-      .prepare('SELECT hit_count AS total FROM memories WHERE id = ?')
+      .prepare("SELECT COUNT(*) AS total FROM memory_hits WHERE memory_id = ? AND kind = 'inject'")
       .get(id) as { total: number }
     assert.equal(hitTotal.total, 1, 'in-flight dedupe keeps the hit count at one')
   } finally {
@@ -636,7 +638,7 @@ test('a user turn records exactly one injection hit per selected memory', async 
         .prepare('SELECT COUNT(*) AS total FROM memory_hits WHERE kind = ?')
         .get('inject') as { total: number }
     const hitCount = (id: string) =>
-      (db.prepare('SELECT hit_count AS total FROM memories WHERE id = ?').get(id) as { total: number })
+      (db.prepare("SELECT COUNT(*) AS total FROM memory_hits WHERE memory_id = ? AND kind = 'inject'").get(id) as { total: number })
         .total
 
     assert.equal(hits().total, 2)
@@ -972,6 +974,27 @@ test('the rendered block cache key includes the project key of the agent cwd', a
     assert.ok(!memoryTexts(second)[0].includes('E:/repo-a'), 'the stale block is not served')
     assert.ok(memoryTexts(second)[0].includes('E:/repo-b'))
     assert.deepEqual(calls, ['E:/repo-a', 'E:/repo-b'], 'a cwd change misses the cache')
+  } finally {
+    db.close()
+  }
+})
+
+test('pinned l1 memories always inject while promoted rows obey their cap', async () => {
+  const db = makeDb()
+  try {
+    const pinned = saveL1(db, { l0: 'Pinned identity', pinned: true })
+    for (let index = 1; index <= 6; index += 1) {
+      saveL1(db, { l0: `Promoted ${index}`, pinned: false, promoteScore: 1 - index / 10 })
+    }
+
+    const injector = createInjector(
+      { db },
+      injectionConfig({ promotedL1MaxItems: 2, l1MaxItems: 10 }),
+    )
+    const selection = await injector.selectFor(makeAgent(), 'anything')
+    const ids = idsOf(selection)
+    assert.ok(ids.includes(pinned), 'the pinned memory is always present')
+    assert.equal(ids.length, 3, 'two promoted rows plus the pinned row')
   } finally {
     db.close()
   }

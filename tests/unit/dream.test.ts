@@ -171,7 +171,7 @@ test('runMechanical prunes hits, moves tiers, archives the forgotten and reports
     )
     db.prepare('INSERT INTO memory_hits (memory_id, at, kind) VALUES (?, ?, ?)').run(
       idleL1,
-      NOW - DAY,
+      NOW - 20 * DAY,
       'tool',
     )
 
@@ -195,7 +195,7 @@ test('runMechanical prunes hits, moves tiers, archives the forgotten and reports
       .all(idleL1)
     assert.deepEqual(
       retained.map((row) => Number(row.at)),
-      [NOW - DAY],
+      [NOW - 20 * DAY],
       'only hits outside the retention window are pruned',
     )
 

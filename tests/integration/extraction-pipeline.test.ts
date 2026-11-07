@@ -1231,7 +1231,7 @@ test('a failure mid-batch rolls every write back', async () => {
 
     await waitFor(() => harness.warnings.length > 0, 'a batch failure warning')
     assert.equal(memoryCount(dataDir), 0, 'the whole batch is rolled back')
-    assert.equal(auditCount(dataDir), 0, 'audit rows are rolled back with the memories')
+    assert.equal(auditCount(dataDir), 1, 'the failure itself is audited, the memories are rolled back')
     const logged = harness.warnings
       .map((entry) => (Array.isArray(entry) ? entry.join(' ') : String(entry)))
       .join('\n')

@@ -763,7 +763,7 @@ const MUTABLE_FIELDS: readonly MutableField[] = [
   stringField('extraction.provider', 200),
   stringField('extraction.model', 200),
   numberField('extraction.temperature', 0, 2),
-  integerField('extraction.maxInputTokens', 100, 1000000),
+  integerField('extraction.maxInputTokens', 100, 32000),
   integerField('extraction.minNewMessages', 0, 100),
   integerField('extraction.debounceMs', 0, 600000),
   integerField('extraction.maxCandidates', 1, 50),

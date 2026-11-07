@@ -35,6 +35,8 @@ Web 设置页可以把**白名单子集**持久化为数据库覆盖值。它们
 | `injectMaxTokens` | `1200` | 整个注入记忆区块的 token 预算。 |
 | `l1MaxItems` | `12` | 区块中 L1 记忆条数上限；`0` 关闭 L1 注入。 |
 | `l1MaxTokens` | `1200` | L1 部分的 token 预算；`0` 关闭 L1 注入。 |
+| `promotedL1MaxItems` | `4` | 每个区块中自动升层（非 pinned）L1 记忆条数上限；pinned 不受此限制。 |
+| `l1MinRelevance` | `0.2` | 自动升层 L1 记忆的最低归一化相关性；pinned 不受限制，`0` 关闭门控。 |
 | `order` | `100` | 静态记忆使用说明在 system prompt 中的顺序。 |
 | `includeProjectMemories` | `true` | 是否注入当前 workspace 的 project scope 记忆。 |
 | `includeProjectIndex` | `true` | 是否注入 `<project-context>` 区块。 |
@@ -186,7 +188,7 @@ L3 冷池的可选 LanceDB 镜像。SQLite 始终是唯一权威：镜像只存 
 | `apiKeyRef` | `bailian` | 预留给专用 provider 适配器；内置路由使用 DSH `llm` 服务及其凭据。 |
 | `temperature` | `0` | 采样温度（0–2）。 |
 | `thinking` | `false` | 预留给专用适配器；内置 `llm.stream` 路由没有 thinking 开关。 |
-| `maxInputTokens` | `6000` | 单次抽取调用的输入预算。 |
+| `maxInputTokens` | `6000` | 单次抽取调用的输入预算，上限 `32000`。 |
 | `minNewMessages` | `2` | 一轮对话至少新增多少条消息才有资格抽取。 |
 | `dedupThreshold` | `0.7` | 余弦相似度高于该值时，已有记忆成为判重候选。 |
 | `dedupTopK` | `3` | 每条候选最多拿多少条相似记忆给判重模型。 |

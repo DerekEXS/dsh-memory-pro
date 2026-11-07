@@ -72,6 +72,7 @@ import { applySettingsOverrides, readSettingsOverrides } from './remote.ts'
 import { applyRevivals } from './tiers.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets, replaceSecrets, scanSecrets, type AutoCaptureHook } from './util/redact.ts'
+import { createRuntimeLogger, type RuntimeLogger } from './util/log.ts'
 import { nowMs } from './util/time.ts'
 import type { ScryptParams } from './vault/crypto.ts'
 import { createVault, VAULT_KEY_FILE, VaultError, type Vault, type VaultConfig } from './vault/keyguard.ts'
@@ -362,7 +363,11 @@ function warnExtraction(ctx: Context, message: string, error?: unknown): void {
   } catch {
     // Logging must never become the failure it reports.
   }
+  pluginLogger?.warn(line)
 }
+
+/** Rolling per-plugin log; installed by {@link apply}, absent before it runs. */
+let pluginLogger: RuntimeLogger | undefined
 
 /**
  * Structural view of one host slash-command registration (design §7 UI, M4).
@@ -1228,6 +1233,14 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   // `dataDir` is not settings-mutable (no MUTABLE_FIELDS path), so these paths stay pre-override.
   const dataDir = resolveDataDir(config.dataDir)
   const db = openDb(dataDir)
+  pluginLogger = createRuntimeLogger({ dir: join(dataDir, 'logs') })
+  pluginLogger.info('plugin loaded', {
+    dataDir,
+    extraction: `${config.extraction.provider}/${config.extraction.model}`,
+    embedding: isEmbeddingConfigured(config),
+    rerank: config.rerank.enabled !== false,
+    injection: config.injection.enabled !== false,
+  })
   const lockPath = join(dataDir, 'memory.lock')
 
   // Settings saved from the Web settings page are persisted in
@@ -1731,9 +1744,29 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           coldLimit: coldConfig.maxEntries,
         }),
   })
+  const runDreamLogged = async (trigger: Parameters<typeof runDream>[0]) => {
+    const startedAt = Date.now()
+    pluginLogger?.info('dream run start', { trigger })
+    try {
+      const stats = await runDream(trigger)
+      pluginLogger?.info('dream run done', {
+        trigger,
+        durationMs: Date.now() - startedAt,
+        stats,
+      })
+      return stats
+    } catch (error) {
+      pluginLogger?.error('dream run failed', {
+        trigger,
+        durationMs: Date.now() - startedAt,
+        error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      })
+      throw error
+    }
+  }
   const dreamTimer = deps.schedulerTimer ?? hostTimerOf(ctx)
   const dreamScheduler = createDreamScheduler({
-    run: runDream,
+    run: runDreamLogged,
     dailyAt: config.dream.dailyAt,
     idleMinutes: config.dream.idleMinutes,
     enabled: config.dream.enabled,
@@ -1978,7 +2011,28 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           similarity: similarityFor(),
           generate,
         })
+        pluginLogger?.info('extraction turn persisted', {
+          sessionId: payload.sessionId,
+          messages: payload.messageIds.length,
+          candidates: candidates.length,
+        })
       } catch (error) {
+        pluginLogger?.error('extraction failed', {
+          sessionId: payload.sessionId,
+          error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        })
+        try {
+          recordAudit(db, {
+            actor: 'extraction',
+            action: 'extract-error',
+            detail: {
+              sessionId: payload.sessionId,
+              reason: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+            },
+          })
+        } catch {
+          // The failure is already logged; an audit write must not add a second one.
+        }
         warnExtraction(ctx, 'memory extraction failed', error)
       }
     }
