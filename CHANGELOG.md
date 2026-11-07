@@ -5,6 +5,31 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.2.0 — 2026-11-08
+
+### Added
+
+- Two physical pools (`active`, `cold`) and four roles (`core`, `project`, `thread`, `broad`) on
+  schema v7, with a one-time migration that keeps the legacy numeric tier read-only for one release.
+- Automatic L2 project recall: project-role memories are ranked per turn against the user message
+  under their own item/token budget, so cross-session project context no longer depends on the agent
+  searching manually.
+- Cross-session thread digests (`kind = thread_digest`, role `thread`) refreshed from recent project
+  memories and injected only on a first turn, a continuation keyword or a project mention.
+- Explicit cold-pool search through `memory_search({ pool: "cold" })`; cold is never searched or
+  injected by default.
+- Dream lifecycle now archives stale active memories into the cold pool by real use (`coldAfterDays`,
+  default 90) instead of promoting numeric tiers.
+- Profile write policy: `write.projectOnly` and `write.source` let a shared ACP worker add
+  project-scoped memories while rejecting core/global writes.
+- Extraction retries once with a stricter JSON instruction when the first response is not valid
+  JSON, and now requests a larger output budget.
+
+### Changed
+
+- The Tier board is a read-only legacy view for the migration release and explains the pool/role
+  mapping; promote/demote/pin actions are hidden.
+
 ## Unreleased
 
 ### Fixed

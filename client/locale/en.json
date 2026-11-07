@@ -195,6 +195,7 @@
     "tabDream": "Dream & health",
     "tiersTitle": "Tier board",
     "tiersIntro": "L1 memories are injected automatically, L2 is the working set and L3 is the cold pool. Manual moves are audited; pinned memories are exempt from automatic transitions.",
+    "tierLegacyNote": "Read-only legacy view for the v0.2 migration: pool/role now decide injection and search; promote/demote actions are disabled for one release.",
     "tierL1": "L1 · Injected",
     "tierL2": "L2 · Working set",
     "tierL3": "L3 · Cold pool",

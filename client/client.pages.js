@@ -2405,27 +2405,6 @@ window.__ModuleLoader__.load({
                         h('span', null, `${t('colUpdated')}: ${formatTime(item.updatedAt, t('none'))}`),
                         item.pinned ? h(Badge, { tone: 'on' }, t('pinned')) : null,
                       ),
-                      h(
-                        'div',
-                        { style: styles.rowActions },
-                        h(SmallButton, {
-                          label: t('promote'),
-                          title: item.tier === 1 ? t('tierBoundaryTop') : undefined,
-                          disabled: item.pinned || item.tier === 1 || props.busy === item.id,
-                          onClick: () => props.onAct('promote', item.id),
-                        }),
-                        h(SmallButton, {
-                          label: t('demote'),
-                          title: item.tier === 3 ? t('tierBoundaryBottom') : undefined,
-                          disabled: item.pinned || item.tier === 3 || props.busy === item.id,
-                          onClick: () => props.onAct('demote', item.id),
-                        }),
-                        h(SmallButton, {
-                          label: item.pinned ? t('unpin') : t('pin'),
-                          disabled: props.busy === item.id,
-                          onClick: () => props.onPin(item.id, item.pinned !== true),
-                        }),
-                      ),
                     ),
                   ),
                 ),
@@ -2543,6 +2522,7 @@ window.__ModuleLoader__.load({
             { style: styles.page },
             h('h1', { style: styles.pageTitle }, t('tiersTitle')),
             h('p', { style: styles.pageLead }, t('tiersIntro')),
+            h('p', { style: styles.hint }, t('tierLegacyNote')),
 
             h(
               'div',
@@ -3951,6 +3931,7 @@ window.__ModuleLoader__.load({
         "tabDream": "Dream & health",
         "tiersTitle": "Tier board",
         "tiersIntro": "L1 memories are injected automatically, L2 is the working set and L3 is the cold pool. Manual moves are audited; pinned memories are exempt from automatic transitions.",
+        "tierLegacyNote": "Read-only legacy view for the v0.2 migration: pool/role now decide injection and search; promote/demote actions are disabled for one release.",
         "tierL1": "L1 · Injected",
         "tierL2": "L2 · Working set",
         "tierL3": "L3 · Cold pool",
@@ -4314,6 +4295,7 @@ window.__ModuleLoader__.load({
         "tabDream": "梦境与健康",
         "tiersTitle": "分级看板",
         "tiersIntro": "L1 记忆会自动注入，L2 是工作集，L3 是冷池。手动升降会写入审计；已固定的记忆不参与自动升降。",
+        "tierLegacyNote": "v0.2 迁移期的只读旧视图：注入与检索已由 pool/role 决定；promote/demote 操作保留一个版本后移除。",
         "tierL1": "L1 · 自动注入",
         "tierL2": "L2 · 工作集",
         "tierL3": "L3 · 冷池",

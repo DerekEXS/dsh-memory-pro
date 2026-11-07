@@ -838,9 +838,13 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   // never reads a secret/ciphertext field from a response and masks its input,
   // and the dream page uses the health/history/run methods.
   const tiersSource = readFileSync(join(root, 'client', 'pages', 'tiers.js'), 'utf8')
-  for (const call of ['tierBoard', 'promote', 'demote', 'pin', 'dreamRun']) {
+  for (const call of ['tierBoard', 'dreamRun']) {
     assert.ok(tiersSource.includes(`'${call}'`), `tiers.js calls ${call}`)
   }
+  assert.ok(
+    tiersSource.includes("t('tierLegacyNote')"),
+    'the v0.2 tier board is the read-only legacy view',
+  )
   const vaultSource = readFileSync(join(root, 'client', 'pages', 'vault.js'), 'utf8')
   for (const call of ['vaultStatus', 'vaultUnlock', 'vaultLock', 'vaultList', 'vaultAdd', 'vaultRotate', 'vaultSetAllowlist', 'vaultRemove', 'vaultAudit']) {
     assert.ok(vaultSource.includes(`'${call}'`), `vault.js calls ${call}`)

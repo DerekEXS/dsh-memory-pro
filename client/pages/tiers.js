@@ -97,27 +97,6 @@ function TierColumn(props) {
                 h('span', null, `${t('colUpdated')}: ${formatTime(item.updatedAt, t('none'))}`),
                 item.pinned ? h(Badge, { tone: 'on' }, t('pinned')) : null,
               ),
-              h(
-                'div',
-                { style: styles.rowActions },
-                h(SmallButton, {
-                  label: t('promote'),
-                  title: item.tier === 1 ? t('tierBoundaryTop') : undefined,
-                  disabled: item.pinned || item.tier === 1 || props.busy === item.id,
-                  onClick: () => props.onAct('promote', item.id),
-                }),
-                h(SmallButton, {
-                  label: t('demote'),
-                  title: item.tier === 3 ? t('tierBoundaryBottom') : undefined,
-                  disabled: item.pinned || item.tier === 3 || props.busy === item.id,
-                  onClick: () => props.onAct('demote', item.id),
-                }),
-                h(SmallButton, {
-                  label: item.pinned ? t('unpin') : t('pin'),
-                  disabled: props.busy === item.id,
-                  onClick: () => props.onPin(item.id, item.pinned !== true),
-                }),
-              ),
             ),
           ),
         ),
@@ -235,6 +214,7 @@ function TiersPage(props) {
     { style: styles.page },
     h('h1', { style: styles.pageTitle }, t('tiersTitle')),
     h('p', { style: styles.pageLead }, t('tiersIntro')),
+    h('p', { style: styles.hint }, t('tierLegacyNote')),
 
     h(
       'div',
