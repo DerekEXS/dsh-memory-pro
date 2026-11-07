@@ -619,7 +619,7 @@ function createLlmGenerator(
         // Without an explicit cap the provider may use a small default and
         // truncate the JSON mid-object (`invalid-json`). The extractor itself
         // bounds the input; the answer is at most `maxCandidates` short rows.
-        maxTokens: 4096,
+        maxTokens: 8192,
       }
       if (request.signal !== undefined) options.signal = request.signal
 
@@ -2043,6 +2043,10 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         pluginLogger?.error('extraction failed', {
           sessionId: payload.sessionId,
           error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+          detail:
+            error instanceof Error && 'detail' in error
+              ? String((error as { detail?: unknown }).detail ?? '')
+              : undefined,
         })
         try {
           recordAudit(db, {
