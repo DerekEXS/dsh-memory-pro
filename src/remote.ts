@@ -478,6 +478,8 @@ export interface SettingsView {
     injectMaxTokens: number
     l1MaxItems: number
     l1MaxTokens: number
+    promotedL1MaxItems: number
+    l1MinRelevance: number
     order: number
     includeProjectMemories: boolean
     includeProjectIndex: boolean
@@ -770,6 +772,8 @@ const MUTABLE_FIELDS: readonly MutableField[] = [
   booleanField('injection.enabled'),
   integerField('injection.l1MaxItems', 0, 1000),
   integerField('injection.l1MaxTokens', 0, 100000),
+  integerField('injection.promotedL1MaxItems', 0, 100),
+  numberField('injection.l1MinRelevance', 0, 1),
   integerField('retrieval.topK', 1, 100),
   integerField('retrieval.candidateLimit', 1, 500),
   integerField('retrieval.decayHalfLifeDays', 0, 3650),
@@ -1391,6 +1395,8 @@ export class MemoryRemote extends TypertRemoteService {
         injectMaxTokens: numberOf(read, 'injection.injectMaxTokens'),
         l1MaxItems: numberOf(read, 'injection.l1MaxItems'),
         l1MaxTokens: numberOf(read, 'injection.l1MaxTokens'),
+        promotedL1MaxItems: numberOf(read, 'injection.promotedL1MaxItems'),
+        l1MinRelevance: numberOf(read, 'injection.l1MinRelevance'),
         order: numberOf(read, 'injection.order'),
         includeProjectMemories: booleanOf(read, 'injection.includeProjectMemories'),
         includeProjectIndex: booleanOf(read, 'injection.includeProjectIndex'),

@@ -353,6 +353,8 @@ test('every settings field setSettings accepts is applied by applySettingsOverri
     'injection.enabled': false,
     'injection.l1MaxItems': 4,
     'injection.l1MaxTokens': 400,
+    'injection.promotedL1MaxItems': 3,
+    'injection.l1MinRelevance': 0.25,
     'retrieval.topK': 3,
     'retrieval.candidateLimit': 9,
     'retrieval.decayHalfLifeDays': 2,
@@ -364,7 +366,7 @@ test('every settings field setSettings accepts is applied by applySettingsOverri
   }
   assert.equal(
     MUTABLE_SETTINGS_PATHS.length,
-    34,
+    36,
     'the model configuration page adds 23 editable model fields to the original 11',
   )
   assert.deepEqual(

@@ -65,6 +65,8 @@
     "injectionEnabled": "启用",
     "l1MaxItems": "L1 最大条数",
     "l1MaxTokens": "L1 最大 token",
+    "promotedL1MaxItems": "自动升层 L1 最大条数",
+    "l1MinRelevance": "自动升层 L1 最低相关性",
     "retrievalTitle": "检索",
     "retrievalHint": "结果规模与排序参数",
     "topK": "返回条数",

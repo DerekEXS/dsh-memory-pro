@@ -1234,13 +1234,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   const dataDir = resolveDataDir(config.dataDir)
   const db = openDb(dataDir)
   pluginLogger = createRuntimeLogger({ dir: join(dataDir, 'logs') })
-  pluginLogger.info('plugin loaded', {
-    dataDir,
-    extraction: `${config.extraction.provider}/${config.extraction.model}`,
-    embedding: isEmbeddingConfigured(config),
-    rerank: config.rerank.enabled !== false,
-    injection: config.injection.enabled !== false,
-  })
+  pluginLogger.info('plugin starting', { dataDir })
   const lockPath = join(dataDir, 'memory.lock')
 
   // Settings saved from the Web settings page are persisted in
@@ -1261,6 +1255,16 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       } ignored`,
     )
   }
+  pluginLogger.info('plugin loaded', {
+    dataDir,
+    appliedOverrides: effective.applied.length,
+    ignoredOverrides: effective.ignored.length,
+    extraction: `${config.extraction.provider}/${config.extraction.model}`,
+    embedding: isEmbeddingConfigured(config),
+    rerank: config.rerank.enabled !== false,
+    injection: config.injection.enabled !== false,
+    l1MaxTokens: config.injection.l1MaxTokens,
+  })
 
   // Optional L3 vector mirror (Task 19/M8). `retrieval.cold.enabled` is off by
   // default, so a bare install never imports the native dependency and never

@@ -65,6 +65,8 @@
     "injectionEnabled": "Enabled",
     "l1MaxItems": "L1 max items",
     "l1MaxTokens": "L1 max tokens",
+    "promotedL1MaxItems": "Promoted L1 max items",
+    "l1MinRelevance": "Promoted L1 min relevance",
     "retrievalTitle": "Retrieval",
     "retrievalHint": "Result size and ranking tuning",
     "topK": "Top K",

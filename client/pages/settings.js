@@ -233,6 +233,21 @@ const MUTABLE_SECTIONS = MODEL_SECTIONS.concat([
       { path: 'injection.enabled', kind: 'boolean', labelKey: 'injectionEnabled' },
       { path: 'injection.l1MaxItems', kind: 'number', labelKey: 'l1MaxItems', min: 0, max: 1000 },
       { path: 'injection.l1MaxTokens', kind: 'number', labelKey: 'l1MaxTokens', min: 0, max: 100000 },
+      {
+        path: 'injection.promotedL1MaxItems',
+        kind: 'number',
+        labelKey: 'promotedL1MaxItems',
+        min: 0,
+        max: 100,
+      },
+      {
+        path: 'injection.l1MinRelevance',
+        kind: 'number',
+        labelKey: 'l1MinRelevance',
+        min: 0,
+        max: 1,
+        step: 0.05,
+      },
     ],
   },
   {
