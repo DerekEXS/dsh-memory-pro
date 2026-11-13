@@ -32,7 +32,15 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 ## Unreleased
 
+### Changed
+
+- Development toolchain tracks DSH `0.2.2-rc.3` (was `0.2.1-rc.5`) so the plugin compiles against the
+  release that actually runs it; the peer ranges stay broad and already accepted `rc.3`.
+
 ### Fixed
+
+- The manifest test no longer pins an exact DSH version, so a host upgrade does not fail the suite for
+  a version string that is still inside the peer range.
 
 - The memory browser renders again: pages receive a plain Remote view instead of `ctx.remote`, so
   the Cordis guard no longer rejects `remote.memory` — the namespace this plugin mounts itself and

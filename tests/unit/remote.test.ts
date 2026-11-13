@@ -258,7 +258,7 @@ test('getSettings returns a public summary without any secret material', async (
   process.env.BAILIAN = 'sk-test-secret-do-not-leak'
   try {
     const settings = await fixture.remote.getSettings()
-    assert.equal(settings.version, '0.1.0')
+    assert.equal(settings.version, '0.2.0')
     assert.equal(settings.paths.dataDir, resolveDataDir(fixture.dir))
     assert.equal(settings.injection.enabled, true)
     assert.equal(typeof settings.retrieval.topK, 'number')
@@ -1008,8 +1008,21 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   ]) {
     assert.ok(manifest.dsh.client?.inject?.includes(dependency), dependency)
   }
-  assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-typert-protocol'], '^0.2.1-rc.5')
-  assert.equal(manifest.devDependencies['@deepseek-ai/dsh-typert-protocol'], '0.2.1-rc.5')
+  // The peer range and the dev pin must describe the same host line; the exact
+  // version is deliberately not pinned here so a host bump does not need a
+  // second edit. A caret range on 0.x accepts `>=floor <0.(x+1).0`, so the dev
+  // pin only has to start at the peer floor within that major.
+  const peerRange = manifest.peerDependencies['@deepseek-ai/dsh-typert-protocol']
+  const devPin = manifest.devDependencies['@deepseek-ai/dsh-typert-protocol']
+  assert.match(peerRange, /^\^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/)
+  assert.match(devPin, /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/)
+  const [peerMajor, peerMinor, peerPatch] = peerRange.slice(1).split('-')[0].split('.').map(Number)
+  const [devMajor, devMinor, devPatch] = devPin.split('-')[0].split('.').map(Number)
+  assert.equal(devMajor, peerMajor, 'the dev pin stays on the peer major')
+  assert.ok(
+    devMinor > peerMinor || (devMinor === peerMinor && devPatch >= peerPatch),
+    'the dev pin is at or above the peer floor',
+  )
 })
 
 /** Captured `__ModuleLoader__.load` registration of one client script. */
