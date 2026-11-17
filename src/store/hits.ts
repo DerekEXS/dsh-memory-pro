@@ -38,10 +38,10 @@ export interface RecordHitOptions {
  * `BEGIN IMMEDIATE` transaction, so a failure while writing the hit row rolls
  * the counters back instead of leaving a counted hit with no evidence. The
  * memory row is updated first; an unknown id is a no-op and writes no hit row.
- * `hit_count` always advances, `last_hit_at` becomes `now`, and
- * `last_injected_at` only moves for `kind === 'inject'`. A real use (`tool` or
- * `manual`) also stamps `last_used_at`, the clock the cold archive reads; an
- * injection must not, or the memory would look used every time it is shown.
+ * For a real use (`tool` or `manual`), `hit_count` advances and `last_hit_at`
+ * and `last_used_at` become `now`; `last_used_at` is the clock the cold
+ * archive reads. An injection is an exposure, not a use: it only moves
+ * `last_injected_at`, or the memory would look used every time it is shown.
  *
  * Call this only when no other transaction is open on `db`: it starts its own
  * immediate transaction and SQLite does not nest them.
@@ -107,14 +107,13 @@ export function recordHits(
     `UPDATE memories
         SET hit_count = hit_count + 1,
             last_hit_at = ?,
-            last_used_at = ?,
-            last_injected_at = CASE WHEN ? = 'inject' THEN ? ELSE last_injected_at END
+            last_used_at = ?
       WHERE id = ?`,
   )
-  // An injection is an exposure, not a use: it must not inflate `hit_count` or
-  // move `last_hit_at`, because tier promotion and L1 idle demotion read those
-  // values. Otherwise every injected L1 row proves itself useful each turn and
-  // can never age out (the self-reinforcing L1 lock).
+  // An injection is an exposure, not a use: it must not inflate `hit_count`,
+  // move `last_hit_at` or stamp `last_used_at`, because lifecycle decay reads
+  // those values. Otherwise every injected memory proves itself useful each
+  // turn and can never age out (the self-reinforcing L1 lock).
   const injectStatement = db.prepare('UPDATE memories SET last_injected_at = ? WHERE id = ?')
   const insertStatement = db.prepare(
     'INSERT INTO memory_hits (memory_id, at, kind) VALUES (?, ?, ?)',
@@ -132,7 +131,7 @@ export function recordHits(
       }
       const updated = kind === 'inject'
         ? injectStatement.run(now, id)
-        : updateStatement.run(now, now, kind, now, id)
+        : updateStatement.run(now, now, id)
       if (Number(updated.changes) === 0) continue
       insertStatement.run(id, now, kind)
       recorded += 1
