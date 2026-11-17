@@ -547,7 +547,7 @@ test('unpinning a project memory restores the project role', () => {
   } finally { db.close() }
 })
 
-test('pinMemory refuses project and project-index rows', () => {
+test('pinMemory refuses project, project-index and thread-digest rows', () => {
   withDb((db) => {
     const project = saveMemory(db, {
       scope: 'project', kind: 'decision', projectKey: 'e:/repo', l0: 'P', l1: 'p',
@@ -557,8 +557,13 @@ test('pinMemory refuses project and project-index rows', () => {
       scope: 'project', kind: 'project_index', projectKey: 'e:/repo', l0: 'I', l1: 'i',
     })
     assert.equal(pinMemory(db, index, NOW), false)
+    const digest = saveMemory(db, {
+      scope: 'global', kind: 'thread_digest', l0: 'T', l1: 't',
+    })
+    assert.equal(pinMemory(db, digest, NOW), false)
     assert.equal(getMemory(db, project)?.pinned, false)
     assert.equal(getMemory(db, index)?.pinned, false)
+    assert.equal(getMemory(db, digest)?.pinned, false)
   })
 })
 

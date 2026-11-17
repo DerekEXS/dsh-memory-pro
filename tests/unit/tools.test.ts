@@ -455,6 +455,12 @@ test('memory_pin fixes a memory at L1 and memory_unpin releases it', async () =>
     assert.equal(released.memory.pinned, false)
     assert.equal(released.memory.tier, 1)
 
+    const project = (await save.execute(
+      { scope: 'project', kind: 'decision', projectKey: 'e:/repo', l0: 'P', l1: 'p' },
+      {},
+    )) as { id: string }
+    await assert.rejects(pin.execute({ id: project.id }, {}), /cannot be pinned/)
+
     assert.deepEqual(await pin.execute({ id: 'missing-id' }, {}), {
       pinned: false,
       id: 'missing-id',

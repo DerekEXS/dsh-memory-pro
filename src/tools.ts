@@ -39,7 +39,7 @@ import {
   importJson,
   type ExportSeams,
 } from './export.ts'
-import { pinMemory, unpinMemory, type PinOptions } from './tiers.ts'
+import { pinMemory, pinRefusalReason, unpinMemory, type PinOptions } from './tiers.ts'
 import { PROJECT_INDEX_KIND } from './project/index.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets } from './util/redact.ts'
@@ -2269,7 +2269,13 @@ export function createMemoryTools(
       async execute(args: unknown): Promise<unknown> {
         const record = requireRecord(args)
         const id = requireString(record, 'id')
-        return { pinned: pinMemory(db, id, nowMs(), parsePinOptions(record)), id }
+        if (pinMemory(db, id, nowMs(), parsePinOptions(record))) return { pinned: true, id }
+        // An existing row may be unpinnable; the "not found" render is only
+        // correct when the id really is absent.
+        const row = db.prepare('SELECT scope, kind FROM memories WHERE id = ?').get(id)
+        if (row === undefined) return { pinned: false, id }
+        const reason = pinRefusalReason(row.scope, row.kind)
+        throw new Error(`memory ${id} cannot be pinned${reason === null ? '' : `: ${reason}`}`)
       },
     },
     {

@@ -364,6 +364,28 @@ export interface PinOptions {
 }
 
 /**
+ * Why one existing row cannot be pinned.
+ *
+ * Project index rows carry `pinned = 1` as the dream exemption, thread digests
+ * are machine-generated and rewritten on every refresh, and project-scope
+ * memories are injected by project key — none of them has a user pin decision
+ * worth keeping in core. Shared by the pin paths so their refusals cannot
+ * drift apart.
+ *
+ * @param scope Raw `scope` column value.
+ * @param kind Raw `kind` column value.
+ * @returns The refusal reason, or `null` when the row is pinnable.
+ */
+export function pinRefusalReason(scope: unknown, kind: unknown): string | null {
+  const rowKind = String(kind ?? '')
+  const rowScope = String(scope ?? '')
+  if (rowKind === 'project_index') return 'project index rows cannot be pinned'
+  if (rowKind === 'thread_digest') return 'thread digest rows cannot be pinned'
+  if (rowScope === 'project') return 'project-scoped memories cannot be pinned'
+  return null
+}
+
+/**
  * Pin one memory: force it to L1 and exempt it from automatic transitions.
  *
  * The same statement makes the row injectable: `role = 'core'`, `pool =
@@ -372,9 +394,9 @@ export interface PinOptions {
  * the memory came from, the chosen mode and any explicit expiry.
  *
  * Rows that must never be pinnable — project-scope memories (injected by
- * project key) and `project_index` rows (whose `pinned = 1` is the dream
- * exemption) — report `false` and write nothing. An unknown id reports `false`
- * as well.
+ * project key), `project_index` rows (whose `pinned = 1` is the dream
+ * exemption) and machine-rewritten `thread_digest` rows — report `false` and
+ * write nothing. An unknown id reports `false` as well.
  *
  * @param db Open database.
  * @param id Memory id.
@@ -391,8 +413,7 @@ export function pinMemory(
   const at = timeOf(now)
   const existing = db.prepare('SELECT status, tier, scope, kind FROM memories WHERE id = ?').get(id)
   if (existing === undefined) return false
-  if (String(existing.kind ?? '') === 'project_index') return false
-  if (String(existing.scope ?? '') === 'project') return false
+  if (pinRefusalReason(existing.scope, existing.kind) !== null) return false
 
   const mode = opts.mode === 'permanent' ? 'permanent' : 'decaying'
   const days =

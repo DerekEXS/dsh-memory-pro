@@ -60,7 +60,7 @@ import {
   touchVaultEntry,
   updateVaultEntry,
 } from './store/vault.ts'
-import { pinMemory, unpinMemory, type PinOptions } from './tiers.ts'
+import { pinMemory, pinRefusalReason, unpinMemory, type PinOptions } from './tiers.ts'
 import { PROJECT_INDEX_KIND } from './project/index.ts'
 import { nowMs } from './util/time.ts'
 import { redactSecrets } from './util/redact.ts'
@@ -2303,16 +2303,8 @@ export class MemoryRemote extends TypertRemoteService {
       // keeps the existence check consistent with the failed attempt.
       const row = this.deps.db.prepare('SELECT scope, kind FROM memories WHERE id = ?').get(id)
       if (row === undefined) return false
-      const kind = String(row.kind ?? '')
-      const scope = String(row.scope ?? '')
-      throw invalidInput(
-        'id',
-        kind === 'project_index'
-          ? 'project index rows cannot be pinned'
-          : scope === 'project'
-            ? 'project-scoped memories cannot be pinned'
-            : 'the memory cannot be pinned',
-      )
+      const reason = pinRefusalReason(row.scope, row.kind)
+      throw invalidInput('id', reason ?? 'the memory cannot be pinned')
     })
     if (!applied) throw notFound(id)
     return { ok: true, pinned }
