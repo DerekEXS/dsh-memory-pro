@@ -204,6 +204,14 @@ const PIN_PARAMETERS = {
   additionalProperties: false,
 } satisfies JsonSchemaNode
 
+/** `memory_unpin` takes only an id: the pin lifetime arguments belong to pin. */
+const UNPIN_PARAMETERS = {
+  type: 'object',
+  properties: { id: { type: 'string', description: 'Memory id.' } },
+  required: ['id'],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
 const PIN_OUTPUT: JsonSchemaNode = {
   type: 'object',
   properties: {
@@ -2183,12 +2191,36 @@ export function createMemoryTools(
             'argument "pin" cannot be used with project scope; pin a global or user memory instead',
           )
         }
+        if (pin && (input.kind === 'project_index' || input.kind === 'thread_digest')) {
+          throw new Error(
+            `argument "pin" cannot be used with kind "${input.kind}"; only recall material can be pinned`,
+          )
+        }
         if (options.writeProjectOnly === true && input.scope !== 'project') {
           throw new Error('this profile may only write project-scoped memories')
         }
-        const id = saveMemory(db, input)
-        if (pin) pinMemory(db, id, nowMs(), { mode: 'decaying' })
-        return { id }
+        if (!pin) return { id: saveMemory(db, input) }
+
+        // Saving and pinning is one user-visible action: a failure between the
+        // two statements must not leave a row the caller believes is pinned.
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          const id = saveMemory(db, input)
+          if (!pinMemory(db, id, nowMs(), { mode: 'decaying' })) {
+            // Scope and kind were checked above, so a fresh row is always
+            // pinnable; a false here is a contract violation, not a no-op.
+            throw new Error('argument "pin" could not pin the saved memory')
+          }
+          db.exec('COMMIT')
+          return { id }
+        } catch (error) {
+          try {
+            db.exec('ROLLBACK')
+          } catch {
+            // The original failure is the one to report.
+          }
+          throw error
+        }
       },
     },
     {
@@ -2244,7 +2276,7 @@ export function createMemoryTools(
       name: 'memory_unpin',
       description:
         'Release the pin of one long-term memory so the automatic tier rules apply to it again. It stays at its current tier until the next evaluation.',
-      parameters: PIN_PARAMETERS,
+      parameters: UNPIN_PARAMETERS,
       output: {
         schema: PIN_OUTPUT,
         render: (_args, value) => text(`Unpinned memory ${(value as { id: string }).id}`),

@@ -2269,8 +2269,8 @@ export class MemoryRemote extends TypertRemoteService {
    *
    * @param input `{ id, pinned, mode?, untilDays? }`.
    * @param signal Caller cancellation.
-   * @returns `{ ok, pinned }`; an unknown or unpinnable id reports
-   *   `memory/not-found`.
+   * @returns `{ ok, pinned }`; an unknown id reports `memory/not-found` and an
+   *   existing but unpinnable id reports `memory/invalid-input`.
    */
   async pin(input: unknown, signal?: AbortSignal): Promise<{ ok: boolean; pinned: boolean }> {
     throwIfAborted(signal)
@@ -2294,11 +2294,26 @@ export class MemoryRemote extends TypertRemoteService {
       opts.untilDays = value
     }
     const pinned = record.pinned
-    const applied = this.inTransaction(() =>
-      pinned
-        ? pinMemory(this.deps.db, id, nowMs(), opts)
-        : unpinMemory(this.deps.db, id, nowMs()),
-    )
+    const applied = this.inTransaction(() => {
+      if (!pinned) return unpinMemory(this.deps.db, id, nowMs())
+      if (pinMemory(this.deps.db, id, nowMs(), opts)) return true
+      // The row may exist but be unpinnable (project scope or a project index).
+      // Reporting "not found" would make the UI render an existing memory as
+      // deleted; name the real reason instead. Reading inside the transaction
+      // keeps the existence check consistent with the failed attempt.
+      const row = this.deps.db.prepare('SELECT scope, kind FROM memories WHERE id = ?').get(id)
+      if (row === undefined) return false
+      const kind = String(row.kind ?? '')
+      const scope = String(row.scope ?? '')
+      throw invalidInput(
+        'id',
+        kind === 'project_index'
+          ? 'project index rows cannot be pinned'
+          : scope === 'project'
+            ? 'project-scoped memories cannot be pinned'
+            : 'the memory cannot be pinned',
+      )
+    })
     if (!applied) throw notFound(id)
     return { ok: true, pinned }
   }

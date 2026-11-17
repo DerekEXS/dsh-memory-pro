@@ -427,6 +427,12 @@ test('memory_pin fixes a memory at L1 and memory_unpin releases it', async () =>
     const unpin = harness.registered.get('memory_unpin')!
     const get = harness.registered.get('memory_get')!
 
+    assert.deepEqual(
+      Object.keys((unpin.parameters as { properties: Record<string, unknown> }).properties),
+      ['id'],
+      'memory_unpin advertises only an id, never pin lifetime arguments',
+    )
+
     const saved = (await save.execute(
       { scope: 'user', kind: 'fact', l0: 'Pin this memory', l1: 'Pinned memories stay in L1.' },
       {},
@@ -481,7 +487,40 @@ test('memory_save can pin in one call and rejects role core', async () => {
       save.execute({ scope: 'project', kind: 'fact', projectKey: 'e:/r', l0: 'x', l1: 'y', pin: true }, {}),
       /pin/,
     )
+    await assert.rejects(
+      save.execute({ scope: 'global', kind: 'project_index', l0: 'x', l1: 'y', pin: true }, {}),
+      /pin/,
+    )
+    await assert.rejects(
+      save.execute({ scope: 'global', kind: 'thread_digest', l0: 'x', l1: 'y', pin: true }, {}),
+      /pin/,
+    )
   } finally {
+    harness.dispose()
+  }
+})
+
+test('memory_save rolls the row back when the pin fails', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness()
+  apply(harness.ctx, Config({ dataDir }), {})
+  const db = openDb(dataDir)
+  try {
+    db.exec(
+      `CREATE TRIGGER fail_save_pin BEFORE UPDATE OF pinned ON memories
+       BEGIN SELECT RAISE(ABORT, 'pin boom'); END`,
+    )
+    const save = harness.registered.get('memory_save')!
+    await assert.rejects(
+      save.execute({ scope: 'global', kind: 'fact', l0: 'Rollback me', l1: 'd', pin: true }, {}),
+      /pin boom/,
+    )
+    const row = db
+      .prepare("SELECT COUNT(*) AS total FROM memories WHERE l0 = 'Rollback me'")
+      .get() as { total: number }
+    assert.equal(Number(row.total), 0, 'the saved row rolled back with the failed pin')
+  } finally {
+    db.close()
     harness.dispose()
   }
 })

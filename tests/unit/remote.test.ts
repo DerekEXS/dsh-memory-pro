@@ -1679,6 +1679,12 @@ test('pin forces L1 and restores an archived memory while unpin keeps the tier',
       () => fixture.remote.pin({ id: ids.globalId, pinned: 'yes' }),
       (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
     )
+    // A project-scoped memory exists but cannot be pinned; the UI must see a
+    // validation error, not "not found".
+    await assert.rejects(
+      () => fixture.remote.pin({ id: ids.projectId, pinned: true }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
   } finally {
     fixture.db.close()
   }
