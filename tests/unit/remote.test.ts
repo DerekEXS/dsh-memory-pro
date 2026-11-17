@@ -746,6 +746,58 @@ test('searchMemories browses without recording hits and returns nothing for an e
   }
 })
 
+test('searchMemories leaves the project index out of the browse results', async () => {
+  const fixture = makeFixture()
+  try {
+    seed(fixture)
+    // The scanner writes one row per indexed file. They are a browse index, not
+    // memories: the agent search already excludes them, and the browser must
+    // agree or a file list drowns every real match.
+    saveMemory(fixture.db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: 'e:/repo',
+      l0: 'Alpha src/a.ts — module',
+      l1: 'Title: Alpha module',
+    })
+    const found = await fixture.remote.searchMemories({ query: 'Alpha' })
+    assert.equal(found.total, 1, 'the index row is not a searchable memory here')
+    assert.deepEqual(
+      found.items.map((item) => item.l0),
+      ['Alpha global fact'],
+    )
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('listMemories keeps the project index out of a text search but still browses it', async () => {
+  const fixture = makeFixture()
+  try {
+    seed(fixture)
+    saveMemory(fixture.db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: 'e:/repo',
+      l0: 'Alpha src/a.ts — module',
+      l1: 'Title: Alpha module',
+    })
+    // A text search is recall: the per-file index must not drown real matches.
+    const searched = await fixture.remote.listMemories({ query: 'Alpha' })
+    assert.equal(searched.total, 1)
+    assert.deepEqual(
+      searched.items.map((item) => item.l0),
+      ['Alpha global fact'],
+    )
+    // Browsing by kind is how the index stays reachable from the UI.
+    const browsed = await fixture.remote.listMemories({ kind: 'project_index' })
+    assert.equal(browsed.total, 1)
+    assert.equal(browsed.items[0]!.l0, 'Alpha src/a.ts — module')
+  } finally {
+    fixture.db.close()
+  }
+})
+
 test('stats reports store, vault and dream aggregates', async () => {
   const fixture = makeFixture()
   try {

@@ -9,6 +9,10 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 ### Fixed
 
+- The Web memory browser keeps project index rows out of text searches. `listMemories` and
+  `searchMemories` now exclude `project_index` unless the caller filters on that kind, matching what
+  the agent's `memory_search` already did. The rows stay browsable by kind, and the project index
+  block that uses them is unchanged.
 - Project index rows no longer carry the auto-injected `project` role. The scanner writes one row
   per indexed file; giving those rows the project role meant every turn injected the file list into
   the project budget and pushed real project memories out of it. Index rows are now `broad`: still

@@ -61,6 +61,7 @@ import {
   updateVaultEntry,
 } from './store/vault.ts'
 import { pinMemory, unpinMemory } from './tiers.ts'
+import { PROJECT_INDEX_KIND } from './project/index.ts'
 import { nowMs } from './util/time.ts'
 import { redactSecrets } from './util/redact.ts'
 import { assertEntrySize, VaultError } from './vault/keyguard.ts'
@@ -1559,6 +1560,12 @@ export class MemoryRemote extends TypertRemoteService {
       source = 'FROM memories_fts JOIN memories m ON m.rowid = memories_fts.rowid'
       conditions.push('memories_fts MATCH ?')
       parameters.push(match)
+      // A text search is recall, so the per-file project index stays out of it.
+      // Browsing by kind (`kind: 'project_index'`) still reaches those rows.
+      if (kind === undefined) {
+        conditions.push('m.kind <> ?')
+        parameters.push(PROJECT_INDEX_KIND)
+      }
     }
     if (status !== 'all') {
       conditions.push('m.status = ?')
@@ -1844,16 +1851,16 @@ export class MemoryRemote extends TypertRemoteService {
     const limit = pageLimit(record.limit, DEFAULT_LIST_LIMIT)
     const match = buildFtsMatch(query)
     if (match === null) return { items: [], total: 0 }
-    const hits = searchFts(this.deps.db, query, { limit })
+    const hits = searchFts(this.deps.db, query, { limit, excludeKind: PROJECT_INDEX_KIND })
     if (hits.length === 0) return { items: [], total: 0 }
     const totalRow = this.deps.db
       .prepare(
         `SELECT COUNT(*) AS total
          FROM memories_fts
          JOIN memories m ON m.rowid = memories_fts.rowid
-         WHERE memories_fts MATCH ? AND m.status = 'active'`,
+         WHERE memories_fts MATCH ? AND m.status = 'active' AND m.kind <> ?`,
       )
-      .get(match) as { total?: unknown } | undefined
+      .get(match, PROJECT_INDEX_KIND) as { total?: unknown } | undefined
     const total = typeof totalRow?.total === 'number' ? totalRow.total : 0
     const byId = new Map(loadMemoriesByIds(this.deps.db, hits.map((hit) => hit.id)).map((row) => [row.id, row]))
     const items: MemoryListItem[] = []
