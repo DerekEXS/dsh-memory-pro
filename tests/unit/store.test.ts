@@ -272,6 +272,8 @@ test('migrate creates the full current schema and is idempotent on an empty data
       'vector',
       'pinned',
       'summarized_at',
+      'pin_mode',
+      'core_until',
     ]) {
       assert.ok(columns.includes(column), `missing memories column ${column}`)
     }
@@ -377,6 +379,10 @@ test('migrate v9 adds pin columns and leaves existing core pins alone', () => {
     const userPin = saveMemory(db, {
       scope: 'global', kind: 'decision', l0: 'Owner pinned this', l1: 'A deliberate pin',
     })
+    const unpinnedCore = saveMemory(db, {
+      scope: 'global', kind: 'decision', role: 'core',
+      l0: 'Core without a pin', l1: 'Not pinned',
+    })
     db.prepare("UPDATE memories SET pinned = 1, role = 'broad' WHERE id = ?").run(indexRow)
     db.prepare("UPDATE memories SET pinned = 1, role = 'core' WHERE id = ?").run(userPin)
     db.prepare("UPDATE meta SET value = '8' WHERE key = 'schema_version'").run()
@@ -391,6 +397,9 @@ test('migrate v9 adds pin columns and leaves existing core pins alone', () => {
     assert.equal(getMemory(db, userPin)?.pinned, true)
     assert.equal(getMemory(db, userPin)?.pinMode, 'decaying', '存量 pin 默认按会过期处理')
     assert.equal(getMemory(db, userPin)?.coreUntil, null)
+
+    assert.equal(getMemory(db, unpinnedCore)?.role, 'core', '迁移不得改写未 pin 的 core 行')
+    assert.equal(getMemory(db, unpinnedCore)?.pinMode, null, '未 pin 的 core 行不设 pin_mode')
   } finally {
     db.close()
   }
