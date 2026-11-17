@@ -235,7 +235,17 @@ function insertMemory(
   const tags = input.tags ?? []
   const role: MemoryRole =
     input.role ??
-    (kind === 'thread_digest' ? 'thread' : scope === 'project' ? 'project' : 'broad')
+    (kind === 'thread_digest'
+      ? 'thread'
+      : // A project index row is a per-file browse index written by the scanner,
+        // not recall material. The project role is injected every turn, so giving
+        // it to index rows would let the file list crowd real project memories
+        // out of the budget.
+        kind === 'project_index'
+        ? 'broad'
+        : scope === 'project'
+          ? 'project'
+          : 'broad')
   const pool: MemoryPool = 'active'
   const threadKey = input.threadKey?.trim() || null
   const source = input.source?.trim() || null

@@ -1,4 +1,4 @@
-﻿import { after, test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -122,6 +122,46 @@ test('saveMemory rejects project scope without a projectKey', () => {
   }
 })
 
+test('a project index row is never given the auto-injected project role', () => {
+  const db = openDb(makeTempDir())
+  try {
+    // The scanner writes one row per indexed file. Those rows are a browse index,
+    // not recall material: the project role is injected every turn, so an index
+    // row holding it would push real project memories out of the budget.
+    const indexed = saveMemory(db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: 'e:/repo',
+      l0: 'src/a.ts — module',
+      l1: 'Title: module',
+    })
+    const row = getMemory(db, indexed)
+    assert.equal(row?.role, 'broad')
+    assert.equal(row?.pool, 'active')
+
+    // A normal project memory keeps the project role, and an explicit role wins.
+    const normal = saveMemory(db, {
+      scope: 'project',
+      kind: 'decision',
+      projectKey: 'e:/repo',
+      l0: 'Decision',
+      l1: 'Detail',
+    })
+    assert.equal(getMemory(db, normal)?.role, 'project')
+    const explicit = saveMemory(db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: 'e:/repo',
+      role: 'thread',
+      l0: 'Explicit',
+      l1: 'Detail',
+    })
+    assert.equal(getMemory(db, explicit)?.role, 'thread')
+  } finally {
+    db.close()
+  }
+})
+
 test('deleteMemory removes the memory so getMemory returns undefined', () => {
   const db = openDb(makeTempDir())
   try {
@@ -195,7 +235,7 @@ test('saveMemory maintains search_text and the FTS index', () => {
 test('migrate creates the full current schema and is idempotent on an empty database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 7)
+    assert.equal(SCHEMA_VERSION, 8)
     migrate(db)
     migrate(db)
     migrate(db)
@@ -319,6 +359,38 @@ test('migrate upgrades a v2 database to the current schema without losing memori
 
     migrate(db)
     assert.equal(schemaVersionOf(db), String(SCHEMA_VERSION), 'repeating the migration is a no-op')
+  } finally {
+    db.close()
+  }
+})
+
+test('migrate v8 stops project index rows from being auto-injected', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    migrate(db)
+    // A database written by the v7 build: the scanner's per-file rows carry the
+    // project role, so every turn injected the file list instead of recall.
+    const indexRow = saveMemory(db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: 'e:/repo',
+      l0: 'src/a.ts — module',
+      l1: 'Title: module',
+    })
+    const recallRow = saveMemory(db, {
+      scope: 'project',
+      kind: 'decision',
+      projectKey: 'e:/repo',
+      l0: 'Real project decision',
+      l1: 'Kept for recall.',
+    })
+    db.prepare("UPDATE memories SET role = 'project' WHERE id IN (?, ?)").run(indexRow, recallRow)
+    db.prepare("UPDATE meta SET value = '7' WHERE key = 'schema_version'").run()
+
+    migrate(db)
+
+    assert.equal(getMemory(db, indexRow)?.role, 'broad')
+    assert.equal(getMemory(db, recallRow)?.role, 'project', 'real project memories keep their role')
   } finally {
     db.close()
   }

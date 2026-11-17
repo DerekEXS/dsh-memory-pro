@@ -109,6 +109,11 @@ export const DEFAULT_IGNORED_DIRECTORIES: readonly string[] = [
   'temp',
   '.tmp',
   '.temp',
+  // Agent run artifacts: one directory per attempt, full of machine transcripts
+  // (runtime-tools.json, comment.json). They are never project source, and
+  // indexing them filled the store with tool output.
+  '.runs',
+  '.paperclip',
 ]
 
 /**

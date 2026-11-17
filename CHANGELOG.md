@@ -5,6 +5,19 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.2.1 — 2026-11-17
+
+### Fixed
+
+- Project index rows no longer carry the auto-injected `project` role. The scanner writes one row
+  per indexed file; giving those rows the project role meant every turn injected the file list into
+  the project budget and pushed real project memories out of it. Index rows are now `broad`: still
+  stored, still searchable, never auto-injected. A schema v8 migration moves the rows already
+  affected; nothing is deleted.
+- The scanner skips agent run artifacts by default (`.runs`, `.paperclip`). Those directories hold
+  per-attempt machine transcripts such as `runtime-tools.json`, which were being indexed as project
+  source and read back as tool output.
+
 ## 0.2.0 — 2026-11-08
 
 ### Added

@@ -4,7 +4,7 @@ import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 7
+export const SCHEMA_VERSION = 8
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -380,6 +380,28 @@ function upgradePoolsAndRolesV7(db: DatabaseSync): void {
   `)
 }
 
+/**
+ * v8: take the auto-injected project role away from project index rows.
+ *
+ * v7 assigned `project` to every active project-scope row, which included the
+ * per-file rows the scanner writes. The project role is injected on every turn,
+ * so those rows competed with real project memories for the same budget. The
+ * rows stay in the store and stay searchable; only their role changes.
+ */
+function upgradeProjectIndexRoleV8(db: DatabaseSync): void {
+  const columns = new Set(
+    (db.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>).map(
+      (column) => column.name,
+    ),
+  )
+  if (!columns.has('role')) return
+  db.exec(`
+    UPDATE memories
+       SET role = 'broad'
+     WHERE kind = 'project_index' AND role = 'project';
+  `)
+}
+
 const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   1: V1_DDL,
   2: V2_DDL,
@@ -388,6 +410,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   5: upgradeVaultEntriesV5,
   6: upgradeVaultEntriesV6,
   7: upgradePoolsAndRolesV7,
+  8: upgradeProjectIndexRoleV8,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {

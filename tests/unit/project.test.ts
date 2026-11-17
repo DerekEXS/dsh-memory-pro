@@ -189,6 +189,24 @@ test('scanProject honours the simple gitignore subset and counts ignored files',
   )
 })
 
+test('scanProject skips agent run artifacts by default', async () => {
+  // A run directory holds per-attempt JSON (runtime-tools.json, comment.json)
+  // written by the agent runner. They are not project source, and indexing them
+  // filled the store with machine transcripts nobody asked for.
+  const root = makeProject({
+    'workers/probe/.runs/run-1/runtime-tools.json': '{"version":1}\n',
+    'workers/probe/.paperclip/state.json': '{"state":"x"}\n',
+    'src/a.ts': 'export const a = 1\n',
+  })
+
+  const result = await scanProject(root, SCAN_OPTS)
+  assert.deepEqual(
+    result.files.map((file) => file.path),
+    ['src/a.ts'],
+    'agent run artifacts never become project index rows',
+  )
+})
+
 test('scanProject does not skip build directories by default and honours project.ignoreDirs', async () => {
   const root = makeProject({
     'build/out.js': 'compiled\n',
