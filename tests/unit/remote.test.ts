@@ -1657,7 +1657,7 @@ test('pin forces L1 and restores an archived memory while unpin keeps the tier',
     const pinAudit = fixture.db
       .prepare("SELECT action, detail FROM audit_log WHERE memory_id = ? AND action = 'pin'")
       .get(ids.archivedId) as { action: string; detail: string }
-    assert.deepEqual(JSON.parse(pinAudit.detail), { from: 2, to: 1, unarchived: true })
+    assert.deepEqual(JSON.parse(pinAudit.detail), { from: 2, to: 1, mode: 'decaying', unarchived: true })
 
     assert.deepEqual(await fixture.remote.pin({ id: ids.archivedId, pinned: false }), {
       ok: true,

@@ -458,6 +458,34 @@ test('memory_pin fixes a memory at L1 and memory_unpin releases it', async () =>
   }
 })
 
+test('memory_save can pin in one call and rejects role core', async () => {
+  const harness = makeHarness()
+  apply(harness.ctx, Config({ dataDir: makeDataDir() }), {})
+  try {
+    const save = harness.registered.get('memory_save')!
+    const get = harness.registered.get('memory_get')!
+    const saved = (await save.execute(
+      { scope: 'global', kind: 'decision', l0: 'Keep me', l1: 'detail', pin: true }, {},
+    )) as { id: string }
+    const row = (await get.execute({ id: saved.id }, {})) as {
+      memory: { role: string; pinMode: string }
+    }
+    assert.equal(row.memory.role, 'core')
+    assert.equal(row.memory.pinMode, 'decaying')
+
+    await assert.rejects(
+      save.execute({ scope: 'global', kind: 'fact', l0: 'x', l1: 'y', role: 'core' }, {}),
+      /role/,
+    )
+    await assert.rejects(
+      save.execute({ scope: 'project', kind: 'fact', projectKey: 'e:/r', l0: 'x', l1: 'y', pin: true }, {}),
+      /pin/,
+    )
+  } finally {
+    harness.dispose()
+  }
+})
+
 test('apply registers /memory with a stats summary and the dream subcommand', async () => {
   const harness = makeHarness({ commands: true })
   apply(harness.ctx, Config({ dataDir: makeDataDir() }))

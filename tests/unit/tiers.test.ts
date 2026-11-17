@@ -425,7 +425,12 @@ test('pinMemory restores an archived memory to active', () => {
       audit.map((row) => [row.actor, row.action]),
       [['manual', 'pin']],
     )
-    assert.deepEqual(JSON.parse(audit[0].detail!), { from: 3, to: 1, unarchived: true })
+    assert.deepEqual(JSON.parse(audit[0].detail!), {
+      from: 3,
+      to: 1,
+      mode: 'decaying',
+      unarchived: true,
+    })
   })
 })
 
@@ -468,7 +473,7 @@ test('pinMemory forces tier 1, records audit and unpinMemory releases it', () =>
       [['manual', 'pin']],
     )
     const pinAudit = auditRows(db, id)[0]!
-    assert.deepEqual(JSON.parse(pinAudit.detail!), { from: 3, to: 1 })
+    assert.deepEqual(JSON.parse(pinAudit.detail!), { from: 3, to: 1, mode: 'decaying' })
 
     assert.equal(unpinMemory(db, id, NOW), true)
     const released = getMemory(db, id)!
@@ -508,5 +513,66 @@ test('hits recorded before an l1-idle demotion do not re-promote the memory', ()
     assert.deepEqual(evaluateTiers(db, NOW, CFG), [
       { id, from: 2, to: 1, reason: 'promote' },
     ])
+  })
+})
+
+test('pinning makes a cold memory injectable and unpinning restores its role', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const cold = saveMemory(db, { scope: 'user', kind: 'fact', l0: 'Cold fact', l1: 'd' })
+    db.prepare("UPDATE memories SET pool='cold', cold_since=1, role='broad' WHERE id=?").run(cold)
+
+    assert.equal(pinMemory(db, cold, 1_700_000_000_000, { mode: 'decaying' }), true)
+    const pinned = getMemory(db, cold)!
+    assert.equal(pinned.role, 'core')
+    assert.equal(pinned.pool, 'active', '冷池必须被拉回')
+    assert.equal(pinned.coldSince, null)
+    assert.equal(pinned.pinMode, 'decaying')
+    assert.equal(pinned.tier, 1, 'tier 仍是注入文本的一部分')
+
+    assert.equal(unpinMemory(db, cold, 1_700_000_001_000), true)
+    const free = getMemory(db, cold)!
+    assert.equal(free.pinned, false)
+    assert.equal(free.role, 'broad', '无 project_key 的行不能回到 project')
+  } finally { db.close() }
+})
+
+test('unpinning a project memory restores the project role', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, { scope: 'project', kind: 'decision', projectKey: 'e:/repo', l0: 'D', l1: 'd' })
+    pinMemory(db, id, 1_700_000_000_000)
+    unpinMemory(db, id, 1_700_000_001_000)
+    assert.equal(getMemory(db, id)?.role, 'project')
+  } finally { db.close() }
+})
+
+test('pinMemory refuses project and project-index rows', () => {
+  withDb((db) => {
+    const project = saveMemory(db, {
+      scope: 'project', kind: 'decision', projectKey: 'e:/repo', l0: 'P', l1: 'p',
+    })
+    assert.equal(pinMemory(db, project, NOW), false)
+    const index = saveMemory(db, {
+      scope: 'project', kind: 'project_index', projectKey: 'e:/repo', l0: 'I', l1: 'i',
+    })
+    assert.equal(pinMemory(db, index, NOW), false)
+    assert.equal(getMemory(db, project)?.pinned, false)
+    assert.equal(getMemory(db, index)?.pinned, false)
+  })
+})
+
+test('unpinMemory never releases the dream exemption of a project index row', () => {
+  withDb((db) => {
+    const id = saveMemory(db, {
+      scope: 'project', kind: 'project_index', projectKey: 'e:/repo', l0: 'I', l1: 'i',
+    })
+    db.prepare("UPDATE memories SET pinned = 1, pin_mode = 'decaying', core_until = 123 WHERE id = ?").run(id)
+
+    assert.equal(unpinMemory(db, id, NOW), true)
+    const row = getMemory(db, id)!
+    assert.equal(row.pinned, true, '索引行的 pinned 是梦境豁免，不能被 unpin 清掉')
+    assert.equal(row.pinMode, null)
+    assert.equal(row.coreUntil, null)
   })
 })

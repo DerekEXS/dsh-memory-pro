@@ -60,7 +60,7 @@ import {
   touchVaultEntry,
   updateVaultEntry,
 } from './store/vault.ts'
-import { pinMemory, unpinMemory } from './tiers.ts'
+import { pinMemory, unpinMemory, type PinOptions } from './tiers.ts'
 import { PROJECT_INDEX_KIND } from './project/index.ts'
 import { nowMs } from './util/time.ts'
 import { redactSecrets } from './util/redact.ts'
@@ -392,6 +392,12 @@ export interface MemoryListItem {
   importance: number
   status: string
   pinned: boolean
+  /** v0.2 retrieval/injection role (`core` only after an explicit pin). */
+  role: string
+  /** v9 pin lifetime mode; `null` when the row has no pin semantics. */
+  pinMode: 'permanent' | 'decaying' | null
+  /** v9 expiry of a decaying pin, in epoch milliseconds. */
+  coreUntil: number | null
   updatedAt: number
   lastHitAt: number | null
   hitCount: number
@@ -1281,6 +1287,9 @@ function listItemOf(row: MemoryRow): MemoryListItem {
     importance: row.importance,
     status: row.status,
     pinned: row.pinned,
+    role: row.role,
+    pinMode: row.pinMode,
+    coreUntil: row.coreUntil,
     updatedAt: row.updatedAt,
     lastHitAt: row.lastHitAt,
     hitCount: row.hitCount,
@@ -2253,12 +2262,15 @@ export class MemoryRemote extends TypertRemoteService {
   /**
    * Pin or unpin one memory (`tiers.pinMemory` semantics).
    *
-   * A pin forces L1 and restores an archived row to `active`; an unpin clears
-   * only the flag, keeping the manual tier until the next dream evaluation.
+   * A pin forces L1, restores an archived row to `active` and accepts an
+   * optional lifetime (`mode`, `untilDays`); an unpin clears the flag and
+   * lifetime, keeping the manual tier until the next dream evaluation. Pin
+   * lifetime arguments are ignored by an unpin but still validated when given.
    *
-   * @param input `{ id, pinned }`.
+   * @param input `{ id, pinned, mode?, untilDays? }`.
    * @param signal Caller cancellation.
-   * @returns `{ ok, pinned }`; an unknown id reports `memory/not-found`.
+   * @returns `{ ok, pinned }`; an unknown or unpinnable id reports
+   *   `memory/not-found`.
    */
   async pin(input: unknown, signal?: AbortSignal): Promise<{ ok: boolean; pinned: boolean }> {
     throwIfAborted(signal)
@@ -2267,9 +2279,25 @@ export class MemoryRemote extends TypertRemoteService {
     if (typeof record.pinned !== 'boolean') {
       throw invalidInput('pinned', 'must be a boolean')
     }
+    const opts: PinOptions = {}
+    if (record.mode !== undefined) {
+      if (record.mode !== 'permanent' && record.mode !== 'decaying') {
+        throw invalidInput('mode', "must be 'permanent' or 'decaying'")
+      }
+      opts.mode = record.mode
+    }
+    if (record.untilDays !== undefined) {
+      const value = record.untilDays
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+        throw invalidInput('untilDays', 'must be a positive integer')
+      }
+      opts.untilDays = value
+    }
     const pinned = record.pinned
     const applied = this.inTransaction(() =>
-      pinned ? pinMemory(this.deps.db, id, nowMs()) : unpinMemory(this.deps.db, id, nowMs()),
+      pinned
+        ? pinMemory(this.deps.db, id, nowMs(), opts)
+        : unpinMemory(this.deps.db, id, nowMs()),
     )
     if (!applied) throw notFound(id)
     return { ok: true, pinned }

@@ -351,36 +351,81 @@ export function applyRevivals(db: DatabaseSync, ids: readonly string[], now: num
 }
 
 /**
+ * Pin lifetime options handed to {@link pinMemory}.
+ *
+ * A `decaying` pin (the default) keeps the core role until the dream
+ * lifecycle demotes it after inactivity; `permanent` never decays.
+ */
+export interface PinOptions {
+  /** Pin lifetime; `decaying` when omitted. */
+  mode?: 'permanent' | 'decaying'
+  /** Explicit expiry in days; overrides the inactivity rule when set. */
+  untilDays?: number
+}
+
+/**
  * Pin one memory: force it to L1 and exempt it from automatic transitions.
  *
- * An archived memory is restored to `active` as part of the pin, so the manual
- * decision really makes it injectable again; the audit record notes the
- * unarchive. Pinning an already pinned memory is a no-op transition but still
- * reports `true`; audit rows are append-only, so the manual decision is recorded
- * either way. An unknown id reports `false` and writes nothing.
+ * The same statement makes the row injectable: `role = 'core'`, `pool =
+ * 'active'` and `status = 'active'` are what the injector reads, so a pin on a
+ * cold or archived row really brings it back. The audit record keeps the tier
+ * the memory came from, the chosen mode and any explicit expiry.
+ *
+ * Rows that must never be pinnable — project-scope memories (injected by
+ * project key) and `project_index` rows (whose `pinned = 1` is the dream
+ * exemption) — report `false` and write nothing. An unknown id reports `false`
+ * as well.
  *
  * @param db Open database.
  * @param id Memory id.
  * @param now Event time in epoch milliseconds.
- * @returns `true` when a memory row matched.
+ * @param opts Pin lifetime; a decaying pin is the default.
+ * @returns `true` when a pinnable memory row matched.
  */
-export function pinMemory(db: DatabaseSync, id: string, now: number): boolean {
+export function pinMemory(
+  db: DatabaseSync,
+  id: string,
+  now: number,
+  opts: PinOptions = {},
+): boolean {
   const at = timeOf(now)
-  const existing = db.prepare('SELECT status, tier FROM memories WHERE id = ?').get(id)
+  const existing = db.prepare('SELECT status, tier, scope, kind FROM memories WHERE id = ?').get(id)
   if (existing === undefined) return false
+  if (String(existing.kind ?? '') === 'project_index') return false
+  if (String(existing.scope ?? '') === 'project') return false
+
+  const mode = opts.mode === 'permanent' ? 'permanent' : 'decaying'
+  const days =
+    opts.untilDays === undefined || !Number.isFinite(opts.untilDays)
+      ? undefined
+      : Math.max(1, Math.floor(opts.untilDays))
+  const coreUntil = days === undefined ? null : at + days * DAY_MS
   const unarchived = String(existing.status ?? '') !== 'active'
   const from = numberOr(existing.tier, 2)
+
   const result = db
-    .prepare("UPDATE memories SET pinned = 1, tier = 1, status = 'active' WHERE id = ?")
-    .run(id)
+    .prepare(
+      `UPDATE memories
+          SET pinned = 1, role = 'core', pool = 'active', status = 'active',
+              cold_since = NULL, tier = 1, pin_mode = ?, core_until = ?
+        WHERE id = ?`,
+    )
+    .run(mode, coreUntil, id)
   if (Number(result.changes) === 0) return false
+
   recordAudit(db, {
     actor: AUDIT_ACTOR_MANUAL,
     action: 'pin',
     memoryId: id,
     // `from`/`to` let the tier board render the real jump (for example L3 → L1)
-    // instead of a bare "pinned" row.
-    detail: { from, to: 1, ...(unarchived ? { unarchived: true } : {}) },
+    // instead of a bare "pinned" row; `mode` tells the board how long it lasts.
+    detail: {
+      from,
+      to: 1,
+      mode,
+      ...(coreUntil === null ? {} : { coreUntil }),
+      ...(unarchived ? { unarchived: true } : {}),
+    },
     at,
   })
   return true
@@ -389,9 +434,15 @@ export function pinMemory(db: DatabaseSync, id: string, now: number): boolean {
 /**
  * Release the pin of one memory.
  *
- * The manual tier is kept: an unpinned L1 memory drops to L2 only through the
- * next evaluation, once its idle window has passed. An unknown id reports
- * `false` and writes nothing.
+ * The role is derived again: a row with a project key returns to `project`,
+ * every other row returns to `broad` — giving a keyless row the project role
+ * would make it permanently invisible to the project-filtered injector. The
+ * manual tier is kept; an unpinned L1 memory drops to L2 only through the next
+ * evaluation, once its idle window has passed.
+ *
+ * A `project_index` row is a different path: its `pinned = 1` is the dream
+ * exemption, so an unpin only clears the pin lifetime columns and keeps the
+ * flag. An unknown id reports `false` and writes nothing.
  *
  * @param db Open database.
  * @param id Memory id.
@@ -400,11 +451,25 @@ export function pinMemory(db: DatabaseSync, id: string, now: number): boolean {
  */
 export function unpinMemory(db: DatabaseSync, id: string, now: number): boolean {
   const at = timeOf(now)
-  const existing = db.prepare('SELECT tier FROM memories WHERE id = ?').get(id)
+  const existing = db.prepare('SELECT tier, project_key, kind FROM memories WHERE id = ?').get(id)
   if (existing === undefined) return false
   const tier = numberOr(existing.tier, 2)
-  const result = db.prepare('UPDATE memories SET pinned = 0 WHERE id = ?').run(id)
-  if (Number(result.changes) === 0) return false
+
+  if (String(existing.kind ?? '') === 'project_index') {
+    const result = db
+      .prepare('UPDATE memories SET pin_mode = NULL, core_until = NULL WHERE id = ?')
+      .run(id)
+    if (Number(result.changes) === 0) return false
+  } else {
+    const nextRole = String(existing.project_key ?? '') !== '' ? 'project' : 'broad'
+    const result = db
+      .prepare(
+        'UPDATE memories SET pinned = 0, role = ?, pin_mode = NULL, core_until = NULL WHERE id = ?',
+      )
+      .run(nextRole, id)
+    if (Number(result.changes) === 0) return false
+  }
+
   recordAudit(db, {
     actor: AUDIT_ACTOR_MANUAL,
     action: 'unpin',

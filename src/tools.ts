@@ -39,7 +39,7 @@ import {
   importJson,
   type ExportSeams,
 } from './export.ts'
-import { pinMemory, unpinMemory } from './tiers.ts'
+import { pinMemory, unpinMemory, type PinOptions } from './tiers.ts'
 import { PROJECT_INDEX_KIND } from './project/index.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets } from './util/redact.ts'
@@ -124,8 +124,8 @@ const SAVE_PARAMETERS = {
     },
     role: {
       type: 'string',
-      enum: ['core', 'project', 'thread', 'broad'],
-      description: 'v0.2 retrieval role; omitted means derive from scope/kind.',
+      enum: ['project', 'thread', 'broad'],
+      description: 'Retrieval role; omitted means derive from scope/kind. core is reserved for pinned memories.',
     },
     threadKey: {
       type: 'string',
@@ -134,6 +134,10 @@ const SAVE_PARAMETERS = {
     source: {
       type: 'string',
       description: 'Writer source, for example desktop, acp or wechat.',
+    },
+    pin: {
+      type: 'boolean',
+      description: 'Pin the new memory into core (injected every turn). Requires scope global or user.',
     },
   },
   required: ['scope', 'kind', 'l0', 'l1'],
@@ -183,7 +187,19 @@ const DELETE_OUTPUT: JsonSchemaNode = {
 
 const PIN_PARAMETERS = {
   type: 'object',
-  properties: { id: { type: 'string', description: 'Memory id.' } },
+  properties: {
+    id: { type: 'string', description: 'Memory id.' },
+    mode: {
+      type: 'string',
+      enum: ['permanent', 'decaying'],
+      description:
+        'Pin lifetime: permanent never decays; decaying (default) demotes after inactivity.',
+    },
+    untilDays: {
+      type: 'integer',
+      description: 'Optional explicit expiry in days; overrides the inactivity rule.',
+    },
+  },
   required: ['id'],
   additionalProperties: false,
 } satisfies JsonSchemaNode
@@ -653,8 +669,8 @@ function parseSaveArgs(args: unknown): SaveMemoryInput {
   if (provenance !== undefined) input.provenance = provenance
   const role = optionalString(record, 'role')
   if (role !== undefined) {
-    if (!['core', 'project', 'thread', 'broad'].includes(role)) {
-      throw new Error('argument "role" must be one of core, project, thread, broad')
+    if (!['project', 'thread', 'broad'].includes(role)) {
+      throw new Error('argument "role" must be one of project, thread, broad (core is created by pinning)')
     }
     input.role = role as SaveMemoryInput['role']
   }
@@ -663,6 +679,46 @@ function parseSaveArgs(args: unknown): SaveMemoryInput {
   const source = optionalString(record, 'source')
   if (source !== undefined) input.source = source
   return input
+}
+
+/**
+ * Read the optional `memory_save.pin` flag.
+ *
+ * Kept outside {@link parseSaveArgs} so its `SaveMemoryInput` contract stays a
+ * column-for-column store input: `pin` is a tool-layer instruction, not a
+ * value handed to `saveMemory`.
+ *
+ * @param record Raw tool arguments.
+ * @returns The flag; `false` when omitted.
+ * @throws {Error} when present but not a boolean.
+ */
+function parsePinFlag(record: Record<string, unknown>): boolean {
+  const value = record.pin
+  if (value === undefined) return false
+  if (typeof value !== 'boolean') throw new Error('argument "pin" must be a boolean')
+  return value
+}
+
+/**
+ * Read the optional pin lifetime arguments of `memory_pin`.
+ *
+ * @param record Raw tool arguments.
+ * @returns Validated pin options, omitting absent fields.
+ * @throws {Error} on an unknown mode or a non-positive `untilDays`.
+ */
+function parsePinOptions(record: Record<string, unknown>): PinOptions {
+  let mode: PinOptions['mode']
+  if (record.mode !== undefined) {
+    if (record.mode !== 'permanent' && record.mode !== 'decaying') {
+      throw new Error('argument "mode" must be one of permanent, decaying')
+    }
+    mode = record.mode
+  }
+  const untilDays = optionalPositiveInteger(record, 'untilDays')
+  return {
+    ...(mode === undefined ? {} : { mode }),
+    ...(untilDays === undefined ? {} : { untilDays }),
+  }
 }
 
 function parseIdArgs(args: unknown): string {
@@ -679,6 +735,9 @@ function publicMemory(row: MemoryRow): Record<string, unknown> {
     tier: row.tier,
     status: row.status,
     pinned: row.pinned,
+    role: row.role,
+    pinMode: row.pinMode,
+    coreUntil: row.coreUntil,
     l0: row.l0,
     l1: row.l1,
     l2: row.l2,
@@ -2116,11 +2175,20 @@ export function createMemoryTools(
         render: (_args, value) => text(`Saved memory ${(value as { id: string }).id}`),
       },
       async execute(args: unknown): Promise<unknown> {
+        const record = requireRecord(args)
         const input = redactSaveInput(parseSaveArgs(args))
+        const pin = parsePinFlag(record)
+        if (pin && input.scope === 'project') {
+          throw new Error(
+            'argument "pin" cannot be used with project scope; pin a global or user memory instead',
+          )
+        }
         if (options.writeProjectOnly === true && input.scope !== 'project') {
           throw new Error('this profile may only write project-scoped memories')
         }
-        return { id: saveMemory(db, input) }
+        const id = saveMemory(db, input)
+        if (pin) pinMemory(db, id, nowMs(), { mode: 'decaying' })
+        return { id }
       },
     },
     {
@@ -2167,8 +2235,9 @@ export function createMemoryTools(
         },
       },
       async execute(args: unknown): Promise<unknown> {
-        const id = parseIdArgs(args)
-        return { pinned: pinMemory(db, id, nowMs()), id }
+        const record = requireRecord(args)
+        const id = requireString(record, 'id')
+        return { pinned: pinMemory(db, id, nowMs(), parsePinOptions(record)), id }
       },
     },
     {
