@@ -235,7 +235,7 @@ test('saveMemory maintains search_text and the FTS index', () => {
 test('migrate creates the full current schema and is idempotent on an empty database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 8)
+    assert.equal(SCHEMA_VERSION, 9)
     migrate(db)
     migrate(db)
     migrate(db)
@@ -359,6 +359,55 @@ test('migrate upgrades a v2 database to the current schema without losing memori
 
     migrate(db)
     assert.equal(schemaVersionOf(db), String(SCHEMA_VERSION), 'repeating the migration is a no-op')
+  } finally {
+    db.close()
+  }
+})
+
+test('migrate v9 adds pin columns and leaves existing core pins alone', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    migrate(db)
+    // 造一个 v7 时期的现场：扫描器写的索引行被 pin（设计如此），
+    // 用户自己也 pin 了一条语义记忆——两者都不可被迁移改写。
+    const indexRow = saveMemory(db, {
+      scope: 'project', kind: 'project_index', projectKey: 'e:/repo',
+      l0: 'src/a.ts — module', l1: 'Title: module',
+    })
+    const userPin = saveMemory(db, {
+      scope: 'global', kind: 'decision', l0: 'Owner pinned this', l1: 'A deliberate pin',
+    })
+    db.prepare("UPDATE memories SET pinned = 1, role = 'broad' WHERE id = ?").run(indexRow)
+    db.prepare("UPDATE memories SET pinned = 1, role = 'core' WHERE id = ?").run(userPin)
+    db.prepare("UPDATE meta SET value = '8' WHERE key = 'schema_version'").run()
+
+    migrate(db)
+
+    assert.equal(getMemory(db, indexRow)?.role, 'broad', '索引行不得升成 core')
+    assert.equal(getMemory(db, indexRow)?.pinned, true, '索引行的梦境豁免保留')
+    assert.equal(getMemory(db, indexRow)?.pinMode, null, '索引行不设 pin_mode')
+
+    assert.equal(getMemory(db, userPin)?.role, 'core', '迁移不得改写用户自己的 pin')
+    assert.equal(getMemory(db, userPin)?.pinned, true)
+    assert.equal(getMemory(db, userPin)?.pinMode, 'decaying', '存量 pin 默认按会过期处理')
+    assert.equal(getMemory(db, userPin)?.coreUntil, null)
+  } finally {
+    db.close()
+  }
+})
+
+test('migrate v9 repairs a pinned semantic row that lost its core role', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    migrate(db)
+    const broken = saveMemory(db, { scope: 'user', kind: 'fact', l0: 'Pinned but broad', l1: 'd' })
+    db.prepare("UPDATE memories SET pinned = 1, role = 'broad' WHERE id = ?").run(broken)
+    db.prepare("UPDATE meta SET value = '8' WHERE key = 'schema_version'").run()
+
+    migrate(db)
+
+    assert.equal(getMemory(db, broken)?.role, 'core', 'pin 断链被修好')
+    assert.equal(getMemory(db, broken)?.pinMode, 'decaying')
   } finally {
     db.close()
   }

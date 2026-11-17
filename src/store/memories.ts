@@ -117,6 +117,10 @@ export interface MemoryRow {
   coldSince: number | null
   /** Manually pinned: exempt from automatic tier transitions (design §7.3). */
   pinned: boolean
+  /** v9 pin lifetime mode; `null` when the row has no pin semantics. */
+  pinMode: 'permanent' | 'decaying' | null
+  /** v9 expiry of a decaying pin, in epoch milliseconds. */
+  coreUntil: number | null
   l0: string
   l1: string
   l2: string | null
@@ -389,6 +393,9 @@ export function toMemoryRow(row: Record<string, SQLOutputValue>): MemoryRow {
     lastUsedAt: asNullableNumber(row.last_used_at),
     coldSince: asNullableNumber(row.cold_since),
     pinned: asNumber(row.pinned, 0) === 1,
+    pinMode:
+      row.pin_mode === 'permanent' || row.pin_mode === 'decaying' ? row.pin_mode : null,
+    coreUntil: asNullableNumber(row.core_until),
     l0: asText(row.l0),
     l1: asText(row.l1),
     l2: asNullableText(row.l2),

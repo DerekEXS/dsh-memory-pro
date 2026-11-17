@@ -4,7 +4,7 @@ import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 8
+export const SCHEMA_VERSION = 9
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -402,6 +402,38 @@ function upgradeProjectIndexRoleV8(db: DatabaseSync): void {
   `)
 }
 
+/**
+ * v9: give pin its own mode and expiry.
+ *
+ * This migration is structural only. It must NOT rewrite `role = 'core'` rows:
+ * v7's `WHEN pinned = 1 THEN 'core'` means every user pin in a database
+ * upgraded from <= v6 carries `core`, so any predicate here would archive the
+ * user's own pins. The constitution rows on this machine are cleaned once, by
+ * id, as a rollout step (spec §6.3) — not by a rule that ships to other
+ * databases.
+ *
+ * Index rows (`kind = 'project_index'`) are pinned as a dream exemption, not as
+ * core semantics: every statement that touches `pinned` must exclude that kind,
+ * or the per-file index floods the injection budget.
+ */
+function upgradeCoreSemanticsV9(db: DatabaseSync): void {
+  const columns = new Set(tableColumns(db, 'memories'))
+  for (const [name, sql] of [
+    ['pin_mode', 'ALTER TABLE memories ADD COLUMN pin_mode TEXT'],
+    ['core_until', 'ALTER TABLE memories ADD COLUMN core_until INTEGER'],
+  ] as const) {
+    if (!columns.has(name)) db.exec(sql)
+  }
+  db.exec(`
+    UPDATE memories SET pin_mode = 'decaying'
+     WHERE pinned = 1 AND kind <> 'project_index' AND pin_mode IS NULL;
+  `)
+  db.exec(`
+    UPDATE memories SET role = 'core'
+     WHERE pinned = 1 AND role <> 'core' AND kind <> 'project_index';
+  `)
+}
+
 const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   1: V1_DDL,
   2: V2_DDL,
@@ -411,6 +443,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   6: upgradeVaultEntriesV6,
   7: upgradePoolsAndRolesV7,
   8: upgradeProjectIndexRoleV8,
+  9: upgradeCoreSemanticsV9,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {
