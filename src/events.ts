@@ -455,8 +455,6 @@ export function createTurnCollector(deps: TurnCollectorDeps): {
       if (text === '') return
 
       const header = session?.header
-      const depth = header?.delegationDepth
-      const delegated = typeof depth === 'number' && Number.isFinite(depth) && depth > 0
       const agentId = nonEmptyString(agent.id)
       // The header cwd is the platform's native spelling; the turn carries the
       // canonical project key so extraction, injection and retrieval all address
@@ -474,7 +472,7 @@ export function createTurnCollector(deps: TurnCollectorDeps): {
         sessionId,
         text,
         messageIds,
-        scopeHint: delegated ? 'project' : 'user',
+        scopeHint: projectKey === undefined ? 'user' : 'project',
         ...(agentId === undefined ? {} : { agentId }),
         ...(projectKey === undefined ? {} : { projectKey }),
       })

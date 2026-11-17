@@ -347,6 +347,27 @@ test('collector marks a delegated session as project scope', () => {
   )
 })
 
+test('a main session with a cwd writes project-scoped memories', () => {
+  const queue = recordingQueue()
+  const collector = createTurnCollector({
+    queue,
+    enabled: true,
+    minNewMessages: 2,
+    getMessages: () => [
+      { role: 'user', text: 'decide this', id: 'm1' },
+      { role: 'assistant', text: 'decided', id: 'm2' },
+    ],
+  })
+
+  collector.handleTurnStopping({
+    agent: fakeAgent({ sessionId: 'main-1', cwd: 'E:\\repo' }),
+    turn: 1,
+  })
+
+  assert.equal(queue.pushes[0].scopeHint, 'project', '主会话有 cwd 就是项目作用域')
+  assert.equal(queue.pushes[0].projectKey, 'e:/repo')
+})
+
 test('collector derives the same project key from every cwd spelling', () => {
   const spellings = ['E:\\repo', 'E:/repo/', 'e://repo//']
   for (const cwd of spellings) {
