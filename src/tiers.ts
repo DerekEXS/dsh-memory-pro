@@ -386,6 +386,22 @@ export function pinRefusalReason(scope: unknown, kind: unknown): string | null {
 }
 
 /**
+ * Why one existing row cannot be unpinned.
+ *
+ * A project index row's `pinned = 1` is the dream exemption, not a user pin, so
+ * an "unpinned" answer would contradict the row. Refusing it keeps the manual
+ * pin paths honest.
+ *
+ * @param kind Raw `kind` column value.
+ * @returns The refusal reason, or `null` when the row can be unpinned.
+ */
+export function unpinRefusalReason(kind: unknown): string | null {
+  return String(kind ?? '') === 'project_index'
+    ? 'project index rows cannot be unpinned'
+    : null
+}
+
+/**
  * Pin one memory: force it to L1 and exempt it from automatic transitions.
  *
  * The same statement makes the row injectable: `role = 'core'`, `pool =
@@ -461,35 +477,28 @@ export function pinMemory(
  * manual tier is kept; an unpinned L1 memory drops to L2 only through the next
  * evaluation, once its idle window has passed.
  *
- * A `project_index` row is a different path: its `pinned = 1` is the dream
- * exemption, so an unpin only clears the pin lifetime columns and keeps the
- * flag. An unknown id reports `false` and writes nothing.
+ * A `project_index` row cannot be unpinned: its `pinned = 1` is the dream
+ * exemption, not a user pin, so the call reports `false` like a missing id and
+ * writes nothing.
  *
  * @param db Open database.
  * @param id Memory id.
  * @param now Event time in epoch milliseconds.
- * @returns `true` when a memory row matched.
+ * @returns `true` when a releasable memory row matched.
  */
 export function unpinMemory(db: DatabaseSync, id: string, now: number): boolean {
   const at = timeOf(now)
   const existing = db.prepare('SELECT tier, project_key, kind FROM memories WHERE id = ?').get(id)
   if (existing === undefined) return false
+  if (unpinRefusalReason(existing.kind) !== null) return false
   const tier = numberOr(existing.tier, 2)
-
-  if (String(existing.kind ?? '') === 'project_index') {
-    const result = db
-      .prepare('UPDATE memories SET pin_mode = NULL, core_until = NULL WHERE id = ?')
-      .run(id)
-    if (Number(result.changes) === 0) return false
-  } else {
-    const nextRole = String(existing.project_key ?? '') !== '' ? 'project' : 'broad'
-    const result = db
-      .prepare(
-        'UPDATE memories SET pinned = 0, role = ?, pin_mode = NULL, core_until = NULL WHERE id = ?',
-      )
-      .run(nextRole, id)
-    if (Number(result.changes) === 0) return false
-  }
+  const nextRole = String(existing.project_key ?? '') !== '' ? 'project' : 'broad'
+  const result = db
+    .prepare(
+      'UPDATE memories SET pinned = 0, role = ?, pin_mode = NULL, core_until = NULL WHERE id = ?',
+    )
+    .run(nextRole, id)
+  if (Number(result.changes) === 0) return false
 
   recordAudit(db, {
     actor: AUDIT_ACTOR_MANUAL,

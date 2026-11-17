@@ -60,7 +60,13 @@ import {
   touchVaultEntry,
   updateVaultEntry,
 } from './store/vault.ts'
-import { pinMemory, pinRefusalReason, unpinMemory, type PinOptions } from './tiers.ts'
+import {
+  pinMemory,
+  pinRefusalReason,
+  unpinMemory,
+  unpinRefusalReason,
+  type PinOptions,
+} from './tiers.ts'
 import { PROJECT_INDEX_KIND } from './project/index.ts'
 import { nowMs } from './util/time.ts'
 import { redactSecrets } from './util/redact.ts'
@@ -2295,7 +2301,13 @@ export class MemoryRemote extends TypertRemoteService {
     }
     const pinned = record.pinned
     const applied = this.inTransaction(() => {
-      if (!pinned) return unpinMemory(this.deps.db, id, nowMs())
+      if (!pinned) {
+        if (unpinMemory(this.deps.db, id, nowMs())) return true
+        const row = this.deps.db.prepare('SELECT kind FROM memories WHERE id = ?').get(id)
+        if (row === undefined) return false
+        const reason = unpinRefusalReason(row.kind)
+        throw invalidInput('id', reason ?? 'the memory cannot be unpinned')
+      }
       if (pinMemory(this.deps.db, id, nowMs(), opts)) return true
       // The row may exist but be unpinnable (project scope or a project index).
       // Reporting "not found" would make the UI render an existing memory as

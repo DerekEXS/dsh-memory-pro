@@ -420,7 +420,8 @@ test('disposing the plugin closes the database connection', async () => {
 
 test('memory_pin fixes a memory at L1 and memory_unpin releases it', async () => {
   const harness = makeHarness()
-  apply(harness.ctx, Config({ dataDir: makeDataDir() }))
+  const dataDir = makeDataDir()
+  apply(harness.ctx, Config({ dataDir }))
   try {
     const save = harness.registered.get('memory_save')!
     const pin = harness.registered.get('memory_pin')!
@@ -460,6 +461,20 @@ test('memory_pin fixes a memory at L1 and memory_unpin releases it', async () =>
       {},
     )) as { id: string }
     await assert.rejects(pin.execute({ id: project.id }, {}), /cannot be pinned/)
+
+    // A project index row's pinned flag is a dream exemption, not a user pin;
+    // attempting to unpin it must say so instead of rendering "Unpinned".
+    const index = (await save.execute(
+      { scope: 'project', kind: 'project_index', projectKey: 'e:/repo', l0: 'I', l1: 'i' },
+      {},
+    )) as { id: string }
+    const raw = openDb(dataDir)
+    try {
+      raw.prepare('UPDATE memories SET pinned = 1 WHERE id = ?').run(index.id)
+    } finally {
+      raw.close()
+    }
+    await assert.rejects(unpin.execute({ id: index.id }, {}), /cannot be unpinned/)
 
     assert.deepEqual(await pin.execute({ id: 'missing-id' }, {}), {
       pinned: false,

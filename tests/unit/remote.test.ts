@@ -1685,6 +1685,22 @@ test('pin forces L1 and restores an archived memory while unpin keeps the tier',
       () => fixture.remote.pin({ id: ids.projectId, pinned: true }),
       (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
     )
+
+    // A project index row's pinned flag is a dream exemption, not a user pin;
+    // unpinning it is refused rather than reported as released.
+    const indexId = saveMemory(fixture.db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: '/work/beta',
+      l0: 'Index row',
+      l1: 'i',
+    })
+    fixture.db.prepare('UPDATE memories SET pinned = 1 WHERE id = ?').run(indexId)
+    await assert.rejects(
+      () => fixture.remote.pin({ id: indexId, pinned: false }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+    assert.equal(getMemory(fixture.db, indexId)!.pinned, true)
   } finally {
     fixture.db.close()
   }

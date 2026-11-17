@@ -541,10 +541,35 @@ test('unpinning a project memory restores the project role', () => {
   const db = openDb(makeTempDir())
   try {
     const id = saveMemory(db, { scope: 'project', kind: 'decision', projectKey: 'e:/repo', l0: 'D', l1: 'd' })
-    pinMemory(db, id, 1_700_000_000_000)
-    unpinMemory(db, id, 1_700_000_001_000)
-    assert.equal(getMemory(db, id)?.role, 'project')
+    // Project rows cannot be pinned any more, so seed the pre-existing state
+    // this branch has to handle instead of relying on a pin that now refuses.
+    db.prepare("UPDATE memories SET pinned = 1, role = 'core', pin_mode = 'decaying' WHERE id = ?").run(id)
+    assert.equal(unpinMemory(db, id, 1_700_000_001_000), true)
+    const row = getMemory(db, id)!
+    assert.equal(row.pinned, false)
+    assert.equal(row.role, 'project')
   } finally { db.close() }
+})
+
+test('a permanent pin stores its mode and explicit expiry, and unpin clears both', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'permanent pin')
+    const at = 1_700_000_000_000
+
+    assert.equal(pinMemory(db, id, at, { mode: 'permanent', untilDays: 7 }), true)
+    const pinned = getMemory(db, id)!
+    assert.equal(pinned.pinMode, 'permanent')
+    assert.equal(pinned.coreUntil, at + 7 * DAY)
+    const pinAudit = auditRows(db, id)[0]!
+    const detail = JSON.parse(pinAudit.detail!) as { mode: string; coreUntil: number }
+    assert.equal(detail.mode, 'permanent')
+    assert.equal(detail.coreUntil, at + 7 * DAY)
+
+    assert.equal(unpinMemory(db, id, at + 1), true)
+    const released = getMemory(db, id)!
+    assert.equal(released.pinMode, null)
+    assert.equal(released.coreUntil, null)
+  })
 })
 
 test('pinMemory refuses project, project-index and thread-digest rows', () => {
@@ -567,17 +592,16 @@ test('pinMemory refuses project, project-index and thread-digest rows', () => {
   })
 })
 
-test('unpinMemory never releases the dream exemption of a project index row', () => {
+test('unpinMemory refuses a project index row and writes nothing', () => {
   withDb((db) => {
     const id = saveMemory(db, {
       scope: 'project', kind: 'project_index', projectKey: 'e:/repo', l0: 'I', l1: 'i',
     })
-    db.prepare("UPDATE memories SET pinned = 1, pin_mode = 'decaying', core_until = 123 WHERE id = ?").run(id)
+    db.prepare('UPDATE memories SET pinned = 1 WHERE id = ?').run(id)
 
-    assert.equal(unpinMemory(db, id, NOW), true)
+    assert.equal(unpinMemory(db, id, NOW), false)
     const row = getMemory(db, id)!
     assert.equal(row.pinned, true, '索引行的 pinned 是梦境豁免，不能被 unpin 清掉')
-    assert.equal(row.pinMode, null)
-    assert.equal(row.coreUntil, null)
+    assert.deepEqual(auditRows(db, id), [], 'refusal writes no audit row')
   })
 })

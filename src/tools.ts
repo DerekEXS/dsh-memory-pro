@@ -39,7 +39,13 @@ import {
   importJson,
   type ExportSeams,
 } from './export.ts'
-import { pinMemory, pinRefusalReason, unpinMemory, type PinOptions } from './tiers.ts'
+import {
+  pinMemory,
+  pinRefusalReason,
+  unpinMemory,
+  unpinRefusalReason,
+  type PinOptions,
+} from './tiers.ts'
 import { PROJECT_INDEX_KIND } from './project/index.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets } from './util/redact.ts'
@@ -2186,15 +2192,11 @@ export function createMemoryTools(
         const record = requireRecord(args)
         const input = redactSaveInput(parseSaveArgs(args))
         const pin = parsePinFlag(record)
-        if (pin && input.scope === 'project') {
-          throw new Error(
-            'argument "pin" cannot be used with project scope; pin a global or user memory instead',
-          )
-        }
-        if (pin && (input.kind === 'project_index' || input.kind === 'thread_digest')) {
-          throw new Error(
-            `argument "pin" cannot be used with kind "${input.kind}"; only recall material can be pinned`,
-          )
+        if (pin) {
+          // One shared predicate keeps the pre-insert error in step with the
+          // authoritative refusal inside pinMemory.
+          const refusal = pinRefusalReason(input.scope, input.kind)
+          if (refusal !== null) throw new Error(`argument "pin" is not allowed: ${refusal}`)
         }
         if (options.writeProjectOnly === true && input.scope !== 'project') {
           throw new Error('this profile may only write project-scoped memories')
@@ -2289,10 +2291,13 @@ export function createMemoryTools(
       },
       async execute(args: unknown): Promise<unknown> {
         const id = parseIdArgs(args)
-        // An unknown id is a no-op with the same resulting state as a success:
-        // the memory is not pinned.
-        unpinMemory(db, id, nowMs())
-        return { pinned: false, id }
+        if (unpinMemory(db, id, nowMs())) return { pinned: false, id }
+        // A missing id is a no-op with the same resulting state as a success:
+        // the memory is not pinned. An existing index row is refused instead.
+        const row = db.prepare('SELECT kind FROM memories WHERE id = ?').get(id)
+        if (row === undefined) return { pinned: false, id }
+        const reason = unpinRefusalReason(row.kind)
+        throw new Error(`memory ${id} cannot be unpinned${reason === null ? '' : `: ${reason}`}`)
       },
     },
     {
