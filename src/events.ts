@@ -42,6 +42,12 @@ export interface TurnPayload {
   scopeHint?: 'user' | 'project'
   /** Project key (session cwd) for a `project`-scoped turn. */
   projectKey?: string
+  /**
+   * Set when a trigger word (an explicit "remember this") appeared in the turn
+   * text: the write path then keeps every candidate of the turn regardless of
+   * the extractor's own `keep` verdict.
+   */
+  forceKeep?: boolean
 }
 
 /** The timer functions the queue uses; injectable for deterministic tests. */
@@ -130,6 +136,7 @@ function detachPayload(payload: TurnPayload): TurnPayload | undefined {
   if (agentId !== undefined) detached.agentId = agentId
   const projectKey = nonEmptyString(payload.projectKey)
   if (projectKey !== undefined) detached.projectKey = projectKey
+  if (payload.forceKeep === true) detached.forceKeep = true
   return detached
 }
 
@@ -153,6 +160,7 @@ function mergeInto(into: TurnPayload, next: TurnPayload): void {
   if (next.scopeHint !== undefined) into.scopeHint = next.scopeHint
   if (next.projectKey !== undefined) into.projectKey = next.projectKey
   if (next.agentId !== undefined) into.agentId = next.agentId
+  if (next.forceKeep === true) into.forceKeep = true
 }
 
 /**
@@ -293,6 +301,8 @@ export interface TurnCollectorDeps {
   getMessages(agent: unknown): CollectedMessage[]
   /** Character budget of the assembled text; infinite when omitted. */
   maxChars?: number
+  /** Literal phrases that force a turn's candidates to be kept. */
+  triggerWords?: readonly string[]
 }
 
 /** Structural slice of the live DSH session the collector reads. */
@@ -454,6 +464,13 @@ export function createTurnCollector(deps: TurnCollectorDeps): {
       const text = buildExtractionUserText({ turns, maxChars }).trim()
       if (text === '') return
 
+      // Case-insensitive substring match on the assembled turn text: an explicit
+      // "remember this" outranks the extractor's noise verdict for the whole turn.
+      const lowerText = text.toLowerCase()
+      const forceKeep = (deps.triggerWords ?? []).some(
+        (word) => word !== '' && lowerText.includes(word.toLowerCase()),
+      )
+
       const header = session?.header
       const agentId = nonEmptyString(agent.id)
       // The header cwd is the platform's native spelling; the turn carries the
@@ -475,6 +492,7 @@ export function createTurnCollector(deps: TurnCollectorDeps): {
         scopeHint: projectKey === undefined ? 'user' : 'project',
         ...(agentId === undefined ? {} : { agentId }),
         ...(projectKey === undefined ? {} : { projectKey }),
+        ...(forceKeep ? { forceKeep: true } : {}),
       })
     } catch {
       // Never let one unreadable payload disturb the turn boundary.

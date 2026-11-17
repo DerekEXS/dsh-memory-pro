@@ -52,6 +52,12 @@ export interface Candidate {
   confidence: number
   /** At most {@link MAX_TAGS} short, deduplicated keywords. */
   tags: string[]
+  /**
+   * The extractor's own verdict: `false` marks conversational noise or content
+   * that only matters inside the current conversation. An independent field from
+   * `kind`; a missing value defaults to `true`.
+   */
+  keep: boolean
   /** Short verbatim quote from the transcript that supports the memory. */
   grounding?: string
 }
@@ -333,6 +339,9 @@ function candidateOf(value: unknown, index: number): Candidate {
     importance: clampScore(value.importance),
     confidence: clampScore(value.confidence),
     tags: tagsOf(value.tags),
+    // No warning channel here (ExtractionError.detail is never logged), so a
+    // missing or mis-typed value simply defaults to admitting the candidate.
+    keep: typeof value.keep === 'boolean' ? value.keep : true,
   }
 
   const l2 = typeof value.l2 === 'string' ? value.l2.trim() : ''

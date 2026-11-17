@@ -254,12 +254,12 @@ function embeddingConfig(dataDir: string, extraction: Record<string, unknown> = 
 }
 
 /** Configuration without any embedding provider. */
-function plainConfig(dataDir: string) {
+function plainConfig(dataDir: string, extraction: Record<string, unknown> = {}) {
   return Config({
     dataDir,
     embedding: { enabled: false },
     rerank: { enabled: false },
-    extraction: { debounceMs: 5 },
+    extraction: { debounceMs: 5, ...extraction },
   })
 }
 
@@ -1158,7 +1158,9 @@ test('a low-utility candidate is rejected by admission', async () => {
     ]),
   ])
   try {
-    apply(harness.ctx, plainConfig(dataDir))
+    // v0.3 defaults minImportance to 0 (the binary `keep` is the noise filter),
+    // so this test opts into a threshold explicitly to exercise the gate.
+    apply(harness.ctx, plainConfig(dataDir, { admission: { minImportance: 0.35 } }))
     stopTurn(
       harness,
       fakeAgent({
@@ -1176,6 +1178,84 @@ test('a low-utility candidate is rejected by admission', async () => {
     assert.equal(rows[0]?.l0, 'Uses pnpm for installs')
     assert.equal(harness.requests.length, 1, 'no dedupe call is made without a similar memory')
     assert.equal(auditCount(dataDir), 1)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('a keep:false candidate costs no embedding and is not stored', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        keep: false,
+        kind: 'fact',
+        l0: 'Noise line',
+        l1: 'Conversational noise that must be dropped.',
+        importance: 0.9,
+        confidence: 0.9,
+        tags: [],
+      },
+      pnpmCandidate(),
+    ]),
+  ])
+  const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    pnpmTurn(harness)
+
+    await waitFor(() => memoryCount(dataDir) === 1, 'the kept candidate is stored')
+
+    const noise = queryAll(dataDir, "SELECT COUNT(*) AS n FROM memories WHERE l0 = 'Noise line'")[0]
+    assert.equal(noise?.n, 0, 'a keep:false candidate is never stored')
+    assert.ok(
+      fetch.inputs.every((text) => !text.includes('Noise line')),
+      'a discarded candidate never reaches the embedder',
+    )
+    assert.ok(
+      fetch.inputs.some((text) => text.includes('Prefers pnpm over npm')),
+      'the kept candidate is still embedded',
+    )
+  } finally {
+    fetch.restore()
+    harness.dispose()
+  }
+})
+
+test('a trigger word forces a keep:false candidate and marks the audit', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        keep: false,
+        kind: 'fact',
+        l0: 'The deploy key lives in the vault',
+        l1: 'The user explicitly asked to remember this.',
+        importance: 0.1,
+        confidence: 0.1,
+        tags: [],
+      },
+    ]),
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', '请记住：部署密钥在 vault 里。'),
+          message('m2', 'assistant', '好的，已记住。'),
+        ],
+      }),
+    )
+
+    await waitFor(() => memoryCount(dataDir) === 1, 'the forced candidate is stored')
+
+    const row = queryAll(dataDir, 'SELECT importance FROM memories')[0]
+    assert.equal(row?.importance, 0.7, 'a forced candidate is raised to 0.7')
+    const audit = queryAll(dataDir, 'SELECT detail FROM audit_log')[0]
+    assert.equal(JSON.parse(String(audit?.detail)).triggerWord, true)
   } finally {
     harness.dispose()
   }

@@ -82,6 +82,26 @@ test('parseCandidates defaults missing scores to 0.5', () => {
   assert.equal(candidates[0].confidence, 0.5)
 })
 
+test('a candidate with keep:false is parsed but marked for dropping', async () => {
+  const generator = createFakeGenerator([
+    JSON.stringify({ memories: [
+      { keep: true, kind: 'fact', l0: 'Keep this', l1: 'd' },
+      { keep: false, kind: 'fact', l0: 'Drop this', l1: 'd' },
+    ] }),
+  ])
+  const extractor = createExtractor(baseDeps(generator))
+  const out = await extractor.extract({ text: '[user] hi' })
+  assert.deepEqual(out.map((c) => c.keep), [true, false])
+})
+
+test('a candidate without keep defaults to true', async () => {
+  const generator = createFakeGenerator([
+    JSON.stringify({ memories: [{ kind: 'fact', l0: 'Legacy', l1: 'd' }] }),
+  ])
+  const out = await createExtractor(baseDeps(generator)).extract({ text: '[user] hi' })
+  assert.equal(out[0].keep, true)
+})
+
 test('parseCandidates truncates long fields, tag count and each tag', () => {
   const longTag = 't'.repeat(80)
   const candidates = parseCandidates(

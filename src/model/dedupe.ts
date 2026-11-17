@@ -452,7 +452,9 @@ export async function decideDedup(deps: {
  * Decide whether a candidate is worth storing at all.
  *
  * A candidate must clear all three thresholds: usefulness, certainty and a
- * minimum summary length (after trimming, so padding cannot pass the gate).
+ * minimum summary length (after trimming, so padding cannot pass the gate). The
+ * extractor's own `keep: false` verdict is honoured here, before any embedding
+ * or dedupe work, so a discarded candidate costs nothing downstream.
  * Non-finite scores are rejected rather than compared, because a NaN comparison
  * would silently admit the candidate.
  *
@@ -461,9 +463,10 @@ export async function decideDedup(deps: {
  * @returns `true` when the candidate may be stored.
  */
 export function decideAdmission(
-  candidate: { importance: number; confidence: number; l0: string },
+  candidate: { importance: number; confidence: number; l0: string; keep?: boolean },
   cfg: { minImportance: number; minConfidence: number; minTextLength: number },
 ): boolean {
+  if (candidate.keep === false) return false
   const { importance, confidence } = candidate
   if (typeof importance !== 'number' || !Number.isFinite(importance)) return false
   if (typeof confidence !== 'number' || !Number.isFinite(confidence)) return false

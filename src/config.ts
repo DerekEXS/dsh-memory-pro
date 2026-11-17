@@ -193,15 +193,37 @@ export const Config = z.object({
        */
       admission: z
         .object({
-          /** Minimum usefulness score in [0, 1]. */
-          minImportance: z.percent().default(0.35),
-          /** Minimum certainty score in [0, 1]. */
-          minConfidence: z.percent().default(0.3),
+          /**
+           * Minimum usefulness score in [0, 1]. Defaults to 0 because the
+           * extractor's binary `keep` is the primary noise filter.
+           */
+          minImportance: z.percent().default(0),
+          /** Minimum certainty score in [0, 1]. Defaults to 0 as above. */
+          minConfidence: z.percent().default(0),
           /** Minimum trimmed `l0` length; short fragments are noise. */
           minTextLength: z.natural().default(8),
         })
         .description('Admission thresholds applied to extracted candidates.')
         .default({}),
+      /**
+       * Literal phrases that force a turn's candidates to be kept even when the
+       * extractor marked them `keep: false` (an explicit "remember this").
+       * Matching is a case-insensitive substring test on the assembled turn text.
+       */
+      triggerWords: z.array(z.string()).default([
+        '记住',
+        '记住这个',
+        '记下来',
+        '别忘了',
+        '请记住',
+        'remember',
+        "don't forget",
+        'note that',
+        '覚えて',
+        '忘れないで',
+        '기억해',
+        '잊지 마',
+      ]),
       /**
        * Quiet period that merges the turn-stopping events of one session into a
        * single extraction call. `0` extracts immediately after each turn.

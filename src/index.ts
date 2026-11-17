@@ -864,12 +864,19 @@ function mergedTagsOf(
  *
  * @param decision Applied decision.
  * @param targetId Target memory, when the action had one.
+ * @param triggerWord Whether the batch was forced by an explicit trigger word.
  * @returns A small JSON-serialisable detail object.
  */
-function auditDetail(decision: DedupDecision, targetId?: string): Record<string, unknown> {
+function auditDetail(
+  decision: DedupDecision,
+  targetId?: string,
+  triggerWord = false,
+): Record<string, unknown> {
   const detail: Record<string, unknown> = { source: 'extraction' }
   if (targetId !== undefined) detail.targetId = targetId
   if (decision.reason !== undefined) detail.reason = redactSecrets(decision.reason)
+  // A separate key on purpose: `reason` carries the dedupe decision's own text.
+  if (triggerWord) detail.triggerWord = true
   return detail
 }
 
@@ -930,6 +937,7 @@ function applyPreparedWrite(
   now: number,
 ): void {
   const { candidate, decision, target } = write
+  const forceKeep = payload.forceKeep === true
 
   if (decision.action === 'CREATE') {
     const id = createMemoryRow(db, write, payload, scope, projectKey, signature)
@@ -937,7 +945,7 @@ function applyPreparedWrite(
       actor: AUDIT_ACTOR,
       action: 'create',
       memoryId: id,
-      detail: auditDetail(decision),
+      detail: auditDetail(decision, undefined, forceKeep),
       at: now,
     })
     return
@@ -948,7 +956,7 @@ function applyPreparedWrite(
       actor: AUDIT_ACTOR,
       action: 'skip',
       memoryId: decision.targetId ?? null,
-      detail: auditDetail(decision, decision.targetId),
+      detail: auditDetail(decision, decision.targetId, forceKeep),
       at: now,
     })
     return
@@ -962,7 +970,11 @@ function applyPreparedWrite(
       actor: AUDIT_ACTOR,
       action: 'create',
       memoryId: id,
-      detail: { source: 'extraction', reason: 'the target memory is no longer available' },
+      detail: {
+        source: 'extraction',
+        reason: 'the target memory is no longer available',
+        ...(forceKeep ? { triggerWord: true } : {}),
+      },
       at: now,
     })
     return
@@ -976,7 +988,11 @@ function applyPreparedWrite(
       actor: AUDIT_ACTOR,
       action: 'create',
       memoryId: id,
-      detail: { source: 'extraction', reason: 'a project index row is not a merge target' },
+      detail: {
+        source: 'extraction',
+        reason: 'a project index row is not a merge target',
+        ...(forceKeep ? { triggerWord: true } : {}),
+      },
       at: now,
     })
     return
@@ -1004,7 +1020,11 @@ function applyPreparedWrite(
         actor: AUDIT_ACTOR,
         action: 'create',
         memoryId: id,
-        detail: { source: 'extraction', reason: 'the target memory is no longer available' },
+        detail: {
+          source: 'extraction',
+          reason: 'the target memory is no longer available',
+          ...(forceKeep ? { triggerWord: true } : {}),
+        },
         at: now,
       })
       return
@@ -1018,7 +1038,7 @@ function applyPreparedWrite(
       actor: AUDIT_ACTOR,
       action: 'merge',
       memoryId: target.id,
-      detail: auditDetail(decision, target.id),
+      detail: auditDetail(decision, target.id, forceKeep),
       at: now,
     })
     return
@@ -1033,7 +1053,7 @@ function applyPreparedWrite(
     actor: AUDIT_ACTOR,
     action: 'supersede',
     memoryId: createdId,
-    detail: auditDetail(decision, target.id),
+    detail: auditDetail(decision, target.id, forceKeep),
     at: now,
   })
 }
@@ -1095,7 +1115,19 @@ function applyPreparedWrites(
  */
 async function persistCandidates(deps: PersistDeps): Promise<void> {
   const { db, ctx, payload, candidates, extraction, similarity, generate } = deps
-  const admitted = candidates.filter((candidate) =>
+  // A trigger word outranks the extractor's own noise verdict for the whole
+  // turn and raises the importance floor. The mapped copy is only used for
+  // admission: `memoryInputOf` builds the stored input field by field, so
+  // `keep` never leaks into the store.
+  const considered =
+    payload.forceKeep === true
+      ? candidates.map((candidate) => ({
+          ...candidate,
+          keep: true,
+          importance: Math.max(candidate.importance, 0.7),
+        }))
+      : candidates
+  const admitted = considered.filter((candidate) =>
     decideAdmission(candidate, extraction.admission),
   )
   if (admitted.length === 0) return
@@ -2079,6 +2111,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       // units per token is the Latin upper bound (CJK costs about one token per
       // character), and the extractor trims whatever is still over budget.
       maxChars: Math.max(1, extraction.maxInputTokens * 4),
+      triggerWords: extraction.triggerWords,
       getMessages: readAgentMessages,
     })
 

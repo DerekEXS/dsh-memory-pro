@@ -64,6 +64,7 @@ Return exactly one JSON object and nothing else: no prose, no markdown code fenc
       "l2": "optional full detail",
       "importance": 0.0,
       "confidence": 0.0,
+      "keep": true,
       "tags": ["tag"],
       "grounding": "short verbatim quote"
     }
@@ -77,6 +78,7 @@ Field rules:
 - l2: optional; include only when the exact wording, the full reasoning or a long detail matters and l1 cannot preserve it. Omit the field otherwise.
 - importance: number in [0, 1]; how much the memory will help future work.
 - confidence: number in [0, 1]; how certain the fragment makes you.
+- keep: boolean. false when this candidate is conversational noise or only matters inside this conversation; such a candidate is discarded and never stored.
 - tags: at most 6 short lowercase keywords; use [] when none apply.
 - grounding: a short verbatim quote (at most 200 characters) from the fragment that supports the memory.
 
