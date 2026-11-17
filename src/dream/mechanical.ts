@@ -266,6 +266,9 @@ export async function runMechanical(db: DatabaseSync, cfg: MechanicalConfig): Pr
   try {
     const stale = db
       .prepare(
+        // `last_used_at` is stamped by `recordHits` on real use (tool/manual) only,
+        // never on injection. Do not "simplify" this back to `updated_at`: that is
+        // the content clock, so a memory would look idle while it is used daily.
         `SELECT id FROM memories
           WHERE pool = 'active' AND status = 'active' AND pinned = 0
             AND role <> 'thread'

@@ -266,3 +266,21 @@ test('recordHit rolls back the counter when the hit row cannot be written', () =
     db.close()
   }
 })
+
+test('a tool hit stamps last_used_at and an inject hit does not', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, { scope: 'user', kind: 'fact', l0: 'A fact', l1: 'detail' })
+    const t1 = 1_700_000_000_000
+    recordHits(db, [{ id }], 'inject', { now: t1 })
+    assert.equal(getMemory(db, id)?.lastUsedAt, null, '注入不算使用')
+    assert.equal(getMemory(db, id)?.hitCount, 0)
+
+    const t2 = t1 + 60_000
+    recordHits(db, [{ id }], 'tool', { now: t2 })
+    assert.equal(getMemory(db, id)?.lastUsedAt, t2, '真实使用必须盖时间戳')
+    assert.equal(getMemory(db, id)?.hitCount, 1)
+  } finally {
+    db.close()
+  }
+})
