@@ -909,6 +909,10 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   const memoriesSource = readFileSync(join(root, 'client', 'pages', 'memories.js'), 'utf8')
   assert.ok(memoriesSource.includes("'pin'"), 'archived memories are restored through pin')
   assert.ok(memoriesSource.includes("status === 'archived'"), 'Restore only shows for archived rows')
+  // v0.3 pin lifetime: the UI picks how long a pin lasts instead of leaving the
+  // Host default in place, and the tier board renders the mode it is given.
+  assert.ok(tiersSource.includes('pinMode'), 'the tier board can show the pin mode')
+  assert.ok(memoriesSource.includes("mode: 'decaying'"), 'the pin call sends an explicit mode')
   const dreamSource = readFileSync(join(root, 'client', 'pages', 'dream.js'), 'utf8')
   for (const call of ['health', 'dreamHistory', 'dreamRun']) {
     assert.ok(dreamSource.includes(`'${call}'`), `dream.js calls ${call}`)

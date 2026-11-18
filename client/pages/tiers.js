@@ -64,6 +64,16 @@ function tierLabel(t, tier) {
   return key === undefined ? `L${tier}` : t(key)
 }
 
+/**
+ * Localized pin lifetime label; an unknown value falls back to its raw text so
+ * a lifetime the board has no copy for never renders as `undefined`.
+ */
+function pinModeLabel(t, mode) {
+  if (mode === 'permanent') return t('pinModePermanent')
+  if (mode === 'decaying') return t('pinModeDecaying')
+  return String(mode)
+}
+
 /** One tier column with its counted header and per-row actions. */
 function TierColumn(props) {
   const t = props.t
@@ -96,6 +106,12 @@ function TierColumn(props) {
                 h('span', null, `${t('lastHitLabel')}: ${formatTime(item.lastHitAt, t('none'))}`),
                 h('span', null, `${t('colUpdated')}: ${formatTime(item.updatedAt, t('none'))}`),
                 item.pinned ? h(Badge, { tone: 'on' }, t('pinned')) : null,
+                // ponytail: the board projection carries `pinned` but not yet
+                // `pinMode`, so this renders once the Host sends the field; a
+                // decaying pin is the default and needs no separate badge.
+                item.pinMode === undefined || item.pinMode === null
+                  ? null
+                  : h('span', null, `${t('pinModeLabel')}: ${pinModeLabel(t, item.pinMode)}`),
               ),
             ),
           ),

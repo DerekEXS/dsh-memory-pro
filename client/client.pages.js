@@ -1686,6 +1686,22 @@ window.__ModuleLoader__.load({
         /** Locale keys of the hit kinds. */
         const HIT_LABEL = { inject: 'hitInject', tool: 'hitTool', manual: 'hitManual' }
 
+        /** Locale keys of the pin lifetimes. */
+        const PIN_MODE_LABEL = { permanent: 'pinModePermanent', decaying: 'pinModeDecaying' }
+
+        /**
+         * Lifetime sent with a restore pin. `decaying` is the default: the pin is
+         * released once the memory stops being used. `permanent` is exempt from every
+         * automatic transition, which is why the dialog warns about it.
+         */
+        const PIN_MODE_OPTS = { decaying: { mode: 'decaying' }, permanent: { mode: 'permanent' } }
+
+        /** Localized pin lifetime; an unpinned row has no lifetime to show. */
+        function pinModeText(t, mode) {
+          const key = PIN_MODE_LABEL[mode]
+          return key === undefined ? t('none') : t(key)
+        }
+
         /** Join a tag list for one text input. */
         function tagsText(tags) {
           return (tags || []).join(', ')
@@ -1732,6 +1748,7 @@ window.__ModuleLoader__.load({
           const [deleting, setDeleting] = React.useState(false)
           const [confirmingRestore, setConfirmingRestore] = React.useState(false)
           const [restoring, setRestoring] = React.useState(false)
+          const [restoreMode, setRestoreMode] = React.useState('decaying')
 
           React.useEffect(() => {
             if (data === undefined) return
@@ -1799,16 +1816,25 @@ window.__ModuleLoader__.load({
               setDeleting(false)
             }
           }
+          /** Open the restore dialog with the default (decaying) lifetime selected. */
+          const startRestore = () => {
+            setRestoreMode('decaying')
+            setFailure(null)
+            setNotice(null)
+            setConfirmingRestore(true)
+          }
           /**
            * Restore an archived memory through `pin`, which is the Host's only manual
-           * unarchive path: it sets `status = 'active'`, tier L1 and the pin flag.
+           * unarchive path: it sets `status = 'active'`, tier L1 and the pin flag with
+           * the lifetime the user picked in the dialog.
            */
           const onRestore = async () => {
             setRestoring(true)
             setFailure(null)
             setNotice(null)
             try {
-              await callRemote(remote, ready, 'pin', [{ id, pinned: true }], t)
+              const opts = Object.assign({ id, pinned: true }, PIN_MODE_OPTS[restoreMode])
+              await callRemote(remote, ready, 'pin', [opts], t)
               setNotice(t('memoryRestored'))
               setConfirmingRestore(false)
               reload()
@@ -1856,7 +1882,7 @@ window.__ModuleLoader__.load({
             !confirming && !confirmingRestore && editing ? h(Button, { label: t('cancel'), disabled: saving, onClick: cancelEdit }) : null,
             !confirming && !confirmingRestore && !editing ? h(Button, { label: t('edit'), variant: 'primary', onClick: startEdit }) : null,
             !confirming && !confirmingRestore && !editing && data !== undefined && data.status === 'archived'
-              ? h(Button, { label: t('restore'), onClick: () => setConfirmingRestore(true) })
+              ? h(Button, { label: t('restore'), onClick: startRestore })
               : null,
             !confirming && !confirmingRestore && !editing
               ? h(Button, { label: t('delete'), variant: 'danger', onClick: () => setConfirming(true) })
@@ -1933,6 +1959,8 @@ window.__ModuleLoader__.load({
                 h('span', null, labelled(t, SCOPE_LABEL, data.scope)),
                 h('span', { style: styles.muted }, t('statusLabel')),
                 h('span', null, labelled(t, STATUS_LABEL, data.status)),
+                h('span', { style: styles.muted }, t('pinModeLabel')),
+                h('span', null, pinModeText(t, data.pinMode)),
                 h('span', { style: styles.muted }, t('importanceLabel')),
                 h('span', null, formatScore(data.importance)),
                 h('span', { style: styles.muted }, t('projectKeyLabel')),
@@ -1978,7 +2006,26 @@ window.__ModuleLoader__.load({
               ? h('div', { style: styles.warning }, t('confirmDeleteHint'))
               : null,
             confirmingRestore
-              ? h('div', { style: styles.warning }, t('confirmRestoreHint'))
+              ? h(
+                  React.Fragment,
+                  null,
+                  h('div', { style: styles.warning }, t('confirmRestoreHint')),
+                  h(
+                    Field,
+                    { label: t('pinModeLabel') },
+                    h(Select, {
+                      value: restoreMode,
+                      options: ['decaying', 'permanent'].map((mode) => ({
+                        value: mode,
+                        label: t(PIN_MODE_LABEL[mode]),
+                      })),
+                      onChange: setRestoreMode,
+                    }),
+                  ),
+                  restoreMode === 'permanent'
+                    ? h('div', { style: styles.warning }, t('pinPermanentWarning'))
+                    : null,
+                )
               : null,
             failure === null ? null : h(ErrorBox, { t, error: failure }),
             notice === null ? null : h('div', { style: styles.notice }, notice),
@@ -2372,6 +2419,16 @@ window.__ModuleLoader__.load({
           return key === undefined ? `L${tier}` : t(key)
         }
 
+        /**
+         * Localized pin lifetime label; an unknown value falls back to its raw text so
+         * a lifetime the board has no copy for never renders as `undefined`.
+         */
+        function pinModeLabel(t, mode) {
+          if (mode === 'permanent') return t('pinModePermanent')
+          if (mode === 'decaying') return t('pinModeDecaying')
+          return String(mode)
+        }
+
         /** One tier column with its counted header and per-row actions. */
         function TierColumn(props) {
           const t = props.t
@@ -2404,6 +2461,12 @@ window.__ModuleLoader__.load({
                         h('span', null, `${t('lastHitLabel')}: ${formatTime(item.lastHitAt, t('none'))}`),
                         h('span', null, `${t('colUpdated')}: ${formatTime(item.updatedAt, t('none'))}`),
                         item.pinned ? h(Badge, { tone: 'on' }, t('pinned')) : null,
+                        // ponytail: the board projection carries `pinned` but not yet
+                        // `pinMode`, so this renders once the Host sends the field; a
+                        // decaying pin is the default and needs no separate badge.
+                        item.pinMode === undefined || item.pinMode === null
+                          ? null
+                          : h('span', null, `${t('pinModeLabel')}: ${pinModeLabel(t, item.pinMode)}`),
                       ),
                     ),
                   ),
@@ -3950,6 +4013,10 @@ window.__ModuleLoader__.load({
         "tierDemoted": "Memory demoted.",
         "tierPinned": "Memory pinned.",
         "tierUnpinned": "Memory unpinned.",
+        "pinModeLabel": "Pin lifetime",
+        "pinModePermanent": "Permanent",
+        "pinModeDecaying": "Decays when unused",
+        "pinPermanentWarning": "A permanent pin is never demoted automatically and only an unpin removes it. Content meant to last belongs in AGENTS.md instead, so keep permanent pins few.",
         "lastHitLabel": "Last hit",
         "recentChangesTitle": "Recent tier changes",
         "recentChangesHint": "Manual moves and dream decisions, newest first.",
@@ -4315,6 +4382,10 @@ window.__ModuleLoader__.load({
         "tierDemoted": "记忆已降级。",
         "tierPinned": "记忆已固定。",
         "tierUnpinned": "记忆已取消固定。",
+        "pinModeLabel": "固定期限",
+        "pinModePermanent": "永久",
+        "pinModeDecaying": "长期不用会降级",
+        "pinPermanentWarning": "永久 pin 不参与任何自动降级，只有手动取消固定才能移除。要长期保留的内容更适合写进 AGENTS.md；永久 pin 请保持少量。",
         "lastHitLabel": "最近命中",
         "recentChangesTitle": "近期升降流水",
         "recentChangesHint": "手动操作与梦境决策，最新在前。",

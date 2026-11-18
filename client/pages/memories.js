@@ -59,6 +59,22 @@ const STATUS_LABEL = { active: 'statusActive', archived: 'statusArchived' }
 /** Locale keys of the hit kinds. */
 const HIT_LABEL = { inject: 'hitInject', tool: 'hitTool', manual: 'hitManual' }
 
+/** Locale keys of the pin lifetimes. */
+const PIN_MODE_LABEL = { permanent: 'pinModePermanent', decaying: 'pinModeDecaying' }
+
+/**
+ * Lifetime sent with a restore pin. `decaying` is the default: the pin is
+ * released once the memory stops being used. `permanent` is exempt from every
+ * automatic transition, which is why the dialog warns about it.
+ */
+const PIN_MODE_OPTS = { decaying: { mode: 'decaying' }, permanent: { mode: 'permanent' } }
+
+/** Localized pin lifetime; an unpinned row has no lifetime to show. */
+function pinModeText(t, mode) {
+  const key = PIN_MODE_LABEL[mode]
+  return key === undefined ? t('none') : t(key)
+}
+
 /** Join a tag list for one text input. */
 function tagsText(tags) {
   return (tags || []).join(', ')
@@ -105,6 +121,7 @@ function MemoryDetail(props) {
   const [deleting, setDeleting] = React.useState(false)
   const [confirmingRestore, setConfirmingRestore] = React.useState(false)
   const [restoring, setRestoring] = React.useState(false)
+  const [restoreMode, setRestoreMode] = React.useState('decaying')
 
   React.useEffect(() => {
     if (data === undefined) return
@@ -172,16 +189,25 @@ function MemoryDetail(props) {
       setDeleting(false)
     }
   }
+  /** Open the restore dialog with the default (decaying) lifetime selected. */
+  const startRestore = () => {
+    setRestoreMode('decaying')
+    setFailure(null)
+    setNotice(null)
+    setConfirmingRestore(true)
+  }
   /**
    * Restore an archived memory through `pin`, which is the Host's only manual
-   * unarchive path: it sets `status = 'active'`, tier L1 and the pin flag.
+   * unarchive path: it sets `status = 'active'`, tier L1 and the pin flag with
+   * the lifetime the user picked in the dialog.
    */
   const onRestore = async () => {
     setRestoring(true)
     setFailure(null)
     setNotice(null)
     try {
-      await callRemote(remote, ready, 'pin', [{ id, pinned: true }], t)
+      const opts = Object.assign({ id, pinned: true }, PIN_MODE_OPTS[restoreMode])
+      await callRemote(remote, ready, 'pin', [opts], t)
       setNotice(t('memoryRestored'))
       setConfirmingRestore(false)
       reload()
@@ -229,7 +255,7 @@ function MemoryDetail(props) {
     !confirming && !confirmingRestore && editing ? h(Button, { label: t('cancel'), disabled: saving, onClick: cancelEdit }) : null,
     !confirming && !confirmingRestore && !editing ? h(Button, { label: t('edit'), variant: 'primary', onClick: startEdit }) : null,
     !confirming && !confirmingRestore && !editing && data !== undefined && data.status === 'archived'
-      ? h(Button, { label: t('restore'), onClick: () => setConfirmingRestore(true) })
+      ? h(Button, { label: t('restore'), onClick: startRestore })
       : null,
     !confirming && !confirmingRestore && !editing
       ? h(Button, { label: t('delete'), variant: 'danger', onClick: () => setConfirming(true) })
@@ -306,6 +332,8 @@ function MemoryDetail(props) {
         h('span', null, labelled(t, SCOPE_LABEL, data.scope)),
         h('span', { style: styles.muted }, t('statusLabel')),
         h('span', null, labelled(t, STATUS_LABEL, data.status)),
+        h('span', { style: styles.muted }, t('pinModeLabel')),
+        h('span', null, pinModeText(t, data.pinMode)),
         h('span', { style: styles.muted }, t('importanceLabel')),
         h('span', null, formatScore(data.importance)),
         h('span', { style: styles.muted }, t('projectKeyLabel')),
@@ -351,7 +379,26 @@ function MemoryDetail(props) {
       ? h('div', { style: styles.warning }, t('confirmDeleteHint'))
       : null,
     confirmingRestore
-      ? h('div', { style: styles.warning }, t('confirmRestoreHint'))
+      ? h(
+          React.Fragment,
+          null,
+          h('div', { style: styles.warning }, t('confirmRestoreHint')),
+          h(
+            Field,
+            { label: t('pinModeLabel') },
+            h(Select, {
+              value: restoreMode,
+              options: ['decaying', 'permanent'].map((mode) => ({
+                value: mode,
+                label: t(PIN_MODE_LABEL[mode]),
+              })),
+              onChange: setRestoreMode,
+            }),
+          ),
+          restoreMode === 'permanent'
+            ? h('div', { style: styles.warning }, t('pinPermanentWarning'))
+            : null,
+        )
       : null,
     failure === null ? null : h(ErrorBox, { t, error: failure }),
     notice === null ? null : h('div', { style: styles.notice }, notice),
