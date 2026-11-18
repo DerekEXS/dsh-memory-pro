@@ -32,9 +32,10 @@
  *
  * Pinned memories (`memories.pinned = 1`) are exempt from every automatic
  * transition: the pin is an explicit user decision and only
- * {@link unpinMemory} releases it. Pinning also restores an archived memory to
- * `active`: it is the only manual way back from forgetting, and a pin that left
- * the row archived would be a pin that never injects.
+ * {@link unpinMemory} releases it. Forgetting is reversible through
+ * {@link restoreMemory}: an archived row comes back `active`, keeping its tier
+ * and role, without becoming a pin. A pin also unarchives its row, but it
+ * grants the core role, so it only serves the scopes that may carry a pin.
  */
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { recordAudit } from './store/audit.ts'
@@ -402,6 +403,25 @@ export function unpinRefusalReason(kind: unknown): string | null {
 }
 
 /**
+ * Why one existing row cannot be restored from the archive.
+ *
+ * Both refused kinds are machine-managed: the project scanner rewrites
+ * {@link project_index} rows on every index refresh and the dream task rewrites
+ * `thread_digest` rows, so a manual unarchive would only hand out a role that
+ * the row's owner overwrites anyway. A project index row cannot even be
+ * archived — its `pinned = 1` is the dream exemption.
+ *
+ * @param kind Raw `kind` column value.
+ * @returns The refusal reason, or `null` when the row is restorable.
+ */
+export function restoreRefusalReason(kind: unknown): string | null {
+  const rowKind = String(kind ?? '')
+  if (rowKind === 'project_index') return 'project index rows are managed by the scanner'
+  if (rowKind === 'thread_digest') return 'thread digest rows are managed by the dream task'
+  return null
+}
+
+/**
  * Pin one memory: force it to L1 and exempt it from automatic transitions.
  *
  * The same statement makes the row injectable: `role = 'core'`, `pool =
@@ -477,20 +497,26 @@ export function pinMemory(
  * manual tier is kept; an unpinned L1 memory drops to L2 only through the next
  * evaluation, once its idle window has passed.
  *
- * A `project_index` row cannot be unpinned: its `pinned = 1` is the dream
- * exemption, not a user pin, so the call reports `false` like a missing id and
- * writes nothing.
+ * Only a pinned row is released: a row that is not pinned reports `false` and
+ * writes nothing, because re-deriving its role would silently undo a lifecycle
+ * demotion (a `broad` row keeps its project key) or rewrite a `thread` digest.
+ * A `project_index` row cannot be unpinned either: its `pinned = 1` is the
+ * dream exemption, not a user pin, so the call reports `false` like a missing
+ * id and writes nothing.
  *
  * @param db Open database.
  * @param id Memory id.
  * @param now Event time in epoch milliseconds.
- * @returns `true` when a releasable memory row matched.
+ * @returns `true` when a pinned memory row was released.
  */
 export function unpinMemory(db: DatabaseSync, id: string, now: number): boolean {
   const at = timeOf(now)
-  const existing = db.prepare('SELECT tier, project_key, kind FROM memories WHERE id = ?').get(id)
+  const existing = db
+    .prepare('SELECT tier, project_key, kind, pinned FROM memories WHERE id = ?')
+    .get(id)
   if (existing === undefined) return false
   if (unpinRefusalReason(existing.kind) !== null) return false
+  if (numberOr(existing.pinned, 0) !== 1) return false
   const tier = numberOr(existing.tier, 2)
   const nextRole = String(existing.project_key ?? '') !== '' ? 'project' : 'broad'
   const result = db
@@ -507,6 +533,56 @@ export function unpinMemory(db: DatabaseSync, id: string, now: number): boolean 
     // Unpinning keeps the manual tier; the equal from/to lets the board show
     // the tier the memory remains in.
     detail: { from: tier, to: tier },
+    at,
+  })
+  return true
+}
+
+/**
+ * Restore one archived memory: make it `active` again without pinning it.
+ *
+ * This is the manual way back from forgetting for every row that may not carry
+ * a pin — project-scoped memories chief among them, since the injector finds
+ * them by project key and refusing to pin them must not make them
+ * unrecoverable. Restore writes only what "active" needs: `status`, `pool` and
+ * `cold_since`; the pin flag, the pin lifetime and the tier are untouched, and
+ * the role is derived again from the project key (`project` when the row has
+ * one, `broad` otherwise — a keyless `project` row would be invisible to the
+ * project-filtered injector).
+ *
+ * Only an archived row is restored; an already active row reports `false` and
+ * writes nothing, so a repeated call cannot append a misleading audit row.
+ * Machine-managed kinds are refused (see {@link restoreRefusalReason}).
+ *
+ * @param db Open database.
+ * @param id Memory id.
+ * @param now Event time in epoch milliseconds.
+ * @returns `true` when an archived, restorable memory row was unarchived.
+ */
+export function restoreMemory(db: DatabaseSync, id: string, now: number): boolean {
+  const at = timeOf(now)
+  const existing = db.prepare('SELECT status, kind, project_key FROM memories WHERE id = ?').get(id)
+  if (existing === undefined) return false
+  if (restoreRefusalReason(existing.kind) !== null) return false
+  const status = String(existing.status ?? '')
+  if (status === 'active') return false
+  const nextRole = String(existing.project_key ?? '') !== '' ? 'project' : 'broad'
+  const result = db
+    .prepare(
+      `UPDATE memories
+          SET status = 'active', pool = 'active', cold_since = NULL, role = ?
+        WHERE id = ? AND status <> 'active'`,
+    )
+    .run(nextRole, id)
+  if (Number(result.changes) === 0) return false
+
+  recordAudit(db, {
+    actor: AUDIT_ACTOR_MANUAL,
+    action: 'restore',
+    memoryId: id,
+    // Restore keeps the tier, so there is no from/to jump to record; the detail
+    // names the status the row came back from instead.
+    detail: { status },
     at,
   })
   return true

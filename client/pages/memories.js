@@ -63,11 +63,32 @@ const HIT_LABEL = { inject: 'hitInject', tool: 'hitTool', manual: 'hitManual' }
 const PIN_MODE_LABEL = { permanent: 'pinModePermanent', decaying: 'pinModeDecaying' }
 
 /**
- * Lifetime sent with a restore pin. `decaying` is the default: the pin is
- * released once the memory stops being used. `permanent` is exempt from every
- * automatic transition, which is why the dialog warns about it.
+ * Lifetime sent with a pin. `decaying` is the default: the pin is released once
+ * the memory stops being used. `permanent` is exempt from every automatic
+ * transition, which is why the dialog warns about it.
  */
 const PIN_MODE_OPTS = { decaying: { mode: 'decaying' }, permanent: { mode: 'permanent' } }
+
+/** Scopes whose memories may carry a user pin; project rows are found by key. */
+const PINNABLE_SCOPES = ['global', 'user']
+
+/** Kinds the Host refuses to pin: scanner index rows and dream digests. */
+const NON_PINNABLE_KINDS = ['project_index', 'thread_digest']
+
+/**
+ * Whether the detail dialog may offer the Pin action for this row.
+ *
+ * The predicate mirrors the Host's refusal rules: project-scoped memories are
+ * injected by project key, index rows are owned by the scanner and digests by
+ * the dream task. A pinned row may be pinned again to change its lifetime.
+ */
+function pinnableMemory(data) {
+  return (
+    data.status === 'active' &&
+    PINNABLE_SCOPES.includes(data.scope) &&
+    !NON_PINNABLE_KINDS.includes(data.kind)
+  )
+}
 
 /** Localized pin lifetime; an unpinned row has no lifetime to show. */
 function pinModeText(t, mode) {
@@ -121,7 +142,9 @@ function MemoryDetail(props) {
   const [deleting, setDeleting] = React.useState(false)
   const [confirmingRestore, setConfirmingRestore] = React.useState(false)
   const [restoring, setRestoring] = React.useState(false)
-  const [restoreMode, setRestoreMode] = React.useState('decaying')
+  const [confirmingPin, setConfirmingPin] = React.useState(false)
+  const [pinning, setPinning] = React.useState(false)
+  const [pinMode, setPinMode] = React.useState('decaying')
 
   React.useEffect(() => {
     if (data === undefined) return
@@ -189,25 +212,28 @@ function MemoryDetail(props) {
       setDeleting(false)
     }
   }
-  /** Open the restore dialog with the default (decaying) lifetime selected. */
+  /**
+   * Open the restore confirmation. Restore only unarchives: it keeps the tier
+   * and role and writes no pin, so project-scoped rows can come back too.
+   */
   const startRestore = () => {
-    setRestoreMode('decaying')
     setFailure(null)
     setNotice(null)
     setConfirmingRestore(true)
   }
   /**
-   * Restore an archived memory through `pin`, which is the Host's only manual
-   * unarchive path: it sets `status = 'active'`, tier L1 and the pin flag with
-   * the lifetime the user picked in the dialog.
+   * Restore an archived memory through `restore`, the Host's unarchive path.
+   *
+   * It is deliberately not `pin`: a pin grants the core role and the Host
+   * refuses pins on project-scoped memories, which are the rows the main
+   * session writes by default.
    */
   const onRestore = async () => {
     setRestoring(true)
     setFailure(null)
     setNotice(null)
     try {
-      const opts = Object.assign({ id, pinned: true }, PIN_MODE_OPTS[restoreMode])
-      await callRemote(remote, ready, 'pin', [opts], t)
+      await callRemote(remote, ready, 'restore', [{ id }], t)
       setNotice(t('memoryRestored'))
       setConfirmingRestore(false)
       reload()
@@ -218,7 +244,34 @@ function MemoryDetail(props) {
       setRestoring(false)
     }
   }
+  /** Open the pin dialog with the default (decaying) lifetime selected. */
+  const startPin = () => {
+    setPinMode('decaying')
+    setFailure(null)
+    setNotice(null)
+    setConfirmingPin(true)
+  }
+  /** Pin one pinnable memory with the lifetime the user picked. */
+  const onPin = async () => {
+    setPinning(true)
+    setFailure(null)
+    setNotice(null)
+    try {
+      const opts = Object.assign({ id, pinned: true }, PIN_MODE_OPTS[pinMode])
+      await callRemote(remote, ready, 'pin', [opts], t)
+      setNotice(t('tierPinned'))
+      setConfirmingPin(false)
+      reload()
+      props.onChanged()
+    } catch (pinFailure) {
+      setFailure(pinFailure)
+    } finally {
+      setPinning(false)
+    }
+  }
   const patch = (field, value) => setDraft(Object.assign({}, draft, { [field]: value }))
+  const canPin = data !== undefined && pinnableMemory(data)
+  const confirmingAny = confirming || confirmingRestore || confirmingPin
 
   const footer = h(
     React.Fragment,
@@ -249,15 +302,33 @@ function MemoryDetail(props) {
           onClick: () => setConfirmingRestore(false),
         })
       : null,
-    !confirming && !confirmingRestore && editing
+    confirmingPin
+      ? h(Button, {
+          label: pinning ? t('pinning') : t('confirmPin'),
+          variant: 'primary',
+          disabled: pinning,
+          onClick: onPin,
+        })
+      : null,
+    confirmingPin
+      ? h(Button, {
+          label: t('cancel'),
+          disabled: pinning,
+          onClick: () => setConfirmingPin(false),
+        })
+      : null,
+    !confirmingAny && editing
       ? h(Button, { label: saving ? t('saving') : t('save'), variant: 'primary', disabled: saving, onClick: onSave })
       : null,
-    !confirming && !confirmingRestore && editing ? h(Button, { label: t('cancel'), disabled: saving, onClick: cancelEdit }) : null,
-    !confirming && !confirmingRestore && !editing ? h(Button, { label: t('edit'), variant: 'primary', onClick: startEdit }) : null,
-    !confirming && !confirmingRestore && !editing && data !== undefined && data.status === 'archived'
+    !confirmingAny && editing ? h(Button, { label: t('cancel'), disabled: saving, onClick: cancelEdit }) : null,
+    !confirmingAny && !editing ? h(Button, { label: t('edit'), variant: 'primary', onClick: startEdit }) : null,
+    !confirmingAny && !editing && canPin
+      ? h(Button, { label: t('pin'), onClick: startPin })
+      : null,
+    !confirmingAny && !editing && data !== undefined && data.status === 'archived'
       ? h(Button, { label: t('restore'), onClick: startRestore })
       : null,
-    !confirming && !confirmingRestore && !editing
+    !confirmingAny && !editing
       ? h(Button, { label: t('delete'), variant: 'danger', onClick: () => setConfirming(true) })
       : null,
     h(Button, { label: t('close'), onClick: props.onClose }),
@@ -379,23 +450,26 @@ function MemoryDetail(props) {
       ? h('div', { style: styles.warning }, t('confirmDeleteHint'))
       : null,
     confirmingRestore
+      ? h('div', { style: styles.warning }, t('confirmRestoreHint'))
+      : null,
+    confirmingPin
       ? h(
           React.Fragment,
           null,
-          h('div', { style: styles.warning }, t('confirmRestoreHint')),
+          h('div', { style: styles.warning }, t('confirmPinHint')),
           h(
             Field,
             { label: t('pinModeLabel') },
             h(Select, {
-              value: restoreMode,
+              value: pinMode,
               options: ['decaying', 'permanent'].map((mode) => ({
                 value: mode,
                 label: t(PIN_MODE_LABEL[mode]),
               })),
-              onChange: setRestoreMode,
+              onChange: setPinMode,
             }),
           ),
-          restoreMode === 'permanent'
+          pinMode === 'permanent'
             ? h('div', { style: styles.warning }, t('pinPermanentWarning'))
             : null,
         )

@@ -63,6 +63,8 @@ import {
 import {
   pinMemory,
   pinRefusalReason,
+  restoreMemory,
+  restoreRefusalReason,
   unpinMemory,
   unpinRefusalReason,
   type PinOptions,
@@ -249,6 +251,8 @@ export interface DreamRunStatsView {
   warnings: string[]
   semantic?: {
     merges: number
+    /** Near-duplicate pairs a lower merge threshold would have merged (Task 7). */
+    mergeCandidates: number
     superseded: number
     summarized: number
     llmCalls: number
@@ -660,6 +664,7 @@ export const REMOTE_METHOD_NAMES = [
   'promote',
   'demote',
   'pin',
+  'restore',
   'vaultStatus',
   'vaultUnlock',
   'vaultLock',
@@ -2286,11 +2291,14 @@ export class MemoryRemote extends TypertRemoteService {
    * optional lifetime (`mode`, `untilDays`); an unpin clears the flag and
    * lifetime, keeping the manual tier until the next dream evaluation. Pin
    * lifetime arguments are ignored by an unpin but still validated when given.
+   * An archived project-scoped row is brought back through {@link restore},
+   * which grants no pin.
    *
    * @param input `{ id, pinned, mode?, untilDays? }`.
    * @param signal Caller cancellation.
    * @returns `{ ok, pinned }`; an unknown id reports `memory/not-found` and an
-   *   existing but unpinnable id reports `memory/invalid-input`.
+   *   existing but unpinnable id reports `memory/invalid-input`. Unpinning a row
+   *   that is not pinned is a no-op success.
    */
   async pin(input: unknown, signal?: AbortSignal): Promise<{ ok: boolean; pinned: boolean }> {
     throwIfAborted(signal)
@@ -2320,7 +2328,10 @@ export class MemoryRemote extends TypertRemoteService {
         const row = this.deps.db.prepare('SELECT kind FROM memories WHERE id = ?').get(id)
         if (row === undefined) return false
         const reason = unpinRefusalReason(row.kind)
-        throw invalidInput('id', reason ?? 'the memory cannot be unpinned')
+        if (reason !== null) throw invalidInput('id', reason)
+        // Already unpinned: the requested state holds, so an unpin is a no-op
+        // success. Releasing a broad row's role would undo a lifecycle demotion.
+        return true
       }
       if (pinMemory(this.deps.db, id, nowMs(), opts)) return true
       // The row may exist but be unpinnable (project scope or a project index).
@@ -2334,6 +2345,39 @@ export class MemoryRemote extends TypertRemoteService {
     })
     if (!applied) throw notFound(id)
     return { ok: true, pinned }
+  }
+
+  /**
+   * Restore one archived memory without pinning it.
+   *
+   * This is the unarchive path for every row that may not carry a pin: it
+   * clears the archive (`status`, `pool`, `cold_since`), derives the retrieval
+   * role from the project key and keeps the manual tier. No pin flag or
+   * lifetime is written, so a project-scoped memory — found by project key, not
+   * injected every turn — comes back without entering the core budget.
+   *
+   * @param input `{ id }`.
+   * @param signal Caller cancellation.
+   * @returns `{ ok, restored }`; an unknown id reports `memory/not-found` and an
+   *   existing but unrestorable id reports `memory/invalid-input` (an active
+   *   row, a project index row or a thread digest).
+   */
+  async restore(input: unknown, signal?: AbortSignal): Promise<{ ok: boolean; restored: boolean }> {
+    throwIfAborted(signal)
+    const record = recordOf(input, 'input')
+    const id = requiredId(record.id)
+    const applied = this.inTransaction(() => {
+      if (restoreMemory(this.deps.db, id, nowMs())) return true
+      // A row that exists but cannot be restored names its real reason instead
+      // of reporting "not found", which the UI would render as deleted.
+      const row = this.deps.db.prepare('SELECT status, kind FROM memories WHERE id = ?').get(id)
+      if (row === undefined) return false
+      const reason = restoreRefusalReason(row.kind)
+      if (reason !== null) throw invalidInput('id', reason)
+      throw invalidInput('id', `the memory is not archived (status: ${String(row.status ?? '')})`)
+    })
+    if (!applied) throw notFound(id)
+    return { ok: true, restored: true }
   }
 
   /**
@@ -3114,6 +3158,8 @@ function dreamStatsViewOf(value: unknown): DreamRunStatsView | null {  const rec
     const semantic = semanticValue as Record<string, unknown>
     view.semantic = {
       merges: finiteNumber(semantic.merges, 0),
+      // Runs stored before this field existed project as 0 rather than failing.
+      mergeCandidates: finiteNumber(semantic.mergeCandidates, 0),
       superseded: finiteNumber(semantic.superseded, 0),
       summarized: finiteNumber(semantic.summarized, 0),
       llmCalls: finiteNumber(semantic.llmCalls, 0),

@@ -173,8 +173,11 @@
     "restore": "恢复",
     "restoring": "恢复中…",
     "confirmRestore": "确认恢复",
-    "confirmRestoreHint": "恢复会取消归档、固定到 L1，并使其重新可注入。",
+    "confirmRestoreHint": "恢复会取消归档并使其重新可注入；层级与角色保持不变，也不会固定（pin）。",
     "memoryRestored": "记忆已恢复。",
+    "confirmPin": "确认固定",
+    "confirmPinHint": "固定会把该记忆提到 L1 并每轮注入，直到所选期限结束。",
+    "pinning": "固定中…",
     "confirmDelete": "确认删除",
     "confirmDeleteHint": "这会永久删除该记忆、其命中历史、关联关系及搜索索引条目，且无法撤销。",
     "save": "保存",
@@ -377,6 +380,7 @@
     "dreamStatVacuumed": "已 VACUUM",
     "dreamStatNotVacuumed": "未 VACUUM",
     "dreamStatSemantic": "语义 合并/取代/摘要",
+    "dreamStatMergeCandidates": "合并候选",
     "milliseconds": "毫秒",
     "noDreamRuns": "暂无梦境运行记录。"
   }

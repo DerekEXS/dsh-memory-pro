@@ -12,6 +12,7 @@ import {
   applyTierChanges,
   evaluateTiers,
   pinMemory,
+  restoreMemory,
   unpinMemory,
   type TierConfig,
 } from '../../src/tiers.ts'
@@ -603,5 +604,81 @@ test('unpinMemory refuses a project index row and writes nothing', () => {
     const row = getMemory(db, id)!
     assert.equal(row.pinned, true, '索引行的 pinned 是梦境豁免，不能被 unpin 清掉')
     assert.deepEqual(auditRows(db, id), [], 'refusal writes no audit row')
+  })
+})
+
+test('restoreMemory unarchives a project row without pinning it', () => {
+  withDb((db) => {
+    const id = saveMemory(db, {
+      scope: 'project', kind: 'decision', projectKey: 'e:/repo', l0: 'Archived project', l1: 'p',
+    })
+    place(db, id, { tier: 3, updatedAt: NOW - 100 * DAY })
+    // A forgotten project row: archived out of the cold pool, role already
+    // downgraded by the lifecycle pass.
+    db.prepare(
+      `UPDATE memories
+          SET status = 'archived', pool = 'cold', cold_since = ?, role = 'broad'
+        WHERE id = ?`,
+    ).run(NOW - 120 * DAY, id)
+
+    assert.equal(restoreMemory(db, id, NOW), true)
+
+    const row = getMemory(db, id)!
+    assert.equal(row.status, 'active', '归档的项目记忆可以被恢复')
+    assert.equal(row.pool, 'active')
+    assert.equal(row.coldSince, null)
+    assert.equal(row.role, 'project', '项目行的角色按 project_key 恢复')
+    assert.equal(row.tier, 3, 'restore 不改 keep 的 tier')
+    assert.equal(row.pinned, false, 'restore 不是 pin')
+    assert.equal(row.pinMode, null)
+    assert.equal(row.coreUntil, null)
+    assert.deepEqual(
+      auditRows(db, id).map((item) => [item.actor, item.action]),
+      [['manual', 'restore']],
+    )
+    assert.deepEqual(JSON.parse(auditRows(db, id)[0]!.detail!), { status: 'archived' })
+
+    assert.equal(restoreMemory(db, id, NOW), false, 'an active row is not restored twice')
+    assert.equal(restoreMemory(db, 'missing-id', NOW), false)
+  })
+})
+
+test('unpinMemory leaves an unpinned broad row alone', () => {
+  withDb((db) => {
+    // A0's project-idle demotion produces exactly this row: role `broad` with
+    // its project key still attached. Unpinning must not undo that demotion.
+    const id = saveMemory(db, {
+      scope: 'project', kind: 'decision', projectKey: 'e:/repo', l0: 'Demoted project', l1: 'd',
+    })
+    db.prepare("UPDATE memories SET role = 'broad', pinned = 0, pin_mode = NULL WHERE id = ?").run(id)
+
+    assert.equal(unpinMemory(db, id, NOW), false, 'an unpinned row is not unpinned again')
+
+    const row = getMemory(db, id)!
+    assert.equal(row.role, 'broad', 'unpin 不得把 A0 降级过的行升回 project')
+    assert.equal(row.pinned, false)
+    assert.equal(row.pinMode, null)
+    assert.deepEqual(auditRows(db, id), [], 'a no-op writes no audit row')
+  })
+})
+
+test('restoreMemory gives a keyless row the broad role and refuses machine rows', () => {
+  withDb((db) => {
+    const keyless = makeMemory(db, 'archived keyless')
+    db.prepare("UPDATE memories SET status = 'archived', role = 'project' WHERE id = ?").run(keyless)
+    assert.equal(restoreMemory(db, keyless, NOW), true)
+    assert.equal(getMemory(db, keyless)!.role, 'broad', '无 project_key 的行不能回到 project')
+
+    const digest = saveMemory(db, { scope: 'global', kind: 'thread_digest', l0: 'Digest', l1: 'd' })
+    db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(digest)
+    assert.equal(restoreMemory(db, digest, NOW), false, 'digest 由梦境重写，不能手动恢复')
+    assert.equal(getMemory(db, digest)!.status, 'archived')
+    assert.deepEqual(auditRows(db, digest), [], 'refusal writes no audit row')
+
+    const index = saveMemory(db, {
+      scope: 'project', kind: 'project_index', projectKey: 'e:/repo', l0: 'I', l1: 'i',
+    })
+    db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(index)
+    assert.equal(restoreMemory(db, index, NOW), false, '索引行由扫描器管理')
   })
 })

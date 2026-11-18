@@ -1719,11 +1719,32 @@ window.__ModuleLoader__.load({
         const PIN_MODE_LABEL = { permanent: 'pinModePermanent', decaying: 'pinModeDecaying' }
 
         /**
-         * Lifetime sent with a restore pin. `decaying` is the default: the pin is
-         * released once the memory stops being used. `permanent` is exempt from every
-         * automatic transition, which is why the dialog warns about it.
+         * Lifetime sent with a pin. `decaying` is the default: the pin is released once
+         * the memory stops being used. `permanent` is exempt from every automatic
+         * transition, which is why the dialog warns about it.
          */
         const PIN_MODE_OPTS = { decaying: { mode: 'decaying' }, permanent: { mode: 'permanent' } }
+
+        /** Scopes whose memories may carry a user pin; project rows are found by key. */
+        const PINNABLE_SCOPES = ['global', 'user']
+
+        /** Kinds the Host refuses to pin: scanner index rows and dream digests. */
+        const NON_PINNABLE_KINDS = ['project_index', 'thread_digest']
+
+        /**
+         * Whether the detail dialog may offer the Pin action for this row.
+         *
+         * The predicate mirrors the Host's refusal rules: project-scoped memories are
+         * injected by project key, index rows are owned by the scanner and digests by
+         * the dream task. A pinned row may be pinned again to change its lifetime.
+         */
+        function pinnableMemory(data) {
+          return (
+            data.status === 'active' &&
+            PINNABLE_SCOPES.includes(data.scope) &&
+            !NON_PINNABLE_KINDS.includes(data.kind)
+          )
+        }
 
         /** Localized pin lifetime; an unpinned row has no lifetime to show. */
         function pinModeText(t, mode) {
@@ -1777,7 +1798,9 @@ window.__ModuleLoader__.load({
           const [deleting, setDeleting] = React.useState(false)
           const [confirmingRestore, setConfirmingRestore] = React.useState(false)
           const [restoring, setRestoring] = React.useState(false)
-          const [restoreMode, setRestoreMode] = React.useState('decaying')
+          const [confirmingPin, setConfirmingPin] = React.useState(false)
+          const [pinning, setPinning] = React.useState(false)
+          const [pinMode, setPinMode] = React.useState('decaying')
 
           React.useEffect(() => {
             if (data === undefined) return
@@ -1845,25 +1868,28 @@ window.__ModuleLoader__.load({
               setDeleting(false)
             }
           }
-          /** Open the restore dialog with the default (decaying) lifetime selected. */
+          /**
+           * Open the restore confirmation. Restore only unarchives: it keeps the tier
+           * and role and writes no pin, so project-scoped rows can come back too.
+           */
           const startRestore = () => {
-            setRestoreMode('decaying')
             setFailure(null)
             setNotice(null)
             setConfirmingRestore(true)
           }
           /**
-           * Restore an archived memory through `pin`, which is the Host's only manual
-           * unarchive path: it sets `status = 'active'`, tier L1 and the pin flag with
-           * the lifetime the user picked in the dialog.
+           * Restore an archived memory through `restore`, the Host's unarchive path.
+           *
+           * It is deliberately not `pin`: a pin grants the core role and the Host
+           * refuses pins on project-scoped memories, which are the rows the main
+           * session writes by default.
            */
           const onRestore = async () => {
             setRestoring(true)
             setFailure(null)
             setNotice(null)
             try {
-              const opts = Object.assign({ id, pinned: true }, PIN_MODE_OPTS[restoreMode])
-              await callRemote(remote, ready, 'pin', [opts], t)
+              await callRemote(remote, ready, 'restore', [{ id }], t)
               setNotice(t('memoryRestored'))
               setConfirmingRestore(false)
               reload()
@@ -1874,7 +1900,34 @@ window.__ModuleLoader__.load({
               setRestoring(false)
             }
           }
+          /** Open the pin dialog with the default (decaying) lifetime selected. */
+          const startPin = () => {
+            setPinMode('decaying')
+            setFailure(null)
+            setNotice(null)
+            setConfirmingPin(true)
+          }
+          /** Pin one pinnable memory with the lifetime the user picked. */
+          const onPin = async () => {
+            setPinning(true)
+            setFailure(null)
+            setNotice(null)
+            try {
+              const opts = Object.assign({ id, pinned: true }, PIN_MODE_OPTS[pinMode])
+              await callRemote(remote, ready, 'pin', [opts], t)
+              setNotice(t('tierPinned'))
+              setConfirmingPin(false)
+              reload()
+              props.onChanged()
+            } catch (pinFailure) {
+              setFailure(pinFailure)
+            } finally {
+              setPinning(false)
+            }
+          }
           const patch = (field, value) => setDraft(Object.assign({}, draft, { [field]: value }))
+          const canPin = data !== undefined && pinnableMemory(data)
+          const confirmingAny = confirming || confirmingRestore || confirmingPin
 
           const footer = h(
             React.Fragment,
@@ -1905,15 +1958,33 @@ window.__ModuleLoader__.load({
                   onClick: () => setConfirmingRestore(false),
                 })
               : null,
-            !confirming && !confirmingRestore && editing
+            confirmingPin
+              ? h(Button, {
+                  label: pinning ? t('pinning') : t('confirmPin'),
+                  variant: 'primary',
+                  disabled: pinning,
+                  onClick: onPin,
+                })
+              : null,
+            confirmingPin
+              ? h(Button, {
+                  label: t('cancel'),
+                  disabled: pinning,
+                  onClick: () => setConfirmingPin(false),
+                })
+              : null,
+            !confirmingAny && editing
               ? h(Button, { label: saving ? t('saving') : t('save'), variant: 'primary', disabled: saving, onClick: onSave })
               : null,
-            !confirming && !confirmingRestore && editing ? h(Button, { label: t('cancel'), disabled: saving, onClick: cancelEdit }) : null,
-            !confirming && !confirmingRestore && !editing ? h(Button, { label: t('edit'), variant: 'primary', onClick: startEdit }) : null,
-            !confirming && !confirmingRestore && !editing && data !== undefined && data.status === 'archived'
+            !confirmingAny && editing ? h(Button, { label: t('cancel'), disabled: saving, onClick: cancelEdit }) : null,
+            !confirmingAny && !editing ? h(Button, { label: t('edit'), variant: 'primary', onClick: startEdit }) : null,
+            !confirmingAny && !editing && canPin
+              ? h(Button, { label: t('pin'), onClick: startPin })
+              : null,
+            !confirmingAny && !editing && data !== undefined && data.status === 'archived'
               ? h(Button, { label: t('restore'), onClick: startRestore })
               : null,
-            !confirming && !confirmingRestore && !editing
+            !confirmingAny && !editing
               ? h(Button, { label: t('delete'), variant: 'danger', onClick: () => setConfirming(true) })
               : null,
             h(Button, { label: t('close'), onClick: props.onClose }),
@@ -2035,23 +2106,26 @@ window.__ModuleLoader__.load({
               ? h('div', { style: styles.warning }, t('confirmDeleteHint'))
               : null,
             confirmingRestore
+              ? h('div', { style: styles.warning }, t('confirmRestoreHint'))
+              : null,
+            confirmingPin
               ? h(
                   React.Fragment,
                   null,
-                  h('div', { style: styles.warning }, t('confirmRestoreHint')),
+                  h('div', { style: styles.warning }, t('confirmPinHint')),
                   h(
                     Field,
                     { label: t('pinModeLabel') },
                     h(Select, {
-                      value: restoreMode,
+                      value: pinMode,
                       options: ['decaying', 'permanent'].map((mode) => ({
                         value: mode,
                         label: t(PIN_MODE_LABEL[mode]),
                       })),
-                      onChange: setRestoreMode,
+                      onChange: setPinMode,
                     }),
                   ),
-                  restoreMode === 'permanent'
+                  pinMode === 'permanent'
                     ? h('div', { style: styles.warning }, t('pinPermanentWarning'))
                     : null,
                 )
@@ -3554,6 +3628,9 @@ window.__ModuleLoader__.load({
                 stats.semantic.superseded,
               )}/${formatCount(stats.semantic.summarized)}`,
             )
+            // Task 7's report: pairs a lower threshold would have merged. It is counted
+            // even when nothing is merged, so it belongs next to the merge counts.
+            parts.push(`${t('dreamStatMergeCandidates')}: ${formatCount(stats.semantic.mergeCandidates)}`)
           }
           return parts.join(' · ')
         }
@@ -4001,8 +4078,11 @@ window.__ModuleLoader__.load({
         "restore": "Restore",
         "restoring": "Restoring…",
         "confirmRestore": "Confirm restore",
-        "confirmRestoreHint": "Restoring unarchives this memory, pins it to L1 and makes it injectable again.",
+        "confirmRestoreHint": "Restoring unarchives this memory and makes it injectable again; it keeps its tier and role and is not pinned.",
         "memoryRestored": "Memory restored.",
+        "confirmPin": "Confirm pin",
+        "confirmPinHint": "Pinning moves this memory to L1 and injects it every turn until the chosen lifetime ends.",
+        "pinning": "Pinning…",
         "confirmDelete": "Confirm delete",
         "confirmDeleteHint": "This permanently removes the memory, its hit history, its links and its search index entry. This cannot be undone.",
         "save": "Save",
@@ -4205,6 +4285,7 @@ window.__ModuleLoader__.load({
         "dreamStatVacuumed": "Vacuumed",
         "dreamStatNotVacuumed": "No vacuum",
         "dreamStatSemantic": "Semantic merges/superseded/summarized",
+        "dreamStatMergeCandidates": "Merge candidates",
         "milliseconds": "ms",
         "noDreamRuns": "No dream runs recorded yet."
       },
@@ -4378,8 +4459,11 @@ window.__ModuleLoader__.load({
         "restore": "恢复",
         "restoring": "恢复中…",
         "confirmRestore": "确认恢复",
-        "confirmRestoreHint": "恢复会取消归档、固定到 L1，并使其重新可注入。",
+        "confirmRestoreHint": "恢复会取消归档并使其重新可注入；层级与角色保持不变，也不会固定（pin）。",
         "memoryRestored": "记忆已恢复。",
+        "confirmPin": "确认固定",
+        "confirmPinHint": "固定会把该记忆提到 L1 并每轮注入，直到所选期限结束。",
+        "pinning": "固定中…",
         "confirmDelete": "确认删除",
         "confirmDeleteHint": "这会永久删除该记忆、其命中历史、关联关系及搜索索引条目，且无法撤销。",
         "save": "保存",
@@ -4582,6 +4666,7 @@ window.__ModuleLoader__.load({
         "dreamStatVacuumed": "已 VACUUM",
         "dreamStatNotVacuumed": "未 VACUUM",
         "dreamStatSemantic": "语义 合并/取代/摘要",
+        "dreamStatMergeCandidates": "合并候选",
         "milliseconds": "毫秒",
         "noDreamRuns": "暂无梦境运行记录。"
       },

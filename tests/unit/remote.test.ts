@@ -912,10 +912,28 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   assert.ok(vaultSource.includes("'vaultSetAllowlist'"), 'the allowlist is editable per row')
   assert.equal(/\.(ciphertext|nonce|tag|fingerprint)\b/.test(vaultSource), false)
   const memoriesSource = readFileSync(join(root, 'client', 'pages', 'memories.js'), 'utf8')
-  assert.ok(memoriesSource.includes("'pin'"), 'archived memories are restored through pin')
+  // Restore is its own Host path: it keeps the tier and role and writes no pin,
+  // so a project-scoped row (which `pin` refuses) can come back too.
+  assert.ok(memoriesSource.includes("'restore'"), 'archived memories are restored through restore')
+  const restoreHandler = memoriesSource.slice(
+    memoriesSource.indexOf('const onRestore'),
+    memoriesSource.indexOf('const startPin'),
+  )
+  assert.ok(restoreHandler.includes("'restore'"), 'the Restore action calls restore')
+  assert.equal(
+    restoreHandler.includes('pinned'),
+    false,
+    'the Restore action no longer sends a pin flag',
+  )
   assert.ok(memoriesSource.includes("status === 'archived'"), 'Restore only shows for archived rows')
-  // v0.3 pin lifetime: the UI picks how long a pin lasts instead of leaving the
-  // Host default in place, and the tier board renders the mode it is given.
+  // v0.3 pin lifetime: the detail dialog pins a pinnable active row and picks how
+  // long the pin lasts instead of leaving the Host default in place.
+  const pinHandler = memoriesSource.slice(
+    memoriesSource.indexOf('const onPin'),
+    memoriesSource.indexOf('const footer = h('),
+  )
+  assert.ok(pinHandler.includes("'pin'"), 'the detail dialog can pin a pinnable row')
+  assert.ok(pinHandler.includes('pinned: true'), 'the pin action sets the flag')
   assert.ok(tiersSource.includes('pinMode'), 'the tier board can show the pin mode')
   assert.ok(memoriesSource.includes("mode: 'decaying'"), 'the pin call sends an explicit mode')
   const dreamSource = readFileSync(join(root, 'client', 'pages', 'dream.js'), 'utf8')
@@ -924,6 +942,10 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   }
   assert.ok(dreamSource.includes('healthView.alerts'), 'the dream page renders health alerts')
   assert.ok(dreamSource.includes('healthView.recentHits'), 'the dream page renders recent hits')
+  assert.ok(
+    dreamSource.includes('semantic.mergeCandidates'),
+    'the dream page renders the merge-candidate report',
+  )
   const entrySource = readFileSync(join(root, 'client', 'index.js'), 'utf8')
   for (const marker of ['Tabs', 'TiersPage', 'VaultPage', 'DreamPage', 'tierBoard', 'vaultUnlock', 'dreamHistory', 'health', 'remote.credentials', 'remoteNamespace']) {
     assert.ok(entrySource.includes(marker), `client/index.js wires ${marker}`)
@@ -1693,6 +1715,15 @@ test('pin forces L1 and restores an archived memory while unpin keeps the tier',
       () => fixture.remote.pin({ id: ids.globalId, pinned: 'yes' }),
       (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
     )
+    // Unpinning an already unpinned broad row is a no-op success: re-deriving
+    // its role would silently undo a lifecycle demotion.
+    fixture.db.prepare("UPDATE memories SET role = 'broad', pinned = 0 WHERE id = ?").run(ids.projectId)
+    assert.deepEqual(await fixture.remote.pin({ id: ids.projectId, pinned: false }), {
+      ok: true,
+      pinned: false,
+    })
+    assert.equal(getMemory(fixture.db, ids.projectId)!.role, 'broad', 'a no-op unpin keeps the demotion')
+
     // A project-scoped memory exists but cannot be pinned; the UI must see a
     // validation error, not "not found".
     await assert.rejects(
@@ -1715,6 +1746,57 @@ test('pin forces L1 and restores an archived memory while unpin keeps the tier',
       (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
     )
     assert.equal(getMemory(fixture.db, indexId)!.pinned, true)
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('restore unarchives a project memory without pinning it', async () => {
+  const fixture = makeFixture()
+  try {
+    const ids = seed(fixture)
+    // Project rows are the main session's own memories and the pin path refuses
+    // them; restore is what brings an archived one back.
+    fixture.db.prepare('UPDATE memories SET tier = 3 WHERE id = ?').run(ids.projectId)
+    assert.equal(archiveMemory(fixture.db, ids.projectId, 1200), true)
+
+    assert.deepEqual(await fixture.remote.restore({ id: ids.projectId }), {
+      ok: true,
+      restored: true,
+    })
+    const row = getMemory(fixture.db, ids.projectId)!
+    assert.equal(row.status, 'active')
+    assert.equal(row.role, 'project')
+    assert.equal(row.pinned, false, 'restore 不是 pin')
+    assert.equal(row.pinMode, null)
+    assert.equal(row.tier, 3, 'restore 保持 manual tier')
+    const audit = fixture.db
+      .prepare("SELECT action, detail FROM audit_log WHERE memory_id = ?")
+      .get(ids.projectId) as { action: string; detail: string }
+    assert.equal(audit.action, 'restore')
+    assert.deepEqual(JSON.parse(audit.detail), { status: 'archived' })
+
+    await assert.rejects(
+      () => fixture.remote.restore({ id: 'missing-id' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/not-found',
+    )
+    // An active row has nothing to restore; say so instead of writing an audit row.
+    await assert.rejects(
+      () => fixture.remote.restore({ id: ids.globalId }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+    const digestId = saveMemory(fixture.db, {
+      scope: 'global',
+      kind: 'thread_digest',
+      l0: 'Thread digest',
+      l1: 't',
+    })
+    assert.equal(archiveMemory(fixture.db, digestId, 1300), true)
+    await assert.rejects(
+      () => fixture.remote.restore({ id: digestId }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+    assert.equal(getMemory(fixture.db, digestId)!.status, 'archived')
   } finally {
     fixture.db.close()
   }
@@ -2427,6 +2509,7 @@ test('dreamHistory returns bounded run reports with a stats summary', async () =
       warnings: ['a warning'],
       semantic: {
         merges: 1,
+        mergeCandidates: 0,
         superseded: 0,
         summarized: 2,
         llmCalls: 3,
@@ -2441,6 +2524,47 @@ test('dreamHistory returns bounded run reports with a stats summary', async () =
       () => fixture.remote.dreamHistory({ limit: 'many' }),
       (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
     )
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('dreamHistory projects the merge-candidate report and defaults old runs to zero', async () => {
+  const fixture = makeFixture()
+  try {
+    const base = {
+      ranAt: 1000,
+      tierChanges: 0,
+      roleChanges: 0,
+      forgotten: 0,
+      hitsPruned: 0,
+      vacuumed: false,
+      warnings: [],
+      semantic: {
+        merges: 1,
+        superseded: 0,
+        summarized: 0,
+        llmCalls: 0,
+        projectIndexed: 0,
+        aborted: false,
+        truncated: false,
+        warnings: [],
+        errors: [],
+        warningsTruncated: 0,
+      },
+    }
+    // A run written by this build carries the count; a run stored before Task 7
+    // has no such field and must still project.
+    fixture.db
+      .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger, stats) VALUES (?, ?, ?, ?)')
+      .run(1000, 1100, 'manual', JSON.stringify({ ...base, semantic: { ...base.semantic, mergeCandidates: 7 } }))
+    fixture.db
+      .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger, stats) VALUES (?, ?, ?, ?)')
+      .run(2000, 2100, 'daily', JSON.stringify(base))
+
+    const history = await fixture.remote.dreamHistory({ limit: 10 })
+    assert.equal(history.items[0]!.stats!.semantic!.mergeCandidates, 0, 'a run without the field reports 0')
+    assert.equal(history.items[1]!.stats!.semantic!.mergeCandidates, 7, 'the merge report reaches the view')
   } finally {
     fixture.db.close()
   }

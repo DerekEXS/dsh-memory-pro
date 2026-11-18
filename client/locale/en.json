@@ -173,8 +173,11 @@
     "restore": "Restore",
     "restoring": "Restoring…",
     "confirmRestore": "Confirm restore",
-    "confirmRestoreHint": "Restoring unarchives this memory, pins it to L1 and makes it injectable again.",
+    "confirmRestoreHint": "Restoring unarchives this memory and makes it injectable again; it keeps its tier and role and is not pinned.",
     "memoryRestored": "Memory restored.",
+    "confirmPin": "Confirm pin",
+    "confirmPinHint": "Pinning moves this memory to L1 and injects it every turn until the chosen lifetime ends.",
+    "pinning": "Pinning…",
     "confirmDelete": "Confirm delete",
     "confirmDeleteHint": "This permanently removes the memory, its hit history, its links and its search index entry. This cannot be undone.",
     "save": "Save",
@@ -377,6 +380,7 @@
     "dreamStatVacuumed": "Vacuumed",
     "dreamStatNotVacuumed": "No vacuum",
     "dreamStatSemantic": "Semantic merges/superseded/summarized",
+    "dreamStatMergeCandidates": "Merge candidates",
     "milliseconds": "ms",
     "noDreamRuns": "No dream runs recorded yet."
   }

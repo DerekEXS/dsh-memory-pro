@@ -2292,12 +2292,16 @@ export function createMemoryTools(
       async execute(args: unknown): Promise<unknown> {
         const id = parseIdArgs(args)
         if (unpinMemory(db, id, nowMs())) return { pinned: false, id }
-        // A missing id is a no-op with the same resulting state as a success:
-        // the memory is not pinned. An existing index row is refused instead.
+        // A missing id, or a row that is already unpinned, is a no-op with the
+        // same resulting state as a success: the memory is not pinned. An
+        // existing index row is refused instead.
         const row = db.prepare('SELECT kind FROM memories WHERE id = ?').get(id)
         if (row === undefined) return { pinned: false, id }
         const reason = unpinRefusalReason(row.kind)
-        throw new Error(`memory ${id} cannot be unpinned${reason === null ? '' : `: ${reason}`}`)
+        if (reason !== null) {
+          throw new Error(`memory ${id} cannot be unpinned: ${reason}`)
+        }
+        return { pinned: false, id }
       },
     },
     {

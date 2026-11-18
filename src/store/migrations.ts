@@ -414,7 +414,9 @@ function upgradeProjectIndexRoleV8(db: DatabaseSync): void {
  *
  * Index rows (`kind = 'project_index'`) are pinned as a dream exemption, not as
  * core semantics: every statement that touches `pinned` must exclude that kind,
- * or the per-file index floods the injection budget.
+ * or the per-file index floods the injection budget. Thread digests are excluded
+ * for the mirror reason: their role is `thread`, the lifecycle pass skips them,
+ * so a digest promoted here would sit in core with no automatic way out.
  */
 function upgradeCoreSemanticsV9(db: DatabaseSync): void {
   const columns = new Set(tableColumns(db, 'memories'))
@@ -426,11 +428,13 @@ function upgradeCoreSemanticsV9(db: DatabaseSync): void {
   }
   db.exec(`
     UPDATE memories SET pin_mode = 'decaying'
-     WHERE pinned = 1 AND kind <> 'project_index' AND pin_mode IS NULL;
+     WHERE pinned = 1 AND kind <> 'project_index' AND kind <> 'thread_digest'
+       AND pin_mode IS NULL;
   `)
   db.exec(`
     UPDATE memories SET role = 'core'
-     WHERE pinned = 1 AND role <> 'core' AND kind <> 'project_index';
+     WHERE pinned = 1 AND role <> 'core' AND kind <> 'project_index'
+       AND kind <> 'thread_digest';
   `)
 }
 

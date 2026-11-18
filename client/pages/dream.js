@@ -118,6 +118,9 @@ function statsText(t, stats) {
         stats.semantic.superseded,
       )}/${formatCount(stats.semantic.summarized)}`,
     )
+    // Task 7's report: pairs a lower threshold would have merged. It is counted
+    // even when nothing is merged, so it belongs next to the merge counts.
+    parts.push(`${t('dreamStatMergeCandidates')}: ${formatCount(stats.semantic.mergeCandidates)}`)
   }
   return parts.join(' · ')
 }

@@ -422,6 +422,30 @@ test('migrate v9 repairs a pinned semantic row that lost its core role', () => {
   }
 })
 
+test('migrate v9 leaves a pinned thread digest out of the core role', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    migrate(db)
+    // A database upgraded from v7 can hold a pinned digest: v7's CASE order put
+    // thread_digest first, so the row carried `thread`, and A0 skips digests —
+    // promoting it to `core` would hand it the per-turn injection budget with no
+    // automatic way out.
+    const digest = saveMemory(db, {
+      scope: 'global', kind: 'thread_digest', role: 'thread', l0: 'Digest', l1: 'A digest',
+    })
+    db.prepare("UPDATE memories SET pinned = 1, role = 'thread' WHERE id = ?").run(digest)
+    db.prepare("UPDATE meta SET value = '8' WHERE key = 'schema_version'").run()
+
+    migrate(db)
+
+    assert.equal(getMemory(db, digest)?.role, 'thread', 'digest 的角色语义不变')
+    assert.equal(getMemory(db, digest)?.pinned, true, 'pinned 保持原样')
+    assert.equal(getMemory(db, digest)?.pinMode, null, 'digest 不参与 pin 语义')
+  } finally {
+    db.close()
+  }
+})
+
 test('migrate v8 stops project index rows from being auto-injected', () => {
   const db = new DatabaseSync(':memory:')
   try {

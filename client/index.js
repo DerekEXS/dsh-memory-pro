@@ -57,6 +57,7 @@ window.__ModuleLoader__.load({
       { method: 'promote', parameters: ['input'] },
       { method: 'demote', parameters: ['input'] },
       { method: 'pin', parameters: ['input'] },
+      { method: 'restore', parameters: ['input'] },
       { method: 'vaultStatus', parameters: [] },
       { method: 'vaultUnlock', parameters: ['input'] },
       { method: 'vaultLock', parameters: [] },
