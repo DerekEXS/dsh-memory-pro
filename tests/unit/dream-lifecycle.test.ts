@@ -181,6 +181,35 @@ test('injection hits alone never promote or refresh idle time', () => {
   }
 })
 
+test('a keyless broad row is never promoted, so the injector can still find it', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = seed(db, { role: 'broad', lastUsedAt: NOW - DAY })
+    for (let i = 0; i < 5; i += 1) recordHits(db, [{ id }], 'tool', { now: NOW - DAY + i })
+    db.prepare('UPDATE memories SET last_used_at=? WHERE id=?').run(NOW - DAY, id)
+
+    assert.deepEqual(runRoleLifecycle(db, NOW, CFG), [], '没有项目键就没有可注入的 project 角色')
+    assert.equal(getMemory(db, id)?.role, 'broad')
+    const audits = db.prepare('SELECT COUNT(*) AS total FROM audit_log WHERE memory_id=?').get(id)
+    assert.equal(Number(audits?.total), 0, 'no audit row is written for a skipped promotion')
+  } finally {
+    db.close()
+  }
+})
+
+test('a thread role is left alone even when it is not a digest row', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = seed(db, { role: 'thread', projectKey: 'e:/r', lastUsedAt: NOW - DAY })
+    for (let i = 0; i < 5; i += 1) recordHits(db, [{ id }], 'tool', { now: NOW - DAY + i })
+
+    assert.deepEqual(runRoleLifecycle(db, NOW, CFG), [], 'the lifecycle owns only core/project/broad')
+    assert.equal(getMemory(db, id)?.role, 'thread')
+  } finally {
+    db.close()
+  }
+})
+
 test('project_index rows are never touched by the lifecycle', () => {
   const db = openDb(makeTempDir())
   try {

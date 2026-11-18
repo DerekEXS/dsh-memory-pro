@@ -74,14 +74,19 @@ function numberOr(value: SQLOutputValue, fallback: number): number {
 }
 
 /**
- * Normalize a stored role to one of the four known values.
+ * Normalize a stored role to one this pass may touch.
+ *
+ * `thread` and anything unrecognized return `null` and are skipped: the
+ * lifecycle only owns `core`, `project` and `broad`, and the injector confines
+ * `project`/`thread` rows to known project keys, so guessing a role here would
+ * rewrite a row into a state the injector can never select again.
  *
  * @param value Raw `role` column value.
- * @returns The stored role, `broad` when it is unknown.
+ * @returns The stored role, or `null` when the pass must leave it alone.
  */
-function roleOf(value: SQLOutputValue): MemoryRole {
+function roleOf(value: SQLOutputValue): MemoryRole | null {
   const role = String(value ?? '')
-  return (LIFECYCLE_ROLES as readonly string[]).includes(role) ? (role as MemoryRole) : 'broad'
+  return (LIFECYCLE_ROLES as readonly string[]).includes(role) ? (role as MemoryRole) : null
 }
 
 /**
@@ -152,17 +157,22 @@ export function runRoleLifecycle(
   for (const row of rows) {
     const id = String(row.id)
     const role = roleOf(row.role)
+    if (role === null) continue
     const projectKey = typeof row.project_key === 'string' ? row.project_key : ''
     const lastUsed = numberOr(row.last_used, 0)
     const target: MemoryRole = projectKey !== '' ? 'project' : 'broad'
 
     if (role === 'broad') {
+      // Only a keyed row may reach `project`: the injector selects that role by
+      // `project_key IN (...)`, so promoting a keyless row would hide it from
+      // auto-injection for good.
       if (
+        target === 'project' &&
         requiredHits > 0 &&
         lastUsed >= promoteStart &&
         (recentHits.get(id) ?? 0) >= requiredHits
       ) {
-        changes.push({ id, from: 'broad', to: 'project', reason: 'promote-hits' })
+        changes.push({ id, from: 'broad', to: target, reason: 'promote-hits' })
       }
       continue
     }
@@ -183,21 +193,18 @@ export function runRoleLifecycle(
     }
   }
 
-  const promoteStatement = db.prepare('UPDATE memories SET role = ? WHERE id = ?')
   const demoteCoreStatement = db.prepare(
     `UPDATE memories
         SET role = ?, pinned = 0, pin_mode = NULL, core_until = NULL
       WHERE id = ?`,
   )
-  const demoteStatement = db.prepare('UPDATE memories SET role = ? WHERE id = ?')
+  const roleStatement = db.prepare('UPDATE memories SET role = ? WHERE id = ?')
   const applied: RoleChange[] = []
   for (const change of changes) {
     const result =
       change.from === 'core'
         ? demoteCoreStatement.run(change.to, change.id)
-        : change.reason === 'promote-hits'
-          ? promoteStatement.run(change.to, change.id)
-          : demoteStatement.run(change.to, change.id)
+        : roleStatement.run(change.to, change.id)
     if (Number(result.changes) === 0) continue
     recordAudit(db, {
       actor: 'tiers',
