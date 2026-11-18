@@ -2255,6 +2255,7 @@ test('dreamRun bounds warning counts in the returned stats copy', async () => {
     warnings: Array.from({ length: 9 }, (_value, index) => warning(index)),
     semantic: {
       merges: 0,
+      mergeCandidates: 0,
       superseded: 0,
       summarized: 0,
       llmCalls: 0,

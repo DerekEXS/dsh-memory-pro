@@ -132,11 +132,9 @@ export interface SemanticStats {
    * {@link MERGE_REPORT_FLOOR} but below the configured merge threshold.
    *
    * They are counted, never merged: the number shows what a lower threshold
-   * would have reached without changing it. Optional because typed
-   * `SemanticStats` literals written by hand (tests, fakes) predate the field;
-   * `runSemantic` always sets it.
+   * would have reached without changing it.
    */
-  mergeCandidates?: number
+  mergeCandidates: number
   /** Old memories archived by a supersede decision. */
   superseded: number
   /** Memories whose overview was rewritten. */
