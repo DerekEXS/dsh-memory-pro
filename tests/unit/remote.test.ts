@@ -2354,6 +2354,7 @@ test('dreamHistory returns bounded run reports with a stats summary', async () =
     const stats = {
       ranAt: 1000,
       tierChanges: 4,
+      roleChanges: 5,
       forgotten: 2,
       hitsPruned: 6,
       vacuumed: true,
@@ -2404,6 +2405,7 @@ test('dreamHistory returns bounded run reports with a stats summary', async () =
     assert.equal(all.items[2]!.ok, true)
     assert.deepEqual(all.items[2]!.stats, {
       tierChanges: 4,
+      roleChanges: 5,
       forgotten: 2,
       hitsPruned: 6,
       vacuumed: true,

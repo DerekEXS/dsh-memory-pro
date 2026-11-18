@@ -107,6 +107,7 @@ function statsText(t, stats) {
   if (stats === null || typeof stats !== 'object') return t('none')
   const parts = [
     `${t('dreamStatTierChanges')}: ${formatCount(stats.tierChanges)}`,
+    `${t('dreamStatRoleChanges')}: ${formatCount(stats.roleChanges)}`,
     `${t('dreamStatForgotten')}: ${formatCount(stats.forgotten)}`,
     `${t('dreamStatHitsPruned')}: ${formatCount(stats.hitsPruned)}`,
     stats.vacuumed === true ? t('dreamStatVacuumed') : t('dreamStatNotVacuumed'),

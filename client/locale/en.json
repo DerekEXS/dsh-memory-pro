@@ -359,6 +359,7 @@
     "dreamTriggerDaily": "Daily",
     "dreamTriggerIdle": "Idle",
     "dreamStatTierChanges": "Tier changes",
+    "dreamStatRoleChanges": "Role changes",
     "dreamStatForgotten": "Forgotten",
     "dreamStatHitsPruned": "Hits pruned",
     "dreamStatVacuumed": "Vacuumed",

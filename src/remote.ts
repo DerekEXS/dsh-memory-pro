@@ -239,6 +239,8 @@ export interface DreamRunResult {
 /** Bounded stats summary of one stored dream run. */
 export interface DreamRunStatsView {
   tierChanges: number
+  /** Role promotions/demotions applied by the A0 lifecycle pass (v0.3). */
+  roleChanges: number
   forgotten: number
   hitsPruned: number
   vacuumed: boolean
@@ -3085,6 +3087,7 @@ function dreamStatsViewOf(value: unknown): DreamRunStatsView | null {  const rec
   if (record === null) return null
   const view: DreamRunStatsView = {
     tierChanges: finiteNumber(record.tierChanges, 0),
+    roleChanges: finiteNumber(record.roleChanges, 0),
     forgotten: finiteNumber(record.forgotten, 0),
     hitsPruned: finiteNumber(record.hitsPruned, 0),
     vacuumed: record.vacuumed === true,

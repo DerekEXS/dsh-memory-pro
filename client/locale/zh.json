@@ -359,6 +359,7 @@
     "dreamTriggerDaily": "每日",
     "dreamTriggerIdle": "空闲",
     "dreamStatTierChanges": "升降数",
+    "dreamStatRoleChanges": "角色变更",
     "dreamStatForgotten": "遗忘数",
     "dreamStatHitsPruned": "清理命中",
     "dreamStatVacuumed": "已 VACUUM",

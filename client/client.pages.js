@@ -3452,6 +3452,7 @@ window.__ModuleLoader__.load({
           if (stats === null || typeof stats !== 'object') return t('none')
           const parts = [
             `${t('dreamStatTierChanges')}: ${formatCount(stats.tierChanges)}`,
+            `${t('dreamStatRoleChanges')}: ${formatCount(stats.roleChanges)}`,
             `${t('dreamStatForgotten')}: ${formatCount(stats.forgotten)}`,
             `${t('dreamStatHitsPruned')}: ${formatCount(stats.hitsPruned)}`,
             stats.vacuumed === true ? t('dreamStatVacuumed') : t('dreamStatNotVacuumed'),
@@ -4095,6 +4096,7 @@ window.__ModuleLoader__.load({
         "dreamTriggerDaily": "Daily",
         "dreamTriggerIdle": "Idle",
         "dreamStatTierChanges": "Tier changes",
+        "dreamStatRoleChanges": "Role changes",
         "dreamStatForgotten": "Forgotten",
         "dreamStatHitsPruned": "Hits pruned",
         "dreamStatVacuumed": "Vacuumed",
@@ -4459,6 +4461,7 @@ window.__ModuleLoader__.load({
         "dreamTriggerDaily": "每日",
         "dreamTriggerIdle": "空闲",
         "dreamStatTierChanges": "升降数",
+        "dreamStatRoleChanges": "角色变更",
         "dreamStatForgotten": "遗忘数",
         "dreamStatHitsPruned": "清理命中",
         "dreamStatVacuumed": "已 VACUUM",
