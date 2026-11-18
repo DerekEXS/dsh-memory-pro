@@ -2202,6 +2202,7 @@ test('dreamRun invokes the injected scheduler once and reports its stats', async
   const stats: DreamStats = {
     ranAt: 1_800_000_000_000,
     tierChanges: 2,
+    roleChanges: 0,
     forgotten: 1,
     hitsPruned: 3,
     vacuumed: true,
@@ -2247,6 +2248,7 @@ test('dreamRun bounds warning counts in the returned stats copy', async () => {
   const stats: DreamStats = {
     ranAt: 1_800_000_000_500,
     tierChanges: 0,
+    roleChanges: 0,
     forgotten: 0,
     hitsPruned: 0,
     vacuumed: false,

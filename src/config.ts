@@ -270,6 +270,10 @@ export const Config = z.object({
       idleMinutes: z.natural().default(15),
       /** Days of real use before an active memory is archived to the cold pool. */
       coldAfterDays: z.natural().default(90),
+      /** Days without real use after which a decaying core memory demotes. */
+      coreDecayDays: z.natural().default(30),
+      /** Days without real use after which a project role demotes to broad. */
+      roleDecayDays: z.natural().default(30),
       hitRetentionDays: z.natural().default(180),
       /** Days between two VACUUM runs; 0 vacuums on every dream run. */
       vacuumEveryDays: z.natural().default(7),

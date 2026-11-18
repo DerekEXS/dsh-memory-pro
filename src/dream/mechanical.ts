@@ -30,6 +30,7 @@
  * releases the cross-process lock.
  */
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import { runRoleLifecycle } from './lifecycle.ts'
 import { applyTierChanges, evaluateTiers, type TierConfig } from '../tiers.ts'
 import { recordAudit } from '../store/audit.ts'
 import { nowMs } from '../util/time.ts'
@@ -48,6 +49,10 @@ export interface DreamMechConfig {
   vacuumEveryDays?: number
   /** Days of real use before an active memory is archived to the cold pool. */
   coldAfterDays?: number
+  /** Days without real use after which a decaying core memory demotes. */
+  coreDecayDays?: number
+  /** Days without real use after which a project role demotes to broad. */
+  roleDecayDays?: number
 }
 
 /** Report of one mechanical run, stored on the `dream_runs` row. */
@@ -56,6 +61,8 @@ export interface DreamStats {
   ranAt: number
   /** Number of tier transitions applied. */
   tierChanges: number
+  /** Number of role promotions/demotions applied (phase A0). */
+  roleChanges: number
   /** Number of transitions that archived a memory. */
   forgotten: number
   /** Number of expired hit rows deleted. */
@@ -116,6 +123,9 @@ const DEFAULT_HIT_RETENTION_DAYS = 180
 
 /** Default vacuum interval from design §12.2. */
 const DEFAULT_VACUUM_EVERY_DAYS = 7
+
+/** Default decay window of the role lifecycle, in days. */
+const DEFAULT_ROLE_DECAY_DAYS = 30
 
 /** Key of the persisted vacuum timestamp in the `meta` table. */
 const LAST_VACUUM_KEY = 'last_vacuum_at'
@@ -238,6 +248,29 @@ export async function runMechanical(db: DatabaseSync, cfg: MechanicalConfig): Pr
   const pruned = db
     .prepare('DELETE FROM memory_hits WHERE at < ?')
     .run(now - hitRetentionDays * DAY_MS)
+
+  // Phase A0: role promotion/demotion from real use. It commits before the
+  // tier batch so a core demoted to broad is visible to evaluation, and before
+  // the cold-archive pass so a demoted row that is also cold-idle is archived
+  // in the same run (each step keeps its own audit row).
+  let roleChanges = 0
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    roleChanges = runRoleLifecycle(db, now, {
+      promoteWindowDays: cfg.tiers.promoteWindowDays,
+      promoteHits: cfg.tiers.promoteHits,
+      coreDecayDays: daysOf(cfg.dream.coreDecayDays, DEFAULT_ROLE_DECAY_DAYS),
+      projectDecayDays: daysOf(cfg.dream.roleDecayDays, DEFAULT_ROLE_DECAY_DAYS),
+    }).length
+    db.exec('COMMIT')
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // The original failure is the one to report.
+    }
+    throw error
+  }
 
   let tierChanges = 0
   let forgotten = 0
@@ -362,6 +395,7 @@ export async function runMechanical(db: DatabaseSync, cfg: MechanicalConfig): Pr
   return {
     ranAt: now,
     tierChanges,
+    roleChanges,
     forgotten,
     hitsPruned: Number(pruned.changes),
     vacuumed,

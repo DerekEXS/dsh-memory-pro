@@ -70,6 +70,7 @@ function makeStats(overrides: Partial<DreamStats> = {}): DreamStats {
   return {
     ranAt: NOW,
     tierChanges: 0,
+    roleChanges: 0,
     forgotten: 0,
     hitsPruned: 0,
     vacuumed: false,
