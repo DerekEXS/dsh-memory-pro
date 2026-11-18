@@ -188,6 +188,8 @@ export interface TierBoardItem {
   lastHitAt: number | null
   updatedAt: number
   pinned: boolean
+  /** Pin lifetime; `null` when the row is not pinned as a memory. */
+  pinMode: 'permanent' | 'decaying' | null
 }
 
 /** One recent tier transition read from the audit trail. */
@@ -2115,7 +2117,7 @@ export class MemoryRemote extends TypertRemoteService {
   private tierColumn(tier: number, perTier: number): TierBoardItem[] {
     const rows = this.deps.db
       .prepare(
-        `SELECT id, l0, tier, scope, kind, importance, last_hit_at, updated_at, pinned
+        `SELECT id, l0, tier, scope, kind, importance, last_hit_at, updated_at, pinned, pin_mode
            FROM memories
           WHERE status = 'active' AND tier = ?
           ORDER BY updated_at DESC, id ASC
@@ -2132,6 +2134,7 @@ export class MemoryRemote extends TypertRemoteService {
       lastHitAt: nullableNumber(row.last_hit_at),
       updatedAt: finiteNumber(row.updated_at, 0),
       pinned: finiteNumber(row.pinned, 0) === 1,
+      pinMode: row.pin_mode === 'permanent' || row.pin_mode === 'decaying' ? row.pin_mode : null,
     }))
   }
 

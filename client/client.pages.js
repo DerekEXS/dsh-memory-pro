@@ -2461,9 +2461,8 @@ window.__ModuleLoader__.load({
                         h('span', null, `${t('lastHitLabel')}: ${formatTime(item.lastHitAt, t('none'))}`),
                         h('span', null, `${t('colUpdated')}: ${formatTime(item.updatedAt, t('none'))}`),
                         item.pinned ? h(Badge, { tone: 'on' }, t('pinned')) : null,
-                        // ponytail: the board projection carries `pinned` but not yet
-                        // `pinMode`, so this renders once the Host sends the field; a
-                        // decaying pin is the default and needs no separate badge.
+                        // A decaying pin is the default and needs no separate badge;
+                        // unpinned rows carry `pinMode: null` and render nothing.
                         item.pinMode === undefined || item.pinMode === null
                           ? null
                           : h('span', null, `${t('pinModeLabel')}: ${pinModeLabel(t, item.pinMode)}`),

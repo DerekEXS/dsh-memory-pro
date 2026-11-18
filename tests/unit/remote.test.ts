@@ -1550,7 +1550,10 @@ test('tierBoard returns three tier columns, counts, recent changes and a clamped
   const fixture = makeFixture()
   try {
     const ids = seed(fixture)
-    fixture.db.prepare('UPDATE memories SET tier = 1, pinned = 1 WHERE id = ?').run(ids.globalId)
+    fixture.db.prepare('UPDATE memories SET tier = 1, pinned = 1, pin_mode = ? WHERE id = ?').run(
+      'permanent',
+      ids.globalId,
+    )
     fixture.db.prepare('UPDATE memories SET tier = 3 WHERE id = ?').run(ids.projectId)
     for (let index = 0; index < 6; index += 1) addMemory(fixture, `Working memory ${index}`)
 
@@ -1566,6 +1569,7 @@ test('tierBoard returns three tier columns, counts, recent changes and a clamped
       'kind',
       'l0',
       'lastHitAt',
+      'pinMode',
       'pinned',
       'scope',
       'tier',
@@ -1575,6 +1579,7 @@ test('tierBoard returns three tier columns, counts, recent changes and a clamped
     assert.equal(pinned.id, ids.globalId)
     assert.equal(pinned.tier, 1)
     assert.equal(pinned.pinned, true)
+    assert.equal(pinned.pinMode, 'permanent', 'the board carries the pin lifetime')
     assert.equal(pinned.scope, 'global')
 
     const wide = await fixture.remote.tierBoard({})
