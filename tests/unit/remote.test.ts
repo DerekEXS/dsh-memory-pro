@@ -363,11 +363,16 @@ test('every settings field setSettings accepts is applied by applySettingsOverri
     'dream.enabled': false,
     'dream.idleMinutes': 0,
     'dream.dailyAt': '05:30',
+    'dream.semantic.mode': 'session',
+    // A zero budget is a real value: it means unlimited, and the settings page
+    // must be able to persist it.
+    'dream.llmMaxCalls': 0,
+    'dream.llmMaxTokens': 0,
   }
   assert.equal(
     MUTABLE_SETTINGS_PATHS.length,
-    36,
-    'the model configuration page adds 23 editable model fields to the original 11',
+    39,
+    'the model configuration page adds 23 editable model fields; the other sections add 16',
   )
   assert.deepEqual(
     Object.keys(samples).sort(),

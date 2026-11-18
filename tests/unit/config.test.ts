@@ -53,7 +53,7 @@ test('Config resolves the design defaults for every group', () => {
   assert.equal(config.dream.vacuumEveryDays, 7)
   assert.equal(config.dream.llmMaxCalls, 20)
   assert.equal(config.dream.llmMaxTokens, 60000)
-  assert.equal(config.dream.semantic.enabled, true)
+  assert.equal(config.dream.semantic.mode, 'extraction')
   assert.equal(config.dream.semantic.batchSize, 10)
   assert.equal(config.dream.semantic.maxRows, 500)
   assert.equal(config.dream.semantic.maxMerges, 10)
@@ -166,4 +166,24 @@ test('Config accepts maxEntries 0 as "do not sync the mirror"', () => {
   const config = Config({ retrieval: { cold: { enabled: true, maxEntries: 0 } } })
 
   assert.equal(config.retrieval.cold.maxEntries, 0)
+})
+
+test('Config resolves the dream semantic mode in three tiers and rejects others', () => {
+  assert.equal(Config({}).dream.semantic.mode, 'extraction')
+  assert.equal(
+    Config({ dream: { semantic: { mode: 'session' } } }).dream.semantic.mode,
+    'session',
+  )
+  assert.equal(Config({ dream: { semantic: { mode: 'off' } } }).dream.semantic.mode, 'off')
+  // `as never`: an invalid value on purpose; the schema must reject it at run time.
+  assert.throws(() => Config({ dream: { semantic: { mode: 'nope' } } } as never))
+})
+
+test('Config keeps a legacy dream.semantic.enabled key so the loader can warn about it', () => {
+  // The schema does not map the old key: it stays on the resolved object so
+  // `apply` can report the deprecated key, but it never overrides `mode`.
+  const config = Config({ dream: { semantic: { enabled: false } } })
+
+  assert.equal('enabled' in config.dream.semantic, true)
+  assert.equal(config.dream.semantic.mode, 'extraction')
 })

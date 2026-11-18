@@ -110,6 +110,12 @@ export interface SemanticDeps {
   /** JSON producer shared with extraction (`ctx.llm` or a dedicated model). */
   generate: LlmJsonGenerator
   /**
+   * Route the caller resolved for {@link generate}, recorded verbatim in
+   * {@link SemanticStats.route}. `index.ts` owns the resolution so this module
+   * never reads the plugin context.
+   */
+  route?: { provider: string; model: string }
+  /**
    * Embedder used to rewrite the surviving text of a merge or summary. The
    * merge *scan* uses stored vectors and works without one; a rewrite without
    * an embedder clears the row's vector instead of leaving a stale one.
@@ -153,6 +159,8 @@ export interface SemanticStats {
   aborted: boolean
   /** Whether `maxRows` hid active memories from the dedupe scan. */
   truncated: boolean
+  /** Model route this phase used, when the caller resolved one. */
+  route?: { provider: string; model: string }
 }
 
 /** Candidate rows one newer memory can be paired with. */
@@ -836,6 +844,7 @@ export async function runSemantic(
     stats.aborted = true
     return stats
   }
+  if (deps.route !== undefined) stats.route = deps.route
 
   const resolved = resolveConfig(cfg)
   const budget: SemanticBudget = { calls: 0, tokens: 0 }
@@ -882,9 +891,15 @@ export async function runSemantic(
     return true
   }
 
-  /** Whether a configured model-call or token budget is spent. */
+  /**
+   * Whether a configured model-call or token budget is spent.
+   *
+   * A budget of `0` means unlimited, not "no call at all": `mode: 'off'` or
+   * `enabled: false` already express "run no model call".
+   */
   const stopBudget = (): boolean =>
-    budget.calls >= resolved.maxLlmCalls || budget.tokens >= resolved.maxTokens
+    (resolved.maxLlmCalls > 0 && budget.calls >= resolved.maxLlmCalls) ||
+    (resolved.maxTokens > 0 && budget.tokens >= resolved.maxTokens)
 
   /** Whether either stop condition applies. */
   const shouldStop = (): boolean => stopAborted() || stopBudget()

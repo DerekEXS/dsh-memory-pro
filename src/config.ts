@@ -280,18 +280,26 @@ export const Config = z.object({
       /**
        * Hard cap on model calls in one semantic phase (T12). Shared by dream
        * semantic work so the budget does not need a second pair of knobs.
+       * `0` means unlimited.
        */
       llmMaxCalls: z.natural().default(20),
       /**
        * Approximate token budget of those calls, estimated from the prompt
        * texts; the semantic phase stops once it is reached. Shared as above.
+       * `0` means unlimited.
        */
       llmMaxTokens: z.natural().default(60000),
       /** Semantic (LLM) maintenance layered after the mechanical phase. */
       semantic: z
         .object({
-          /** `false` runs only the mechanical phase. */
-          enabled: z.boolean().default(true),
+          /**
+           * Which route the semantic phase uses. `extraction` follows the
+           * extraction configuration, `session` the harness default model,
+           * and `off` keeps only the mechanical phase.
+           */
+          mode: z
+            .union([z.const('extraction'), z.const('session'), z.const('off')])
+            .default('extraction'),
           /** Active memories considered per merge batch. */
           batchSize: z.natural().default(10),
           /**

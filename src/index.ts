@@ -1296,6 +1296,12 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       } ignored`,
     )
   }
+  // `dream.semantic.enabled` became `dream.semantic.mode`. The schema keeps
+  // unknown keys, so a legacy key survives parsing and is reported once rather
+  // than silently mapped: two configurations must not coexist long-term.
+  if ('enabled' in config.dream.semantic) {
+    pluginLogger?.warn('dream.semantic.enabled is deprecated; use dream.semantic.mode')
+  }
   pluginLogger.info('plugin loaded', {
     dataDir,
     appliedOverrides: effective.applied.length,
@@ -1727,8 +1733,12 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   // scheduler only arms timers when the host exposes a timer service (or a test
   // injects one); the manual trigger always works.
   const dreamLogger = { warn: (message: string) => warnExtraction(ctx, message) }
+  // Three tiers, one knob: `extraction` (default) reuses the extraction route,
+  // `session` swaps in the harness-wide default model so the two can be
+  // compared, and `off` keeps the mechanical phase only.
+  const semanticMode = config.dream.semantic.mode
   const semanticConfig: SemanticConfig = {
-    enabled: config.dream.semantic.enabled,
+    enabled: semanticMode !== 'off',
     batchSize: config.dream.semantic.batchSize,
     maxRows: config.dream.semantic.maxRows,
     maxMerges: config.dream.semantic.maxMerges,
@@ -1737,18 +1747,24 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     maxTokens: config.dream.llmMaxTokens,
     summaryMaxChars: config.dream.semantic.summaryMaxChars,
   }
-  // The semantic phase reuses the extraction route for its model calls. A model
-  // that is not configured degrades to per-pair warnings, never a failed dream.
-  const semanticGenerator = createLlmGenerator(ctx, config.extraction)
+  // `model: 'session'` follows `agentDefaultModel.currentSelection()`, resolved
+  // per call by `createLlmGenerator`; the same configuration resolves the route
+  // reported in the run stats. A model that is not configured degrades to
+  // per-pair warnings, never a failed dream.
+  const semanticExtraction =
+    semanticMode === 'session' ? { ...config.extraction, model: 'session' } : config.extraction
+  const semanticGenerator = createLlmGenerator(ctx, semanticExtraction)
   const semanticPhase =
-    config.dream.semantic.enabled
+    semanticMode !== 'off'
       ? async (signal: AbortSignal): Promise<SemanticStats> => {
           // Embedding stays lazy: no provider is built unless a dream really runs.
           const similarity = isEmbeddingConfigured(config) ? retrieval() : null
+          const route = resolveExtractionRoute(ctx, semanticExtraction)
           return runSemantic(
             {
               db,
               generate: semanticGenerator,
+              ...(route === undefined ? {} : { route }),
               embedder: similarity?.embedder ?? null,
               // The semantic phase refreshes every registered project; the
               // refresh costs no model call and is cancelled by the run signal.

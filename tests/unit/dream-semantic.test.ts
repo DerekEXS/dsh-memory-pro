@@ -647,6 +647,75 @@ test('runSemantic stops after one LLM call when the token budget is tiny', async
   })
 })
 
+/** Seed `count` memories that are long enough for the summary job to pick up. */
+function seedLongOverviews(db: DatabaseSync, count: number): void {
+  for (let index = 0; index < count; index += 1) {
+    seed(db, { l0: `Long note ${index}`, l1: 'Z'.repeat(300) }, NOW - index * HOUR)
+  }
+}
+
+test('a zero LLM budget means unlimited, not stop-immediately', async () => {
+  await withDb(async (db) => {
+    // One mergeable pair (short overviews) plus three memories the summary job
+    // must rewrite: the zero budget has to let both jobs reach the model.
+    seed(db, { l0: 'Installs use pnpm', l1: 'Dependencies use pnpm.', vector: [1, 0] }, NOW - HOUR)
+    seed(db, { l0: 'Installs use pnpm v2', l1: 'The project uses pnpm.', vector: [1, 0] }, NOW)
+    seedLongOverviews(db, 3)
+    const generate = createGenerator((request) => {
+      const payload = JSON.parse(request.user) as { similar?: unknown }
+      return payload.similar === undefined ? summarizedReply(request) : mergeReply(request)
+    })
+
+    const stats = await runSemantic(makeDeps(db, { generate }), {
+      ...SEMANTIC,
+      maxLlmCalls: 0,
+      maxTokens: 0,
+      summaryMaxChars: 100,
+    })
+
+    assert.ok(stats.llmCalls > 0, 'zero must mean unlimited, not "one call is already too many"')
+    assert.equal(stats.merges, 1, 'the merge job ran with a zero budget')
+    assert.equal(stats.summarized, 3, 'the summary job ran with a zero budget')
+    assert.equal(stats.llmCalls, 4, 'one merge decision plus one call per long memory')
+    assert.equal(stats.aborted, false)
+    assert.deepEqual(stats.errors, [])
+  })
+})
+
+test('a positive LLM budget still stops the phase after that many calls', async () => {
+  await withDb(async (db) => {
+    seedLongOverviews(db, 3)
+    const generate = createGenerator(summarizedReply)
+
+    const stats = await runSemantic(makeDeps(db, { generate }), {
+      ...SEMANTIC,
+      maxLlmCalls: 1,
+      maxTokens: 0,
+      summaryMaxChars: 100,
+    })
+
+    assert.equal(stats.llmCalls, 1)
+    assert.equal(generate.requests.length, 1)
+    assert.equal(stats.summarized, 1, 'the rewrite decided before the stop is still written')
+  })
+})
+
+test('runSemantic records the model route the caller resolved', async () => {
+  await withDb(async (db) => {
+    seed(db, { l0: 'Route note', l1: 'Y'.repeat(300) }, NOW)
+    const generate = createGenerator(summarizedReply)
+    const route = { provider: 'bailian', model: 'qwen-doc-turbo' }
+
+    const stats = await runSemantic(makeDeps(db, { generate, route }), {
+      ...SEMANTIC,
+      summaryMaxChars: 100,
+    })
+
+    assert.deepEqual(stats.route, route)
+    assert.equal(stats.llmCalls, 1)
+  })
+})
+
 test('runSemantic returns partial stats and writes nothing when the signal aborts mid-run', async () => {
   await withDb(async (db) => {
     const older = seed(

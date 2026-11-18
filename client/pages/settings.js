@@ -277,6 +277,32 @@ const MUTABLE_SECTIONS = MODEL_SECTIONS.concat([
       { path: 'dream.enabled', kind: 'boolean', labelKey: 'dreamEnabled' },
       { path: 'dream.idleMinutes', kind: 'number', labelKey: 'idleMinutes', min: 0, max: 1440 },
       { path: 'dream.dailyAt', kind: 'clock', labelKey: 'dailyAt' },
+      {
+        path: 'dream.semantic.mode',
+        kind: 'select',
+        labelKey: 'dreamSemanticMode',
+        options: [
+          { value: 'extraction', labelKey: 'semanticModeExtraction' },
+          { value: 'session', labelKey: 'semanticModeSession' },
+          { value: 'off', labelKey: 'semanticModeOff' },
+        ],
+      },
+      {
+        path: 'dream.llmMaxCalls',
+        kind: 'number',
+        labelKey: 'llmMaxCalls',
+        hintKey: 'llmMaxCallsHint',
+        min: 0,
+        max: 1000,
+      },
+      {
+        path: 'dream.llmMaxTokens',
+        kind: 'number',
+        labelKey: 'llmMaxTokens',
+        hintKey: 'llmMaxTokensHint',
+        min: 0,
+        max: 1000000,
+      },
     ],
   },
 ])
@@ -409,7 +435,10 @@ function FieldControl(props) {
   }
   return h(
     Field,
-    { label: t(field.labelKey) },
+    {
+      label: t(field.labelKey),
+      hint: field.hintKey === undefined ? undefined : t(field.hintKey),
+    },
     h(NumberInput, {
       value: typeof value === 'number' ? value : '',
       min: field.min,

@@ -517,8 +517,10 @@ export interface SettingsView {
     idleMinutes: number
     hitRetentionDays: number
     vacuumEveryDays: number
+    llmMaxCalls: number
+    llmMaxTokens: number
     semantic: {
-      enabled: boolean
+      mode: string
       batchSize: number
       maxRows: number
       maxMerges: number
@@ -825,6 +827,11 @@ const MUTABLE_FIELDS: readonly MutableField[] = [
   booleanField('dream.enabled'),
   integerField('dream.idleMinutes', 0, 1440),
   clockField('dream.dailyAt'),
+  // Dream semantic tiers: the values must match the `dream.semantic.mode` union
+  // in `config.ts`. A `0` budget is accepted on purpose: it means unlimited.
+  enumField('dream.semantic.mode', ['extraction', 'session', 'off'] as const),
+  integerField('dream.llmMaxCalls', 0, 1000),
+  integerField('dream.llmMaxTokens', 0, 1000000),
 ]
 
 /** Whitelist indexed by dotted path. */
@@ -1463,8 +1470,10 @@ export class MemoryRemote extends TypertRemoteService {
         idleMinutes: numberOf(read, 'dream.idleMinutes'),
         hitRetentionDays: numberOf(read, 'dream.hitRetentionDays'),
         vacuumEveryDays: numberOf(read, 'dream.vacuumEveryDays'),
+        llmMaxCalls: numberOf(read, 'dream.llmMaxCalls'),
+        llmMaxTokens: numberOf(read, 'dream.llmMaxTokens'),
         semantic: {
-          enabled: booleanOf(read, 'dream.semantic.enabled'),
+          mode: textOf(read, 'dream.semantic.mode'),
           batchSize: numberOf(read, 'dream.semantic.batchSize'),
           maxRows: numberOf(read, 'dream.semantic.maxRows'),
           maxMerges: numberOf(read, 'dream.semantic.maxMerges'),
