@@ -56,6 +56,37 @@ Web 设置页可以把**白名单子集**持久化为数据库覆盖值。它们
 | `l3FallbackThreshold` | `0.35` | L2 相关性门槛：归一化（decay 前）融合分达到该值才算 L2 有相关结果；没有任何 L2 结果达到时才回退 L3。它**不**用于 L3 判定——冷池使用绝对信号门（R8/R10：`retrieval.minVectorSimilarity` 的余弦下限 + 关键词证据），因为归一化分会永远让最好的 L3 候选看起来"相关"。 |
 | `hitDedupWindowMinutes` | `30` | 同一记忆同类型命中在该窗口内只计一次。 |
 
+这些值保留为迁移版本的旧数字分层视图；检索角色由「pin 期限与角色生命周期」一节描述的行为驱动
+生命周期决定。
+
+## pin 期限与角色生命周期
+
+`core` 永远不会由写入推导出来：只有显式 pin 之后才存在，且 pin 自带期限。
+
+| 工具调用 | 效果 |
+| --- | --- |
+| `memory_save({ …, pin: true })` | 在同一个事务里保存并 pin。只接受 `global` 与 `user` scope；`project` scope、`project_index` 与 `thread_digest` 行都会被拒绝。 |
+| `memory_pin({ id, mode?, untilDays? })` | pin 一条已有记忆并使其可被注入（`role='core'`、`pool='active'`、`status='active'`），可复活冷池或已归档的行。`mode` 默认 `decaying`；`untilDays` 设置显式到期。 |
+| `memory_unpin({ id })` | 解除 pin 并恢复检索角色：有 project key 的行回到 `project`，其余回到 `broad`。`project_index` 行不可 unpin。 |
+
+pin 状态保存在记忆行上：
+
+| 字段 | 取值 | 含义 |
+| --- | --- | --- |
+| `pin_mode` | `permanent` \| `decaying` \| `NULL` | `permanent` 永不降级；`decaying`（默认）在 `dream.coreDecayDays` 天无真实使用后降级；`NULL` 表示该行未 pin。 |
+| `core_until` | epoch 毫秒 \| `NULL` | 由 `untilDays` 设置的显式到期，覆盖「空闲降级」规则。 |
+| `role` | 仅 pin 后为 `core` | core 记忆每轮注入，受 `injection.l1MaxTokens` 预算约束。 |
+
+其余角色变化都是行为驱动的，由梦境 A0 阶段只依据真实使用执行（tool/manual 命中；注入永不计入）：
+
+- 有 project key 的 `broad` 记忆在 `tiers.promoteWindowDays` 内达到 `tiers.promoteHits` 次命中 →
+  `project`；
+- `project` 角色 `dream.roleDecayDays` 天无真实使用 → `broad`；
+- `decaying` 已到期或空闲过久的 `core` pin：有 project key 则回 `project`，否则回 `broad`，并
+  解除 pin；
+- `broad` 记忆 `dream.coldAfterDays` 天无真实使用 → 归档进冷池；
+- `permanent` pin、`project_index` 行与 `thread_digest` 行豁免。
+
 ## `embedding`
 
 | 字段 | 默认值 | 含义 |
@@ -192,9 +223,10 @@ L3 冷池的可选 LanceDB 镜像。SQLite 始终是唯一权威：镜像只存 
 | `minNewMessages` | `2` | 一轮对话至少新增多少条消息才有资格抽取。 |
 | `dedupThreshold` | `0.7` | 余弦相似度高于该值时，已有记忆成为判重候选。 |
 | `dedupTopK` | `3` | 每条候选最多拿多少条相似记忆给判重模型。 |
-| `admission.minImportance` | `0.35` | 最低抽取重要度（0–1）。 |
-| `admission.minConfidence` | `0.3` | 最低抽取置信度（0–1）。 |
+| `admission.minImportance` | `0` | 最低抽取重要度（0–1）。默认 `0`：抽取器的二元 `keep` 才是主要噪声过滤器，该阈值仍可调。 |
+| `admission.minConfidence` | `0` | 最低抽取置信度（0–1）。默认 `0`，理由同上。 |
 | `admission.minTextLength` | `8` | 去空白后的 `l0` 最小长度；更短的片段视为噪声。 |
+| `triggerWords` | `记住`、`记住这个`、`记下来`、`别忘了`、`请记住`、`remember`、`don't forget`、`note that`、`覚えて`、`忘れないで`、`기억해`、`잊지 마` | 字面短语，在一轮对话的 user 消息中做大小写不敏感的子串匹配。命中后该轮候选即使模型给出 `keep: false` 也会写入，重要度下限 `0.7`，并在 audit 中标记 `triggerWord`。 |
 | `debounceMs` | `3000` | 把同一会话的 turn-stopping 事件合并为一次调用的静默期；`0` 立即抽取。 |
 | `maxCandidates` | `5` | 单次抽取响应最多产生的候选数硬上限。 |
 
@@ -210,6 +242,9 @@ L3 冷池的可选 LanceDB 镜像。SQLite 始终是唯一权威：镜像只存 
   "temperature": 0
 }
 ```
+
+抽取器为每个候选返回二元 `keep` 判断。`keep: false` 在 embedding 与判重之前就被丢弃；`keep`
+缺失按 `true` 处理，以兼容旧模型输出。
 
 若路由缺失、provider 调用失败或响应格式错误，抽取只记录一条不含值的警告并跳过该轮；不写库、不抛错，
 手动保存仍然可用。
@@ -237,16 +272,23 @@ passphrase 在 Vault 页面输入，只用于解锁/导出/导入；永不写日
 | `enabled` | `true` | 自动每日/空闲维护 + 手动运行。 |
 | `dailyAt` | `04:00` | 每日运行本地时间 `HH:MM`。 |
 | `idleMinutes` | `15` | 空闲多少分钟后触发空闲运行；`0` 关闭空闲触发。 |
+| `coldAfterDays` | `90` | 活跃记忆多少天无真实使用后归档进冷池。 |
+| `coreDecayDays` | `30` | `decaying` 的 core 记忆多少天无真实使用后降级（`permanent` pin 永不降级）。 |
+| `roleDecayDays` | `30` | `project` 角色多少天无真实使用后降为 `broad`。 |
 | `hitRetentionDays` | `180` | 超过该天数的命中行会被裁剪。 |
 | `vacuumEveryDays` | `7` | 两次 VACUUM 间隔天数；`0` = 每次运行都 VACUUM。 |
-| `llmMaxCalls` | `20` | 单次语义段的模型调用硬上限。 |
-| `llmMaxTokens` | `60000` | 这些调用的近似 token 预算。 |
-| `semantic.enabled` | `true` | `false` 时只运行机械段。 |
+| `llmMaxCalls` | `20` | 单次语义段的模型调用硬上限；`0` 表示无上限。 |
+| `llmMaxTokens` | `60000` | 这些调用的近似 token 预算；`0` 表示无上限。 |
+| `semantic.mode` | `extraction` | 语义段使用哪条路由：`extraction` 跟随抽取路由，`session` 使用宿主默认模型，`off` 只保留机械段。 |
 | `semantic.batchSize` | `10` | 单个写事务内最多应用的合并动作数（merge/supersede 计划攒到该数量即提交）。它**不是**每次运行考察的记忆数——那是 `semantic.maxRows`；摘要重写任务也按该值分批。 |
 | `semantic.maxRows` | `500` | 每次运行判重任务考察的活跃记忆上限。 |
 | `semantic.maxMerges` | `10` | 单次运行最多应用的合并对数。 |
 | `semantic.mergeThreshold` | `0.9` | 余弦相似度达到该值的记忆对才会交给模型判断。 |
 | `semantic.summaryMaxChars` | `2000` | 概览超过该长度时触发摘要重写。 |
+
+`semantic.mode: 'off'` 只停掉模型驱动的语义段；`dream.enabled: false` 停掉整条链路，包括冷池归档与
+索引刷新。旧版本的 `dream.semantic.enabled` 不再被读取：它只会产生一条弃用警告，语义段按
+`semantic.mode`（默认 `extraction`）执行。
 
 已在运行的梦境会被跳过（数据库级锁 + 内存标记），所以定时、空闲与手动点击不会重叠。
 
@@ -273,7 +315,8 @@ passphrase 在 Vault 页面输入，只用于解锁/导出/导入；永不写日
 - `injection.enabled`、`injection.l1MaxItems`、`injection.l1MaxTokens`
 - `retrieval.topK`、`retrieval.candidateLimit`、`retrieval.decayHalfLifeDays`
 - `project.enabled`、`project.refreshMinutes`
-- `dream.enabled`、`dream.idleMinutes`、`dream.dailyAt`
+- `dream.enabled`、`dream.idleMinutes`、`dream.dailyAt`、`dream.semantic.mode`、
+  `dream.llmMaxCalls`、`dream.llmMaxTokens`
 - `embedding.enabled`、`embedding.protocol`、`embedding.baseURL`、`embedding.model`、
   `embedding.dimensions`、`embedding.timeoutMs`、`embedding.apiKeyRef`
 - `rerank.enabled`、`rerank.protocol`、`rerank.baseURL`、`rerank.model`、`rerank.topN`、

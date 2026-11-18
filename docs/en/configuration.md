@@ -59,6 +59,40 @@ matters.
 | `l3FallbackThreshold` | `0.35` | L2 relevance cut: the minimum normalized pre-decay blended score for an L2 result to count as a relevant match. When no L2 result reaches it the search falls back to L3. It does **not** gate L3 — cold results are judged by the absolute signal (R8/R10: the absolute vector-cosine floor `retrieval.minVectorSimilarity` plus keyword evidence), because a normalized score would always make the best L3 candidate look relevant. |
 | `hitDedupWindowMinutes` | `30` | Same-kind hits for one memory inside this window count once. |
 
+These values remain the legacy numeric-tier view kept for the migration release; retrieval roles are
+decided by the behavior-driven lifecycle described under [Pin lifetime and role
+lifecycle](#pin-lifetime-and-role-lifecycle).
+
+## Pin lifetime and role lifecycle
+
+`core` is never derived from a write: it exists only after an explicit pin, and the pin carries its
+own lifetime.
+
+| Tool call | Effect |
+| --- | --- |
+| `memory_save({ …, pin: true })` | Saves and pins in one transaction. Only `global` and `user` scopes are accepted; `project` scope, `project_index` and `thread_digest` rows are refused. |
+| `memory_pin({ id, mode?, untilDays? })` | Pins an existing memory and makes it injectable (`role='core'`, `pool='active'`, `status='active'`), reviving a cold or archived row. `mode` defaults to `decaying`; `untilDays` sets an explicit expiry. |
+| `memory_unpin({ id })` | Releases the pin and restores the retrieval role: `project` when the row has a project key, `broad` otherwise. `project_index` rows cannot be unpinned. |
+
+The pin state is stored on the memory row:
+
+| Field | Values | Meaning |
+| --- | --- | --- |
+| `pin_mode` | `permanent` \| `decaying` \| `NULL` | `permanent` is never demoted; `decaying` (the default) demotes after `dream.coreDecayDays` without real use; `NULL` means the row is not pinned. |
+| `core_until` | epoch milliseconds \| `NULL` | Explicit expiry set by `untilDays`; it overrides the inactivity rule. |
+| `role` | `core` only with a pin | A core memory is injected every turn within the `injection.l1MaxTokens` budget. |
+
+All other role changes are behavior-driven, applied by dream phase A0 from real use only (tool and
+manual hits; injections never count):
+
+- a `broad` memory that has a project key and reaches `tiers.promoteHits` hits inside
+  `tiers.promoteWindowDays` becomes `project`;
+- a `project` memory unused for `dream.roleDecayDays` becomes `broad`;
+- a decaying or expired `core` pin becomes `project` when the row has a project key and `broad`
+  otherwise, and the pin is released;
+- a `broad` memory unused for `dream.coldAfterDays` is archived to the cold pool;
+- `permanent` pins, `project_index` rows and `thread_digest` rows are exempt.
+
 ## `embedding`
 
 | Field | Default | Meaning |
@@ -199,9 +233,10 @@ real native install must pass.
 | `minNewMessages` | `2` | Minimum new messages before a turn is eligible for extraction. |
 | `dedupThreshold` | `0.7` | Cosine similarity above which an existing memory is a dedupe candidate. |
 | `dedupTopK` | `3` | Similar memories offered to the dedupe decision per candidate. |
-| `admission.minImportance` | `0.35` | Minimum extracted importance (0–1). |
-| `admission.minConfidence` | `0.3` | Minimum extracted confidence (0–1). |
+| `admission.minImportance` | `0` | Minimum extracted importance (0–1). Defaults to `0`: the extractor's binary `keep` is the primary noise filter, and this threshold stays available for tuning. |
+| `admission.minConfidence` | `0` | Minimum extracted confidence (0–1). Defaults to `0` for the same reason. |
 | `admission.minTextLength` | `8` | Minimum trimmed `l0` length; shorter fragments are noise. |
+| `triggerWords` | `记住`, `记住这个`, `记下来`, `别忘了`, `请记住`, `remember`, `don't forget`, `note that`, `覚えて`, `忘れないで`, `기억해`, `잊지 마` | Literal phrases matched case-insensitively in the user turns of a finished turn. A match forces that turn's candidates to be kept even when the model says `keep: false`, with an importance floor of `0.7` and a `triggerWord` audit flag. |
 | `debounceMs` | `3000` | Quiet period that merges the turn-stopping events of one session into one call; `0` extracts immediately. |
 | `maxCandidates` | `5` | Hard cap on candidates one extraction response may produce. |
 
@@ -217,6 +252,9 @@ real native install must pass.
   "temperature": 0
 }
 ```
+
+The extractor returns a binary `keep` decision per candidate. `keep: false` is dropped before
+embedding and dedupe; a missing `keep` is treated as `true` so older model output keeps working.
 
 If the route is missing, a provider call fails or the response is malformed, extraction logs a
 value-free warning and skips that turn. Nothing is stored and nothing throws; manual saves still work.
@@ -245,16 +283,24 @@ the database and is machine-bound. See [security.md](security.md).
 | `enabled` | `true` | Automatic daily/idle maintenance plus manual runs. |
 | `dailyAt` | `04:00` | Local `HH:MM` of the daily run. |
 | `idleMinutes` | `15` | Idle minutes before an idle run; `0` disables the idle trigger. |
+| `coldAfterDays` | `90` | Days without real use before an active memory is archived to the cold pool. |
+| `coreDecayDays` | `30` | Days without real use before a `decaying` core memory is demoted (a `permanent` pin never is). |
+| `roleDecayDays` | `30` | Days without real use before a `project` role demotes to `broad`. |
 | `hitRetentionDays` | `180` | Hit rows older than this are pruned. |
 | `vacuumEveryDays` | `7` | Days between VACUUM runs; `0` vacuums on every run. |
-| `llmMaxCalls` | `20` | Hard cap on model calls in one semantic phase. |
-| `llmMaxTokens` | `60000` | Approximate token budget for those calls. |
-| `semantic.enabled` | `true` | `false` runs only the mechanical phase. |
+| `llmMaxCalls` | `20` | Hard cap on model calls in one semantic phase; `0` means unlimited. |
+| `llmMaxTokens` | `60000` | Approximate token budget for those calls; `0` means unlimited. |
+| `semantic.mode` | `extraction` | Which route the semantic phase uses: `extraction` follows the extraction route, `session` uses the harness default model, `off` keeps only the mechanical phase. |
 | `semantic.batchSize` | `10` | Upper bound on the consolidation actions applied in one write transaction (merge/supersede plans are flushed at this size). It is not the number of memories examined per run — that is `semantic.maxRows`; the same value also chunks the summary-rewrite job. |
 | `semantic.maxRows` | `500` | Active memories the dedupe job examines per run. |
 | `semantic.maxMerges` | `10` | Consolidated pairs one run may apply. |
 | `semantic.mergeThreshold` | `0.9` | Cosine similarity at or above which a pair is offered to the model. |
 | `semantic.summaryMaxChars` | `2000` | Overview length above which a memory is rewritten. |
+
+`semantic.mode: 'off'` stops only the model-driven phase; `dream.enabled: false` stops the whole
+chain including cold-pool archiving and index refresh. `dream.semantic.enabled` from earlier releases
+is no longer read: it only produces one deprecation warning, and the phase behaves according to
+`semantic.mode` (default `extraction`).
 
 A run that is already in progress is skipped (a database-level lock plus an in-memory flag), so a
 scheduled run, an idle run and a manual click cannot overlap.
@@ -283,7 +329,8 @@ These dotted paths can be persisted from **Settings → Memory** and apply after
 - `injection.enabled`, `injection.l1MaxItems`, `injection.l1MaxTokens`
 - `retrieval.topK`, `retrieval.candidateLimit`, `retrieval.decayHalfLifeDays`
 - `project.enabled`, `project.refreshMinutes`
-- `dream.enabled`, `dream.idleMinutes`, `dream.dailyAt`
+- `dream.enabled`, `dream.idleMinutes`, `dream.dailyAt`, `dream.semantic.mode`,
+  `dream.llmMaxCalls`, `dream.llmMaxTokens`
 - `embedding.enabled`, `embedding.protocol`, `embedding.baseURL`, `embedding.model`,
   `embedding.dimensions`, `embedding.timeoutMs`, `embedding.apiKeyRef`
 - `rerank.enabled`, `rerank.protocol`, `rerank.baseURL`, `rerank.model`, `rerank.topN`,

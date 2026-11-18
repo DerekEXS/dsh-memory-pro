@@ -5,6 +5,81 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.3.0 — 2026-11-18
+
+### Breaking changes
+
+- `memory_save` no longer accepts `role: 'core'`. The enum is `project`, `thread` and `broad`; a
+  core memory is created only by an explicit pin — `memory_pin` on an existing memory, or the new
+  `memory_save({ pin: true })`. Callers and custom prompts that pass `role: 'core'` now fail
+  validation, and no write can declare itself constitution-level content any more.
+- `dream.semantic.enabled` is replaced by `dream.semantic.mode` (`extraction` | `session` | `off`,
+  default `extraction`). The old key is not read: the plugin logs one deprecation warning and the
+  phase falls back to the `extraction` route, so a configuration that relies on the old key silently
+  changes behavior until it is migrated.
+- Role layering is no longer decided at write time. `core` requires a pin, and every other role
+  follows real use: a keyed `broad` memory with repeated hits inside `tiers.promoteWindowDays`
+  becomes `project`, an unused `project` memory becomes `broad`, and a decaying or expired core pin
+  demotes to `project`/`broad` — dream phase A0 applies these decisions.
+
+### Added
+
+- Schema v9 adds `pin_mode` (`permanent` | `decaying`, `NULL` when unpinned) and `core_until` (epoch
+  milliseconds) to memories. The migration only adds columns, backfills `pin_mode='decaying'` on
+  rows that are already pinned and repairs a pinned row whose role is not `core`; it never rewrites
+  an existing `core` row or an index row.
+- Pin lifetime: `memory_pin({ id, mode, untilDays })` selects `permanent` (never demotes) or
+  `decaying` (the default; demoted after `dream.coreDecayDays` without real use), with an optional
+  `untilDays` expiry that overrides the inactivity rule. `memory_save({ pin: true })` stores and
+  pins in one transaction for `global`/`user` scopes. The memories and tier board pages let the user
+  pick the lifetime and show the stored pin mode.
+- Dream run stats record `semantic.mergeCandidates`: the number of pairs whose cosine similarity is
+  in `[0.85, mergeThreshold)` and would merge under a lower threshold. It is visibility only — the
+  default `0.9` threshold is unchanged and the counter never merges anything.
+- `extraction.triggerWords`: literal phrases (`记住`, `remember`, `覚えて`, `기억해`, …) matched in the
+  user turns of a finished turn force its candidates to be kept even when the extractor says
+  `keep: false`, with an importance floor of `0.7` and a `triggerWord` audit flag.
+- `dream.coldAfterDays`, `dream.coreDecayDays` and `dream.roleDecayDays` expose the inactivity clocks
+  used by the behavior-driven lifecycle.
+- Settings → Memory edits the three model routes: embedding (protocol, endpoint, model, dimensions,
+  timeout, credential reference), rerank (protocol, endpoint, model, topN, timeout, blend weight,
+  credential reference) and extraction (provider, model, temperature, input budget, debounce and
+  candidate caps). A per-provider "Save API key" row writes the key to the DSH credential store and
+  never echoes it back; the plugin configuration only stores the reference name.
+
+### Changed
+
+- Extraction now asks the model for a binary `keep` decision per candidate. `keep: false` is dropped
+  before embedding and dedupe; a missing `keep` is treated as `true` for older model output. Because
+  `keep` is the primary noise filter, `extraction.admission.minImportance` and
+  `extraction.admission.minConfidence` now default to `0` (both remain configurable).
+- Newly extracted memories are attributed by working directory: a turn with a normalizable `cwd`
+  writes a `project` memory whether or not it ran in a subagent, instead of using delegation as the
+  scope signal.
+- `dream.llmMaxCalls` and `dream.llmMaxTokens` accept `0` as unlimited. Previously `0` reached the
+  budget check as "stop at once"; "run no model calls" is now expressed by `semantic.mode: 'off'`.
+- Development toolchain tracks DSH `0.2.2-rc.3` (was `0.2.1-rc.5`) so the plugin compiles against the
+  release that actually runs it; the peer ranges stay broad and already accepted `rc.3`.
+- The manifest test no longer pins an exact DSH version, so a host upgrade does not fail the suite for
+  a version string that is still inside the peer range.
+
+### Fixed
+
+- `last_used_at` finally has a writer. A real use through the retrieval tools or a manual path stamps
+  it (`memory_hits.kind IN ('tool','manual')`), while `inject` hits still only move
+  `last_injected_at`. Cold archiving and the lifecycle read the same clock, so a memory found every
+  day is no longer archived as "90 days unused".
+- The pin chain is repaired end to end. Pinning writes `role='core'`, `pool='active'`,
+  `status='active'`, clears `cold_since` and keeps `tier=1`, so a pinned cold or archived memory
+  really becomes visible; unpinning restores `project` for keyed rows and `broad` otherwise; pins on
+  project-scoped, `project_index` and `thread_digest` rows are refused instead of quietly writing
+  nothing, and `project_index` rows cannot be unpinned.
+- The memory browser renders again: pages receive a plain Remote view instead of `ctx.remote`, so
+  the Cordis guard no longer rejects `remote.memory` — the namespace this plugin mounts itself and
+  therefore cannot declare in its static `inject` list.
+- The memory tab bar clears its active underline: every tab declares an explicit bottom border
+  color and only the selected tab overrides it.
+
 ## 0.2.1 — 2026-11-17
 
 ### Fixed
@@ -46,32 +121,6 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 - The Tier board is a read-only legacy view for the migration release and explains the pool/role
   mapping; promote/demote/pin actions are hidden.
-
-## Unreleased
-
-### Changed
-
-- Development toolchain tracks DSH `0.2.2-rc.3` (was `0.2.1-rc.5`) so the plugin compiles against the
-  release that actually runs it; the peer ranges stay broad and already accepted `rc.3`.
-
-### Fixed
-
-- The manifest test no longer pins an exact DSH version, so a host upgrade does not fail the suite for
-  a version string that is still inside the peer range.
-
-- The memory browser renders again: pages receive a plain Remote view instead of `ctx.remote`, so
-  the Cordis guard no longer rejects `remote.memory` — the namespace this plugin mounts itself and
-  therefore cannot declare in its static `inject` list.
-- The memory tab bar clears its active underline: every tab declares an explicit bottom border
-  color and only the selected tab overrides it.
-
-### Added
-
-- Settings → Memory edits the three model routes: embedding (protocol, endpoint, model, dimensions,
-  timeout, credential reference), rerank (protocol, endpoint, model, topN, timeout, blend weight,
-  credential reference) and extraction (provider, model, temperature, input budget, debounce and
-  candidate caps). A per-provider "Save API key" row writes the key to the DSH credential store and
-  never echoes it back; the plugin configuration only stores the reference name.
 
 ## 0.1.0 — 2026-11-05
 
