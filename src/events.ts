@@ -464,11 +464,16 @@ export function createTurnCollector(deps: TurnCollectorDeps): {
       const text = buildExtractionUserText({ turns, maxChars }).trim()
       if (text === '') return
 
-      // Case-insensitive substring match on the assembled turn text: an explicit
-      // "remember this" outranks the extractor's noise verdict for the whole turn.
-      const lowerText = text.toLowerCase()
+      // Only the user's own words may force a write: an assistant's "已记住" or
+      // a sentence starting with "Note that" is not an explicit instruction to
+      // remember. The extraction text itself still carries every role.
+      const userText = turns
+        .filter((turn) => turn.role === 'user')
+        .map((turn) => turn.text)
+        .join('\n')
+        .toLowerCase()
       const forceKeep = (deps.triggerWords ?? []).some(
-        (word) => word !== '' && lowerText.includes(word.toLowerCase()),
+        (word) => word.trim() !== '' && userText.includes(word.toLowerCase()),
       )
 
       const header = session?.header

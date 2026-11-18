@@ -127,6 +127,23 @@ test('queue merges repeated pushes of one session into one flush', () => {
   assert.equal(queue.size(), 0)
 })
 
+test('a debounce merge keeps the trigger-word bypass of a later turn', () => {
+  const { queue, scheduler, flushes } = setupQueue()
+
+  queue.push({ sessionId: 's1', text: 'first', messageIds: ['m1'] })
+  queue.push({ sessionId: 's1', text: 'second', messageIds: ['m2'], forceKeep: true })
+
+  scheduler.runAll()
+
+  assert.equal(flushes.length, 1)
+  assert.equal(flushes[0].text, 'first\n\nsecond')
+  assert.equal(
+    flushes[0].forceKeep,
+    true,
+    'forceKeep survives both payload detachment and the debounce merge',
+  )
+})
+
 test('queue flushes each session separately', () => {
   const { queue, scheduler, flushes } = setupQueue()
 

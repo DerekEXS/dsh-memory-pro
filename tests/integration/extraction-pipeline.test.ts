@@ -1245,7 +1245,7 @@ test('a trigger word forces a keep:false candidate and marks the audit', async (
         sessionId: 'session-1',
         messages: [
           message('m1', 'user', '请记住：部署密钥在 vault 里。'),
-          message('m2', 'assistant', '好的，已记住。'),
+          message('m2', 'assistant', '好的。'),
         ],
       }),
     )
@@ -1256,6 +1256,56 @@ test('a trigger word forces a keep:false candidate and marks the audit', async (
     assert.equal(row?.importance, 0.7, 'a forced candidate is raised to 0.7')
     const audit = queryAll(dataDir, 'SELECT detail FROM audit_log')[0]
     assert.equal(JSON.parse(String(audit?.detail)).triggerWord, true)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('an assistant reply alone does not trigger the force-keep bypass', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        keep: false,
+        kind: 'fact',
+        l0: 'The deploy key lives in the vault',
+        l1: 'Only the assistant said this.',
+        importance: 0.9,
+        confidence: 0.9,
+        tags: [],
+      },
+      {
+        keep: true,
+        kind: 'fact',
+        l0: 'A control candidate that is really kept',
+        l1: 'A normal candidate used to observe the batch.',
+        importance: 0.2,
+        confidence: 0.9,
+        tags: [],
+      },
+    ]),
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', '把部署密钥放到 vault 里。'),
+          message('m2', 'assistant', '已记住，部署密钥在 vault 里。'),
+        ],
+      }),
+    )
+
+    await waitFor(() => memoryCount(dataDir) >= 1, 'the batch is written')
+
+    const rows = queryAll(dataDir, 'SELECT l0, importance FROM memories')
+    assert.equal(rows.length, 1, 'the keep:false candidate stays dropped')
+    assert.equal(rows[0]?.l0, 'A control candidate that is really kept')
+    assert.equal(rows[0]?.importance, 0.2, 'the assistant reply must not raise importance')
+    const audit = queryAll(dataDir, 'SELECT detail FROM audit_log')[0]
+    assert.equal(JSON.parse(String(audit?.detail)).triggerWord, undefined)
   } finally {
     harness.dispose()
   }
