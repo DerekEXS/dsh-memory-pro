@@ -261,6 +261,7 @@ function summarizedReply(request: FakeGenerateRequest): string {
 function makeSemanticStats(overrides: Partial<SemanticStats> = {}): SemanticStats {
   return {
     merges: 0,
+    mergeCandidates: 0,
     superseded: 0,
     summarized: 0,
     llmCalls: 0,
@@ -1490,5 +1491,37 @@ test('the semantic phase keeps the dream lock heartbeat alive', async () => {
     await run
     assert.equal(existsSync(lockPath), false)
     assert.equal(clock.pending, 0, 'the heartbeat timer is stopped when the run ends')
+  })
+})
+
+test('pairs between the reporting floor and the merge threshold are counted but not merged', async () => {
+  await withDb(async (db) => {
+    // Two memories at cosine ≈0.87: above the 0.85 reporting floor and below the
+    // 0.9 merge threshold. The default `makeDeps` generator throws, so a pair
+    // below the threshold must never reach the model.
+    const a = seed(
+      db,
+      {
+        l0: 'AgentWire v1.5.5 整改完成',
+        l1: 'AgentWire v1.5.5 整改完成，回归通过。',
+        vector: [1, 0],
+      },
+      NOW - HOUR,
+    )
+    const b = seed(
+      db,
+      {
+        l0: 'AgentWire v1.5.6 整改完成',
+        l1: 'AgentWire v1.5.6 整改完成，回归通过。',
+        vector: [0.87, 0.492],
+      },
+      NOW,
+    )
+
+    const stats = await runSemantic(makeDeps(db), { ...SEMANTIC, mergeThreshold: 0.9 })
+
+    assert.equal(stats.merges, 0, '阈值以上没有对，不应合并')
+    assert.equal(stats.mergeCandidates, 1, '0.85-0.9 之间的对必须被计数')
+    assert.ok(memoryOf(db, a) && memoryOf(db, b), '两条记忆都保留')
   })
 })

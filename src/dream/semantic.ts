@@ -127,6 +127,16 @@ export interface SemanticDeps {
 export interface SemanticStats {
   /** Pairs merged into an existing memory. */
   merges: number
+  /**
+   * Near-duplicate pairs whose cosine similarity is at or above
+   * {@link MERGE_REPORT_FLOOR} but below the configured merge threshold.
+   *
+   * They are counted, never merged: the number shows what a lower threshold
+   * would have reached without changing it. Optional because typed
+   * `SemanticStats` literals written by hand (tests, fakes) predate the field;
+   * `runSemantic` always sets it.
+   */
+  mergeCandidates?: number
   /** Old memories archived by a supersede decision. */
   superseded: number
   /** Memories whose overview was rewritten. */
@@ -161,6 +171,15 @@ const DEFAULT_MAX_MERGES = 10
 
 /** Default similarity threshold, matching the configuration default. */
 const DEFAULT_MERGE_THRESHOLD = 0.9
+
+/**
+ * Similarity at or above which a pair is reported as a merge candidate.
+ *
+ * Fixed rather than configurable: the point of the counter is a number that
+ * means the same thing across runs and configurations, and it never merges
+ * anything by itself.
+ */
+const MERGE_REPORT_FLOOR = 0.85
 
 /** Default model-call cap, matching `dream.llmMaxCalls`. */
 const DEFAULT_MAX_LLM_CALLS = 20
@@ -547,6 +566,38 @@ function cosineSimilarity(left: StoredVector, right: StoredVector): number {
   return Math.min(1, Math.max(-1, score))
 }
 
+/**
+ * Count the near-duplicate pairs the merge threshold leaves behind.
+ *
+ * Same groups and strictly-older pairing rule as the merge scan, and both rows
+ * must carry a usable stored vector; only the verdict differs: a score in
+ * `[MERGE_REPORT_FLOOR, mergeThreshold)` is counted instead of offered to the
+ * model. Read-only, so it is reported even when the merge budget is exhausted.
+ *
+ * @param memories Active memories as the merge scan loaded them.
+ * @param mergeThreshold Configured similarity at or above which a pair merges.
+ * @returns How many pairs a lower threshold would have reached.
+ */
+function countMergeCandidates(
+  memories: readonly IndexedMemory[],
+  mergeThreshold: number,
+): number {
+  let count = 0
+  for (const group of groupMemories(memories)) {
+    for (let index = 0; index < group.length; index += 1) {
+      const candidateVector = group[index].vector
+      if (candidateVector === null) continue
+      for (let other = index + 1; other < group.length; other += 1) {
+        const targetVector = group[other].vector
+        if (targetVector === null) continue
+        const score = cosineSimilarity(candidateVector, targetVector)
+        if (score >= MERGE_REPORT_FLOOR && score < mergeThreshold) count += 1
+      }
+    }
+  }
+  return count
+}
+
 /** Whether every entry of a vector list is a usable, non-empty vector. */
 function isVectorList(value: unknown, expected: number): value is number[][] {
   if (!Array.isArray(value) || value.length !== expected) return false
@@ -771,6 +822,7 @@ export async function runSemantic(
 ): Promise<SemanticStats> {
   const stats: SemanticStats = {
     merges: 0,
+    mergeCandidates: 0,
     superseded: 0,
     summarized: 0,
     llmCalls: 0,
@@ -1134,6 +1186,9 @@ export async function runSemantic(
       )
     }
     const memories = loaded.memories
+    // Counted from the same snapshot as the merge scan, before any write of this
+    // run: the pairs this threshold leaves behind are what a lower one would reach.
+    stats.mergeCandidates = countMergeCandidates(memories, resolved.mergeThreshold)
     if (memories.length === 0) return
     if (!memories.some((memory) => memory.vector !== null)) {
       warn('semantic merge skipped: no active memory has a usable embedding')
