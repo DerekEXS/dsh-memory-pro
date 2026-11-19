@@ -946,6 +946,11 @@ test('client halves parse, locale copy is complete and the manifest exports the 
     dreamSource.includes('semantic.mergeCandidates'),
     'the dream page renders the merge-candidate report',
   )
+  assert.ok(
+    dreamSource.includes('semantic.route'),
+    'the dream page renders the semantic model route',
+  )
+  assert.ok(dreamSource.includes("t('dreamStatRoute')"), 'the route label is localized')
   const entrySource = readFileSync(join(root, 'client', 'index.js'), 'utf8')
   for (const marker of ['Tabs', 'TiersPage', 'VaultPage', 'DreamPage', 'tierBoard', 'vaultUnlock', 'dreamHistory', 'health', 'remote.credentials', 'remoteNamespace']) {
     assert.ok(entrySource.includes(marker), `client/index.js wires ${marker}`)
@@ -2565,6 +2570,61 @@ test('dreamHistory projects the merge-candidate report and defaults old runs to 
     const history = await fixture.remote.dreamHistory({ limit: 10 })
     assert.equal(history.items[0]!.stats!.semantic!.mergeCandidates, 0, 'a run without the field reports 0')
     assert.equal(history.items[1]!.stats!.semantic!.mergeCandidates, 7, 'the merge report reaches the view')
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('dreamHistory projects the semantic model route only when the run stored one', async () => {
+  const fixture = makeFixture()
+  try {
+    const base = {
+      ranAt: 1000,
+      tierChanges: 0,
+      roleChanges: 0,
+      forgotten: 0,
+      hitsPruned: 0,
+      vacuumed: false,
+      warnings: [],
+      semantic: {
+        merges: 0,
+        superseded: 0,
+        summarized: 0,
+        llmCalls: 2,
+        projectIndexed: 0,
+        aborted: false,
+        truncated: false,
+        warnings: [],
+        errors: [],
+        warningsTruncated: 0,
+      },
+    }
+    // A v0.3.0 run already stores the resolved route; a run written before that
+    // field existed must not be given a made-up one, and a half-written route
+    // (empty model) is not a route either.
+    fixture.db
+      .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger, stats) VALUES (?, ?, ?, ?)')
+      .run(1000, 1100, 'manual', JSON.stringify({
+        ...base,
+        semantic: { ...base.semantic, route: { provider: 'deepseek', model: 'deepseek-flash' } },
+      }))
+    fixture.db
+      .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger, stats) VALUES (?, ?, ?, ?)')
+      .run(2000, 2100, 'daily', JSON.stringify(base))
+    fixture.db
+      .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger, stats) VALUES (?, ?, ?, ?)')
+      .run(3000, 3100, 'idle', JSON.stringify({
+        ...base,
+        semantic: { ...base.semantic, route: { provider: 'deepseek', model: '' } },
+      }))
+
+    const history = await fixture.remote.dreamHistory({ limit: 10 })
+    assert.equal(Object.hasOwn(history.items[0]!.stats!.semantic!, 'route'), false, 'a half-written route is not projected')
+    assert.equal(Object.hasOwn(history.items[1]!.stats!.semantic!, 'route'), false, 'a run stored before the route existed must not project one')
+    assert.deepEqual(history.items[2]!.stats!.semantic!.route, {
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+    })
   } finally {
     fixture.db.close()
   }

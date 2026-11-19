@@ -381,6 +381,7 @@
     "dreamStatNotVacuumed": "No vacuum",
     "dreamStatSemantic": "Semantic merges/superseded/summarized",
     "dreamStatMergeCandidates": "Merge candidates",
+    "dreamStatRoute": "Route",
     "milliseconds": "ms",
     "noDreamRuns": "No dream runs recorded yet."
   }

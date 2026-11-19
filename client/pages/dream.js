@@ -121,6 +121,19 @@ function statsText(t, stats) {
     // Task 7's report: pairs a lower threshold would have merged. It is counted
     // even when nothing is merged, so it belongs next to the merge counts.
     parts.push(`${t('dreamStatMergeCandidates')}: ${formatCount(stats.semantic.mergeCandidates)}`)
+    // The stored route is optional history: a run from before it existed simply
+    // has no line, never a made-up provider/model.
+    const route = stats.semantic.route
+    if (
+      route !== null &&
+      typeof route === 'object' &&
+      typeof route.provider === 'string' &&
+      route.provider !== '' &&
+      typeof route.model === 'string' &&
+      route.model !== ''
+    ) {
+      parts.push(`${t('dreamStatRoute')}: ${route.provider}/${route.model}`)
+    }
   }
   return parts.join(' · ')
 }

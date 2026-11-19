@@ -3631,6 +3631,19 @@ window.__ModuleLoader__.load({
             // Task 7's report: pairs a lower threshold would have merged. It is counted
             // even when nothing is merged, so it belongs next to the merge counts.
             parts.push(`${t('dreamStatMergeCandidates')}: ${formatCount(stats.semantic.mergeCandidates)}`)
+            // The stored route is optional history: a run from before it existed simply
+            // has no line, never a made-up provider/model.
+            const route = stats.semantic.route
+            if (
+              route !== null &&
+              typeof route === 'object' &&
+              typeof route.provider === 'string' &&
+              route.provider !== '' &&
+              typeof route.model === 'string' &&
+              route.model !== ''
+            ) {
+              parts.push(`${t('dreamStatRoute')}: ${route.provider}/${route.model}`)
+            }
           }
           return parts.join(' · ')
         }
@@ -4286,6 +4299,7 @@ window.__ModuleLoader__.load({
         "dreamStatNotVacuumed": "No vacuum",
         "dreamStatSemantic": "Semantic merges/superseded/summarized",
         "dreamStatMergeCandidates": "Merge candidates",
+        "dreamStatRoute": "Route",
         "milliseconds": "ms",
         "noDreamRuns": "No dream runs recorded yet."
       },
@@ -4667,6 +4681,7 @@ window.__ModuleLoader__.load({
         "dreamStatNotVacuumed": "未 VACUUM",
         "dreamStatSemantic": "语义 合并/取代/摘要",
         "dreamStatMergeCandidates": "合并候选",
+        "dreamStatRoute": "模型路由",
         "milliseconds": "毫秒",
         "noDreamRuns": "暂无梦境运行记录。"
       },

@@ -381,6 +381,7 @@
     "dreamStatNotVacuumed": "未 VACUUM",
     "dreamStatSemantic": "语义 合并/取代/摘要",
     "dreamStatMergeCandidates": "合并候选",
+    "dreamStatRoute": "模型路由",
     "milliseconds": "毫秒",
     "noDreamRuns": "暂无梦境运行记录。"
   }

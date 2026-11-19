@@ -261,6 +261,8 @@ export interface DreamRunStatsView {
     truncated: boolean
     warnings: string[]
     errors: string[]
+    /** Provider/model route the semantic phase used, when the run stored one. */
+    route?: { provider: string; model: string }
   }
 }
 
@@ -3156,7 +3158,7 @@ function dreamStatsViewOf(value: unknown): DreamRunStatsView | null {  const rec
     !Array.isArray(semanticValue)
   ) {
     const semantic = semanticValue as Record<string, unknown>
-    view.semantic = {
+    const semanticView: NonNullable<DreamRunStatsView['semantic']> = {
       merges: finiteNumber(semantic.merges, 0),
       // Runs stored before this field existed project as 0 rather than failing.
       mergeCandidates: finiteNumber(semantic.mergeCandidates, 0),
@@ -3169,6 +3171,21 @@ function dreamStatsViewOf(value: unknown): DreamRunStatsView | null {  const rec
       warnings: runTextList(semantic.warnings),
       errors: runTextList(semantic.errors),
     }
+    // The route is optional history: a run stored before it existed (or one
+    // whose route never resolved) must not project a made-up provider/model.
+    const route = semantic.route
+    if (route !== null && typeof route === 'object' && !Array.isArray(route)) {
+      const parts = route as Record<string, unknown>
+      if (
+        typeof parts.provider === 'string' &&
+        parts.provider !== '' &&
+        typeof parts.model === 'string' &&
+        parts.model !== ''
+      ) {
+        semanticView.route = { provider: parts.provider, model: parts.model }
+      }
+    }
+    view.semantic = semanticView
   }
   return view
 }
