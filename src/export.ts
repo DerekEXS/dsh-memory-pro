@@ -38,9 +38,11 @@ import type { DatabaseSync, SQLOutputValue, StatementSync } from 'node:sqlite'
 import { ftsDriftDetected, rebuildFts } from './store/fts.ts'
 import {
   MEMORY_KINDS,
+  MEMORY_ROLES,
   MEMORY_SCOPES,
   buildSearchText,
   type MemoryKind,
+  type MemoryRole,
   type MemoryScope,
 } from './store/memories.ts'
 import { listVaultEntries } from './store/vault.ts'
@@ -176,6 +178,12 @@ export interface ExportMemory {
   category: string | null
   projectKey: string | null
   pinned: boolean
+  /** Retrieval role; `null` when a legacy document predates the field. */
+  role: MemoryRole | null
+  /** Pin lifetime; `null` when the row carries no pin mode. */
+  pinMode: 'permanent' | 'decaying' | null
+  /** Explicit pin expiry in epoch milliseconds; `null` when there is none. */
+  coreUntil: number | null
   promoteScore: number
   hitCount: number
   provenance: unknown
@@ -337,6 +345,13 @@ function asNullableNumber(value: SQLOutputValue): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
+/** Read a stored retrieval role; a hand-edited value falls back to `broad`. */
+function roleFromRow(value: SQLOutputValue): MemoryRole {
+  return typeof value === 'string' && (MEMORY_ROLES as readonly string[]).includes(value)
+    ? (value as MemoryRole)
+    : 'broad'
+}
+
 /** Decode a JSON column, tolerating a hand-edited value. */
 function jsonOf(value: SQLOutputValue, fallback: unknown): unknown {
   if (typeof value !== 'string' || value.trim() === '') return fallback
@@ -477,6 +492,30 @@ function memoryScopeOf(value: unknown): MemoryScope {
   return value as MemoryScope
 }
 
+/** Normalize a retrieval role, tolerating only the documented set. */
+function memoryRoleOf(value: unknown): MemoryRole {
+  if (typeof value !== 'string' || !(MEMORY_ROLES as readonly string[]).includes(value)) {
+    throw invalid(`"role" must be one of ${MEMORY_ROLES.join(', ')}`)
+  }
+  return value as MemoryRole
+}
+
+/** Normalize a pin lifetime; `null` is a valid value meaning no pin mode. */
+function pinModeOf(value: unknown): 'permanent' | 'decaying' | null {
+  if (value === null) return null
+  if (value === 'permanent' || value === 'decaying') return value
+  throw invalid('"pinMode" must be "permanent", "decaying" or null')
+}
+
+/** Require an optional finite integer expiry in epoch milliseconds. */
+function coreUntilOf(value: unknown): number | null {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)) {
+    throw invalid('"coreUntil" must be a finite integer or null')
+  }
+  return value
+}
+
 /** Normalize one imported memory; fills defaults and clamps numeric ranges. */
 function memoryOf(value: unknown, at: number, notes: ValidationNotes | null): ExportMemory {
   if (!isRecord(value)) throw invalid('every "memories" entry must be an object')
@@ -502,6 +541,11 @@ function memoryOf(value: unknown, at: number, notes: ValidationNotes | null): Ex
   }
   const pinned = value.pinned ?? false
   if (typeof pinned !== 'boolean') throw invalid('"pinned" must be a boolean')
+  // A document written before these fields existed omits them; absence is not
+  // an error, it means the import has to derive or default the pin state.
+  const role = value.role === undefined ? null : memoryRoleOf(value.role)
+  const pinMode = value.pinMode === undefined ? null : pinModeOf(value.pinMode)
+  const coreUntil = coreUntilOf(value.coreUntil)
   return {
     id,
     scope,
@@ -517,6 +561,9 @@ function memoryOf(value: unknown, at: number, notes: ValidationNotes | null): Ex
     category: optionalText(value.category, 'category', MAX_ID_CHARS, true),
     projectKey,
     pinned,
+    role,
+    pinMode,
+    coreUntil,
     promoteScore: numberField(value.promoteScore, 'promoteScore', { fallback: 0 }),
     hitCount: integerField(value.hitCount, 'hitCount', 0),
     provenance: provenanceOf(value.provenance, notes),
@@ -723,7 +770,7 @@ function validationWarnings(notes: ValidationNotes): string[] {
 
 /** SQL column list of one exported memory, in document field order. */
 const MEMORY_COLUMNS = `id, scope, kind, tier, status, l0, l1, l2, tags, importance, confidence,
-  category, project_key, pinned, promote_score, hit_count, provenance,
+  category, project_key, pinned, role, pin_mode, core_until, promote_score, hit_count, provenance,
   created_at, updated_at, last_hit_at, last_injected_at, summarized_at`
 
 /** Decode one memory row (without its vector) into the document shape. */
@@ -743,6 +790,9 @@ function memoryFromRow(row: Record<string, SQLOutputValue>): ExportMemory {
     category: asNullableText(row.category),
     projectKey: asNullableText(row.project_key),
     pinned: asNumber(row.pinned, 0) === 1,
+    role: roleFromRow(row.role),
+    pinMode: row.pin_mode === 'permanent' || row.pin_mode === 'decaying' ? row.pin_mode : null,
+    coreUntil: asNullableNumber(row.core_until),
     promoteScore: asNumber(row.promote_score, 0),
     hitCount: asNumber(row.hit_count, 0),
     provenance: jsonOf(row.provenance, null),
@@ -1412,17 +1462,24 @@ function searchTextOf(memory: ExportMemory): string {
 const INSERT_MEMORY_SQL = `INSERT INTO memories (
        id, scope, kind, project_key, tier, status, l0, l1, l2, category,
        importance, confidence, tags, provenance, search_text, created_at, updated_at,
-       last_hit_at, last_injected_at, hit_count, promote_score, pinned, summarized_at,
-       embedding_signature, vector
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`
+       last_hit_at, last_injected_at, hit_count, promote_score, pinned, role, pin_mode,
+       core_until, summarized_at, embedding_signature, vector
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`
 
-/** `UPDATE` of one existing memory, keeping a still-valid local vector. */
+/**
+ * `UPDATE` of one existing memory, keeping a still-valid local vector.
+ *
+ * `role` is written through `COALESCE`: a legacy document carries no role, and
+ * the pre-v0.3.1 import left the stored role untouched in that case. A document
+ * that names a role still wins.
+ */
 const UPDATE_MEMORY_SQL = `UPDATE memories
         SET scope = ?, kind = ?, project_key = ?, tier = ?, status = ?,
             l0 = ?, l1 = ?, l2 = ?, category = ?, importance = ?, confidence = ?,
             tags = ?, provenance = ?, search_text = ?, created_at = ?, updated_at = ?,
             last_hit_at = ?, last_injected_at = ?, hit_count = ?, promote_score = ?,
-            pinned = ?, summarized_at = ?
+            pinned = ?, pin_mode = ?, core_until = ?, role = COALESCE(?, role),
+            summarized_at = ?
       WHERE id = ?`
 
 /** `UPDATE` variant that also drops a vector computed from other text. */
@@ -1431,8 +1488,57 @@ const UPDATE_MEMORY_CLEAR_VECTOR_SQL = UPDATE_MEMORY_SQL.replace(
   ', embedding_signature = NULL, vector = NULL\n      WHERE id = ?',
 )
 
+/** Pin state an import resolves for one memory before writing it. */
+interface ImportPinState {
+  /** Role to store; `null` keeps the stored role of an updated row. */
+  role: MemoryRole | null
+  pinMode: 'permanent' | 'decaying' | null
+  coreUntil: number | null
+}
+
+/**
+ * Role a document without the `role` field implies.
+ *
+ * Document format 1 predates the v0.2 roles, so a legacy import has to derive
+ * one. The rule is the store's own creation rule (`saveMemory` in
+ * `store/memories.ts`): thread digests are `thread`, project index rows are
+ * `broad` (they must not take a budget slot), project scope is `project` and
+ * everything else is `broad`.
+ */
+function derivedRoleOf(memory: ExportMemory): MemoryRole {
+  if (memory.kind === 'thread_digest') return 'thread'
+  if (memory.kind === 'project_index') return 'broad'
+  return memory.scope === 'project' ? 'project' : 'broad'
+}
+
+/**
+ * Resolve the pin state a document row lands with.
+ *
+ * A legacy row carries only `pinned`: a pin without a lifetime is `decaying`,
+ * the same default the v9 migration applies. A row that claims `core` without
+ * being backed by a pin (or by a pin mode) is repaired to `broad` and reported,
+ * because a core row the lifecycle cannot demote would contradict itself.
+ */
+function importPinState(memory: ExportMemory, warnings: string[]): ImportPinState {
+  let role = memory.role
+  if (role === 'core' && (!memory.pinned || memory.pinMode === null)) {
+    role = 'broad'
+    warnings.push(`memory ${memory.id}: core without a pin imported as broad`)
+  }
+  return {
+    role,
+    pinMode: memory.pinMode ?? (memory.pinned ? 'decaying' : null),
+    coreUntil: memory.coreUntil,
+  }
+}
+
 /** Bind parameters of one import insert. */
-function insertMemory(statement: StatementSync, memory: ExportMemory, searchText: string): void {
+function insertMemory(
+  statement: StatementSync,
+  memory: ExportMemory,
+  pin: ImportPinState,
+  searchText: string,
+): void {
   statement.run(
     memory.id,
     memory.scope,
@@ -1458,6 +1564,9 @@ function insertMemory(statement: StatementSync, memory: ExportMemory, searchText
     memory.hitCount,
     memory.promoteScore,
     memory.pinned ? 1 : 0,
+    pin.role ?? derivedRoleOf(memory),
+    pin.pinMode,
+    pin.coreUntil,
     memory.summarizedAt,
   )
 }
@@ -1487,6 +1596,7 @@ function existingMemoryOf(statement: StatementSync, id: string): ExistingMemory 
 function updateMemory(
   statement: StatementSync,
   memory: ExportMemory,
+  pin: ImportPinState,
   searchText: string,
   existing: ExistingMemory,
 ): void {
@@ -1515,6 +1625,9 @@ function updateMemory(
     memory.hitCount,
     memory.promoteScore,
     memory.pinned ? 1 : 0,
+    pin.pinMode,
+    pin.coreUntil,
+    pin.role,
     memory.summarizedAt,
     memory.id,
   )
@@ -1541,6 +1654,9 @@ function sameContent(memory: ExportMemory, existing: ExportMemory): boolean {
       category: value.category,
       projectKey: value.projectKey,
       pinned: value.pinned,
+      role: value.role,
+      pinMode: value.pinMode,
+      coreUntil: value.coreUntil,
       promoteScore: value.promoteScore,
       hitCount: value.hitCount,
       provenance: value.provenance,
@@ -1637,18 +1753,27 @@ export async function importJson(
     }
     for (const memory of document.memories) {
       const searchText = searchTextOf(memory)
+      const pin = importPinState(memory, warnings)
       const existing = existingMemoryOf(selectMemoryStatement, memory.id)
       if (existing === null) {
-        insertMemory(insertStatement, memory, searchText)
+        insertMemory(insertStatement, memory, pin, searchText)
         imported += 1
         continue
       }
-      if (sameContent(memory, existing.memory) && existing.memory.updatedAt >= memory.updatedAt) {
+      // A legacy row has no role of its own; comparing it against the stored
+      // role keeps a repeated import of the same document a no-op.
+      const comparable: ExportMemory = {
+        ...memory,
+        role: pin.role ?? existing.memory.role,
+        pinMode: pin.pinMode,
+        coreUntil: pin.coreUntil,
+      }
+      if (sameContent(comparable, existing.memory) && existing.memory.updatedAt >= memory.updatedAt) {
         skipped += 1
         continue
       }
       const statement = searchText === existing.searchText ? keepVectorStatement : clearVectorStatement
-      updateMemory(statement, memory, searchText, existing)
+      updateMemory(statement, memory, pin, searchText, existing)
       updated += 1
     }
 

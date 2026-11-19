@@ -45,6 +45,7 @@ import { searchFts } from '../../src/store/fts.ts'
 import { recordHit } from '../../src/store/hits.ts'
 import { migrate } from '../../src/store/migrations.ts'
 import { addMemoryLink, getMemory, saveMemory } from '../../src/store/memories.ts'
+import { pinMemory } from '../../src/tiers.ts'
 import { addVaultEntry, countVaultEntries, getVaultEntry, listVaultEntries } from '../../src/store/vault.ts'
 import { fingerprintOf, randomBytes, type SealedBlob } from '../../src/vault/crypto.ts'
 import { openEntry as openSealed, sealEntry } from '../../src/vault/keyguard.ts'
@@ -717,6 +718,193 @@ test('merge updates an existing id from the file, inserts new ids and skips a no
       { imported: again.imported, updated: again.updated, skipped: again.skipped },
       { imported: 0, updated: 0, skipped: 4 },
     )
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Pin fidelity
+// ---------------------------------------------------------------------------
+
+/** One day in epoch milliseconds, for pin expiries. */
+const DAY_MS = 24 * 60 * 60 * 1000
+
+/** Rewrite the `memories` array of an exported document, keeping the rest. */
+function editMemories(
+  text: string,
+  edit: (memories: Array<Record<string, unknown>>) => void,
+): string {
+  const document = JSON.parse(text) as { memories: Array<Record<string, unknown>> }
+  edit(document.memories)
+  return JSON.stringify(document)
+}
+
+test('pins keep their role, lifetime mode and expiry across an export and import round trip', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const permanentId = saveMemory(source, {
+      scope: 'global',
+      kind: 'decision',
+      l0: 'Permanent pin',
+      l1: 'A pin that never decays',
+    })
+    const decayingId = saveMemory(source, {
+      scope: 'global',
+      kind: 'fact',
+      l0: 'Decaying pin',
+      l1: 'A pin that decays when idle',
+    })
+    const pinnedAt = 10_000
+    assert.equal(pinMemory(source, permanentId, pinnedAt, { mode: 'permanent', untilDays: 30 }), true)
+    assert.equal(pinMemory(source, decayingId, pinnedAt), true)
+
+    const exported = await exportJson(source, { now: 20_000 })
+    const document = JSON.parse(exported.text) as ExportDocument
+    const permanent = document.memories.find((memory) => memory.id === permanentId)
+    assert.deepEqual(
+      {
+        role: permanent?.role,
+        pinMode: permanent?.pinMode,
+        coreUntil: permanent?.coreUntil,
+        pinned: permanent?.pinned,
+      },
+      { role: 'core', pinMode: 'permanent', coreUntil: pinnedAt + 30 * DAY_MS, pinned: true },
+    )
+    const decaying = document.memories.find((memory) => memory.id === decayingId)
+    assert.deepEqual(
+      {
+        role: decaying?.role,
+        pinMode: decaying?.pinMode,
+        coreUntil: decaying?.coreUntil,
+        pinned: decaying?.pinned,
+      },
+      { role: 'core', pinMode: 'decaying', coreUntil: null, pinned: true },
+    )
+
+    const imported = await importJson(target, exported.text, { strategy: 'merge', now: 30_000 })
+    assert.equal(imported.imported, 2)
+    assert.deepEqual(imported.warnings, [])
+    assert.deepEqual(
+      {
+        role: getMemory(target, permanentId)?.role,
+        pinMode: getMemory(target, permanentId)?.pinMode,
+        coreUntil: getMemory(target, permanentId)?.coreUntil,
+        pinned: getMemory(target, permanentId)?.pinned,
+      },
+      { role: 'core', pinMode: 'permanent', coreUntil: pinnedAt + 30 * DAY_MS, pinned: true },
+    )
+    assert.deepEqual(
+      {
+        role: getMemory(target, decayingId)?.role,
+        pinMode: getMemory(target, decayingId)?.pinMode,
+        coreUntil: getMemory(target, decayingId)?.coreUntil,
+        pinned: getMemory(target, decayingId)?.pinned,
+      },
+      { role: 'core', pinMode: 'decaying', coreUntil: null, pinned: true },
+    )
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('a legacy document without role, pin mode or expiry still imports, and its pin degrades to decaying', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const id = saveMemory(source, {
+      scope: 'global',
+      kind: 'decision',
+      l0: 'Legacy pinned decision',
+      l1: 'Written before the pin columns existed',
+    })
+    assert.equal(pinMemory(source, id, 10_000, { mode: 'permanent', untilDays: 5 }), true)
+
+    const exported = await exportJson(source, { now: 20_000 })
+    const legacy = editMemories(exported.text, (memories) => {
+      for (const memory of memories) {
+        delete memory.role
+        delete memory.pinMode
+        delete memory.coreUntil
+      }
+    })
+    const imported = await importJson(target, legacy, { strategy: 'merge', now: 30_000 })
+    assert.equal(imported.imported, 1)
+    assert.deepEqual(imported.warnings, [], 'a legacy document imports without warnings')
+
+    const row = getMemory(target, id)
+    assert.equal(row?.pinned, true)
+    assert.equal(row?.pinMode, 'decaying', 'a pin without a mode lands as decaying, like the v9 migration')
+    assert.equal(row?.coreUntil, null)
+    // scope/kind derivation of the store: a global fact is broad.
+    assert.equal(row?.role, 'broad')
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('a core document row without a pin is imported as broad and reported', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const id = saveMemory(source, {
+      scope: 'global',
+      kind: 'decision',
+      l0: 'Unpinned core',
+      l1: 'A document row that claims core without a pin',
+    })
+    const exported = await exportJson(source, { now: 1_000 })
+    const document = editMemories(exported.text, (memories) => {
+      assert.equal(memories.length, 1)
+      memories[0].role = 'core'
+      memories[0].pinned = false
+      memories[0].pinMode = null
+      memories[0].coreUntil = 50_000
+    })
+
+    const imported = await importJson(target, document, { strategy: 'merge', now: 2_000 })
+    assert.equal(imported.imported, 1)
+    assert.deepEqual(imported.warnings, [`memory ${id}: core without a pin imported as broad`])
+
+    const row = getMemory(target, id)
+    assert.equal(row?.role, 'broad')
+    assert.equal(row?.pinned, false)
+    assert.equal(row?.pinMode, null)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('an invalid role, pin mode or expiry is rejected as an invalid document', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    saveMemory(source, { scope: 'global', kind: 'fact', l0: 'Guarded row', l1: 'Validated strictly' })
+    const exported = await exportJson(source, { now: 1_000 })
+    const cases: Array<Record<string, unknown>> = [
+      { role: 'admin' },
+      { role: null },
+      { pinMode: 'weekly' },
+      { pinMode: true },
+      { coreUntil: 1.5 },
+      { coreUntil: '2030-01-01' },
+    ]
+    for (const patch of cases) {
+      const document = editMemories(exported.text, (memories) => {
+        Object.assign(memories[0], patch)
+      })
+      await assert.rejects(
+        importJson(target, document, { strategy: 'merge' }),
+        (error: unknown) => error instanceof ExportError && error.code === 'invalid-document',
+        `rejects ${JSON.stringify(patch)}`,
+      )
+    }
+    assert.equal(count(target, 'memories'), 0, 'a rejected document writes nothing')
   } finally {
     source.close()
     target.close()
