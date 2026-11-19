@@ -566,10 +566,21 @@ test('MMR runs over the full candidate set before the threshold and limit', asyn
 
     const result = await pipeline.search({ query: 'zebra alpha', limit: 2 })
 
+    // The duplicate pair can tie exactly after fusion, and their UUID v7 ids do
+    // not follow creation order when both rows land in the same millisecond, so
+    // MMR's id tie-break — not insertion order — owns the order. The threshold
+    // semantics this test guards are about the returned set.
     assert.deepEqual(
-      ids(result.items),
-      [first, second],
+      ids(result.items).slice().sort(),
+      [first, second].sort(),
       'the threshold keeps the relevant duplicate instead of the diverse low scorer',
+    )
+
+    const again = await pipeline.search({ query: 'zebra alpha', limit: 2 })
+    assert.deepEqual(
+      ids(again.items),
+      ids(result.items),
+      'equal candidates rank deterministically: MMR breaks value ties by id ascending',
     )
   } finally {
     db.close()

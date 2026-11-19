@@ -1,6 +1,6 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -774,14 +774,18 @@ test('readProjectRoots normalizes and dedupes a registry written by an older bui
 })
 
 test('the v4 migration makes a legacy raw-cwd project row visible to the injector', async () => {
-  const root = makeProject({ 'a.md': '# A\n' })
+  // A T9-style row: the key is the session cwd exactly as Windows reports it.
+  // Spell the path with a drive letter rather than converting the host's temp
+  // dir: on POSIX a backslashed absolute path is a *relative* name, so resolving
+  // it would prepend the cwd instead of matching the slash spelling.
+  const windowsCwd = `E:\\repo\\${randomUUID()}`
+  const root = windowsCwd.replaceAll('\\', '/')
   const db = makeDb()
   try {
-    // A T9-style row: the key is the session cwd exactly as Windows reports it.
     const legacyId = saveMemory(db, {
       scope: 'project',
       kind: 'decision',
-      projectKey: root.replaceAll('/', '\\'),
+      projectKey: windowsCwd,
       l0: 'Legacy project decision',
       l1: 'The project key predates the shared normalizer.',
     })

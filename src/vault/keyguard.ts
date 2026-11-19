@@ -41,9 +41,11 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
+import type { Stats } from 'node:fs'
 import { join } from 'node:path'
 import { LockBusyError, acquireFileLock } from '../util/lock.ts'
 import type { FileLock } from '../util/lock.ts'
@@ -432,13 +434,42 @@ function parseKeyFile(raw: string): ParsedKeyFile {
   }
 }
 
-/** Read and validate the key file; `undefined` when it does not exist yet. */
+/**
+ * Read and validate the key file; `undefined` when it does not exist yet.
+ *
+ * A key path that exists but is not a regular file — a directory, a device, or
+ * a path whose parent is a regular file — is an unusable vault location, not a
+ * corrupt key file: report `protector-failed`. Only readable content that is not
+ * a valid key file is `corrupt-keyfile`. The distinction has to be made with
+ * `stat` rather than the read error code, because reading a directory reports
+ * `EISDIR` on POSIX, `EPERM` on Windows, and a parent that is a file reports
+ * `ENOTDIR` on POSIX but `ENOENT` on Windows.
+ */
 function readKeyFile(path: string): ParsedKeyFile | undefined {
+  let stats: Stats | undefined
+  try {
+    stats = statSync(path, { throwIfNoEntry: false })
+  } catch {
+    // A key path whose parent is a regular file fails here on POSIX; Windows
+    // reports that state as a missing file and `ensureDataDir` rejects it later.
+    throw new VaultError('protector-failed', 'the vault key file path is unusable')
+  }
+  if (stats === undefined) return undefined
+  if (!stats.isFile()) {
+    throw new VaultError('protector-failed', 'the vault key file path is not a regular file')
+  }
+
   let raw: string
   try {
     raw = readFileSync(path, 'utf8')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    const code = (error as NodeJS.ErrnoException).code
+    // The file can disappear between the stat and the read; that is still the
+    // "not initialized yet" state rather than corruption.
+    if (code === 'ENOENT') return undefined
+    if (code === 'EISDIR' || code === 'ENOTDIR') {
+      throw new VaultError('protector-failed', 'the vault key file path is unusable')
+    }
     throw new VaultError('corrupt-keyfile', 'the vault key file cannot be read')
   }
   return parseKeyFile(raw)

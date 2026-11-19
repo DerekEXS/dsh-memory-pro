@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -916,6 +917,17 @@ test('a key file that cannot be written reports protector-failed', async () => {
     (error: unknown) => error instanceof VaultError && expectCode(error, 'protector-failed'),
   )
   assert.equal(vault.isUnlocked(), false)
+})
+
+test('a key file path that is a directory reports protector-failed', async () => {
+  const dir = makeTempDir()
+  mkdirSync(join(dir, VAULT_KEY_FILE), { recursive: true })
+  const vault = createVault(dir, configOf(), { scrypt: FAST_COST })
+  await assert.rejects(
+    vault.unlock(PASS),
+    (error: unknown) => error instanceof VaultError && expectCode(error, 'protector-failed'),
+  )
+  assert.equal(vault.isUnlocked(), false, 'an unusable key path never unlocks')
 })
 
 test('a missing key file with existing vault data reports not-initialized', async () => {

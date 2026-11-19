@@ -46,7 +46,12 @@ test('normalizeProjectKey is idempotent for absolute project roots', () => {
   assert.equal(key, expected)
   assert.equal(normalizeProjectKey(key), key)
   assert.equal(normalizeProjectKey(`${key}/`), key)
-  assert.equal(normalizeProjectKey(key.replaceAll('/', '\\')), key)
+  if (process.platform === 'win32') {
+    // A leading backslash marks an absolute path only on Windows; on POSIX it
+    // is an ordinary relative name, so `resolve()` would prefix the cwd. The
+    // Windows drive-letter spelling is covered platform-independently below.
+    assert.equal(normalizeProjectKey(key.replaceAll('/', '\\')), key)
+  }
 })
 
 test('normalizeProjectKey lowercases only the drive letter and keeps the rest of the path case', () => {
