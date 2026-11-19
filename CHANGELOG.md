@@ -35,6 +35,10 @@ The project follows [Semantic Versioning](https://semver.org/) and
 - `permanent + untilDays` honours the explicit expiry. Dream phase A0 checks `core_until` before the
   `permanent` flag, so a pin with both is demoted when it expires while a `permanent` pin without
   `untilDays` still never demotes for idleness.
+- The suite and the vault error map are portable across hosts. Tests no longer assume win32 path
+  spelling (`\tmp\x` is a relative name on POSIX) or creation order for equally scored candidates, and
+  a vault key path that exists but is not a plain file now reports `protector-failed` instead of
+  depending on the host's errno (`ENOTDIR` vs `ENOENT`). Linux CI gates the release.
 
 ## 0.3.0 — 2026-11-18
 
