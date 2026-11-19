@@ -2455,8 +2455,8 @@ window.__ModuleLoader__.load({
       return module.exports
     })()
 
-    // client/pages/tiers.js
-    modules["tiers"] = (function () {
+    // client/pages/roles.js
+    modules["roles"] = (function () {
       const module = { exports: {} }
       const localRequire = (specifier) => {
         if (specifier === './shared.js') return modules.shared
@@ -2464,12 +2464,17 @@ window.__ModuleLoader__.load({
       }
       ;(function (module, exports, require) {
         /**
-         * Tier board page: L1/L2/L3 columns, manual promote/demote/pin and dream runs.
+         * Role board page: core/project/broad/thread columns, role counts and pin/unpin.
          *
-         * The page reads `tierBoard` and acts through `promote`/`demote`/`pin`; every
-         * action reloads the board because the Host commits the tier change and its
-         * audit row in one transaction. "Run dream now" calls `dreamRun`, which reports
-         * a busy/disabled schedule in-band (the page does not turn that into an error).
+         * The board reads `roleBoard` (active rows grouped by retrieval role, with the
+         * project index left out) and acts through `pin`: a pin gives the row the core
+         * role until the chosen lifetime ends, an unpin re-derives the role. Every
+         * action reloads the board because the Host commits the pin, its audit row and
+         * the role change in one transaction. The physical tier (L1/L2/L3) is only the
+         * injection budget now, so it is not a column here.
+         *
+         * The bottom section lists the role transitions the A0 lifecycle pass recorded;
+         * a manual tier move from v0.2 is not a role change and never appears.
          *
          * The page is a page module wrapped into the package-local `client.pages.js`
          * chunk by `client/build-pages.mjs`; see `client/pages/shared.js` for the loader
@@ -2495,26 +2500,48 @@ window.__ModuleLoader__.load({
           Section,
         } = require('./shared.js')
 
-        /** Locale key of each tier label. */
-        const TIER_LABEL = { 1: 'tierL1', 2: 'tierL2', 3: 'tierL3' }
+        /** Board columns, in display order. */
+        const ROLE_COLUMNS = ['core', 'project', 'broad', 'thread']
 
-        /** Locale key of each audit-reason label the board can display. */
+        /** Locale key of each role name. */
+        const ROLE_LABEL = {
+          core: 'roleCore',
+          project: 'roleProject',
+          broad: 'roleBroad',
+          thread: 'roleThread',
+        }
+
+        /** Locale key of each lifecycle reason; an unknown reason renders verbatim. */
         const REASON_LABEL = {
-          promote: 'tierReasonPromote',
-          demote: 'tierReasonDemote',
-          'l1-idle': 'tierReasonL1Idle',
-          'l2-idle': 'tierReasonL2Idle',
-          revive: 'tierReasonRevive',
-          forget: 'tierReasonForget',
-          pin: 'tierReasonPin',
-          unpin: 'tierReasonUnpin',
-          manual: 'tierReasonManual',
+          'promote-hits': 'roleReasonPromoteHits',
+          'core-idle': 'roleReasonCoreIdle',
+          'core-expired': 'roleReasonCoreExpired',
+          'project-idle': 'roleReasonProjectIdle',
+        }
+
+        /** Pin lifetime keys offered per row; the first is the default. */
+        const PIN_MODES = [
+          { value: 'decaying', labelKey: 'pinModeDecaying' },
+          { value: 'permanent', labelKey: 'pinModePermanent' },
+        ]
+
+        /**
+         * Localized role label; an unknown role falls back to its raw value so a role
+         * this board has no copy for never renders as `undefined`.
+         *
+         * @param {(key: string) => string} t Bound locale lookup.
+         * @param {string} role Role value from the Host.
+         * @returns {string} Display label.
+         */
+        function roleLabel(t, role) {
+          const key = ROLE_LABEL[role]
+          return key === undefined ? String(role) : t(key)
         }
 
         /**
-         * Locale key of one audited tier transition, or `null` for an unknown action.
+         * Locale key of one lifecycle reason, or `null` for an unknown reason.
          *
-         * @param {string} reason Audit action name.
+         * @param {string} reason `detail.reason` from the audit row.
          * @returns {string|null} A `memory.*` locale key.
          */
         function reasonKey(reason) {
@@ -2523,15 +2550,12 @@ window.__ModuleLoader__.load({
             : null
         }
 
-        /** Localized tier label. */
-        function tierLabel(t, tier) {
-          const key = TIER_LABEL[tier]
-          return key === undefined ? `L${tier}` : t(key)
-        }
-
         /**
-         * Localized pin lifetime label; an unknown value falls back to its raw text so
-         * a lifetime the board has no copy for never renders as `undefined`.
+         * Localized pin lifetime label; an unknown mode renders verbatim.
+         *
+         * @param {(key: string) => string} t Bound locale lookup.
+         * @param {string} mode Pin lifetime value.
+         * @returns {string} Display label.
          */
         function pinModeLabel(t, mode) {
           if (mode === 'permanent') return t('pinModePermanent')
@@ -2539,8 +2563,8 @@ window.__ModuleLoader__.load({
           return String(mode)
         }
 
-        /** One tier column with its counted header and per-row actions. */
-        function TierColumn(props) {
+        /** One role column with its counted header and per-row pin actions. */
+        function RoleColumn(props) {
           const t = props.t
           const items = props.items || []
           return h(
@@ -2549,16 +2573,20 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { style: styles.columnHead },
-              h('h3', { style: styles.columnTitle }, tierLabel(t, props.tier)),
-              h('span', { style: styles.muted }, formatCount(props.count)),
+              h(
+                'h3',
+                { style: styles.columnTitle },
+                `${roleLabel(t, props.role)} (${formatCount(props.count)})`,
+              ),
             ),
             items.length === 0
-              ? h('p', { style: styles.hint }, t('tierEmpty'))
+              ? h('p', { style: styles.hint }, t('roleEmpty'))
               : h(
                   'div',
                   { style: styles.scrollList },
-                  items.map((item) =>
-                    h(
+                  items.map((item) => {
+                    const mode = props.modeOf(item.id)
+                    return h(
                       'div',
                       { key: item.id, style: styles.card },
                       h('div', { style: styles.cardTitle }, item.l0),
@@ -2571,36 +2599,62 @@ window.__ModuleLoader__.load({
                         h('span', null, `${t('lastHitLabel')}: ${formatTime(item.lastHitAt, t('none'))}`),
                         h('span', null, `${t('colUpdated')}: ${formatTime(item.updatedAt, t('none'))}`),
                         item.pinned ? h(Badge, { tone: 'on' }, t('pinned')) : null,
-                        // A decaying pin is the default and needs no separate badge;
-                        // unpinned rows carry `pinMode: null` and render nothing.
                         item.pinMode === undefined || item.pinMode === null
                           ? null
                           : h('span', null, `${t('pinModeLabel')}: ${pinModeLabel(t, item.pinMode)}`),
                       ),
-                    ),
-                  ),
+                      h(
+                        'div',
+                        { style: styles.rowActions },
+                        item.pinned
+                          ? h(SmallButton, {
+                              label: t('unpin'),
+                              disabled: props.busyId === item.id,
+                              onClick: () => props.onUnpin(item.id),
+                            })
+                          : h(SmallButton, {
+                              label: t('pin'),
+                              disabled: props.busyId === item.id,
+                              onClick: () => props.onPin(item.id),
+                            }),
+                        item.pinned
+                          ? null
+                          : h(Select, {
+                              value: mode,
+                              options: PIN_MODES.map((option) => ({
+                                value: option.value,
+                                label: t(option.labelKey),
+                              })),
+                              onChange: (value) => props.onMode(item.id, value),
+                            }),
+                      ),
+                      item.pinned || mode !== 'permanent'
+                        ? null
+                        : h('p', { style: styles.hint }, t('pinPermanentWarning')),
+                    )
+                  }),
                 ),
           )
         }
 
         /**
-         * Tier board page component rendered inside the memory tab shell.
+         * Role board page component rendered inside the memory tab shell.
          */
-        function TiersPage(props) {
+        function RolesPage(props) {
           const t = props.t
           const remote = props.remote
           const ready = props.ready
-          const [perTier, setPerTier] = React.useState(20)
+          const [perRole, setPerRole] = React.useState(20)
+          const [pinModes, setPinModes] = React.useState({})
           const [busyId, setBusyId] = React.useState(null)
           const [actionError, setActionError] = React.useState(null)
           const [toast, setToast] = React.useState(null)
-          const [runBusy, setRunBusy] = React.useState(false)
 
           const call = React.useCallback(
-            () => callRemote(remote, ready, 'tierBoard', [{ perTier }], t),
-            [remote, ready, t, perTier],
+            () => callRemote(remote, ready, 'roleBoard', [{ perRole }], t),
+            [remote, ready, t, perRole],
           )
-          const { data, error, loading, reload } = useRemoteCall(call, [perTier])
+          const { data, error, loading, reload } = useRemoteCall(call, [perRole])
 
           React.useEffect(() => {
             if (toast === null) return undefined
@@ -2608,12 +2662,19 @@ window.__ModuleLoader__.load({
             return () => clearTimeout(timer)
           }, [toast])
 
-          const act = async (method, id) => {
-            setBusyId(id)
+          /** Lifetime the user picked for one row; decaying is the Host default. */
+          const modeOf = (id) =>
+            Object.prototype.hasOwnProperty.call(pinModes, id) ? pinModes[id] : 'decaying'
+          const chooseMode = (id, mode) => {
+            setPinModes((current) => Object.assign({}, current, { [id]: mode }))
+          }
+
+          const applyPin = async (input) => {
+            setBusyId(input.id)
             setActionError(null)
             try {
-              await callRemote(remote, ready, method, [{ id }], t)
-              setToast(t(method === 'promote' ? 'tierPromoted' : 'tierDemoted'))
+              await callRemote(remote, ready, 'pin', [input], t)
+              setToast(input.pinned ? t('tierPinned') : t('tierUnpinned'))
               reload()
             } catch (failure) {
               setActionError(failure)
@@ -2622,53 +2683,14 @@ window.__ModuleLoader__.load({
             }
           }
 
-          const pin = async (id, pinned) => {
-            setBusyId(id)
-            setActionError(null)
-            try {
-              await callRemote(remote, ready, 'pin', [{ id, pinned }], t)
-              setToast(pinned ? t('tierPinned') : t('tierUnpinned'))
-              reload()
-            } catch (failure) {
-              setActionError(failure)
-            } finally {
-              setBusyId(null)
-            }
-          }
-
-          const runDream = async () => {
-            setRunBusy(true)
-            setActionError(null)
-            try {
-              // `dreamRun` reports busy/disabled/failure in-band; only transport and
-              // validation failures throw.
-              const outcome = await callRemote(remote, ready, 'dreamRun', [{ trigger: 'manual' }], t)
-              if (outcome !== null && typeof outcome === 'object' && outcome.ok === true) {
-                setToast(t('dreamRunDone'))
-                reload()
-              } else if (outcome !== null && typeof outcome === 'object' && outcome.busy === true) {
-                setToast(t('dreamRunBusy'))
-              } else {
-                setToast(t('dreamRunFailed'))
-              }
-            } catch (failure) {
-              setActionError(failure)
-            } finally {
-              setRunBusy(false)
-            }
-          }
+          const pin = (id) => applyPin({ id, pinned: true, mode: modeOf(id) })
+          const unpin = (id) => applyPin({ id, pinned: false })
 
           const changeColumns = [
             { key: 'at', label: t('colTime'), render: (row) => formatTime(row.at, t('none')) },
             { key: 'l0', label: t('colMemory'), render: (row) => row.l0 || t('none') },
-            {
-              key: 'change',
-              label: t('colChange'),
-              render: (row) =>
-                row.from === row.to
-                  ? tierLabel(t, row.from)
-                  : `${tierLabel(t, row.from)} → ${tierLabel(t, row.to)}`,
-            },
+            { key: 'from', label: t('colFromRole'), render: (row) => roleLabel(t, row.from) },
+            { key: 'to', label: t('colToRole'), render: (row) => roleLabel(t, row.to) },
             {
               key: 'reason',
               label: t('colReason'),
@@ -2680,47 +2702,32 @@ window.__ModuleLoader__.load({
           ]
 
           const counts = data === undefined ? null : data.counts
-          const columns =
-            data === undefined
-              ? null
-              : [
-                  { tier: 1, count: counts.l1, items: data.columns.l1 },
-                  { tier: 2, count: counts.l2, items: data.columns.l2 },
-                  { tier: 3, count: counts.l3, items: data.columns.l3 },
-                ]
 
           return h(
             'div',
             { style: styles.page },
-            h('h1', { style: styles.pageTitle }, t('tiersTitle')),
-            h('p', { style: styles.pageLead }, t('tiersIntro')),
-            h('p', { style: styles.hint }, t('tierLegacyNote')),
+            h('h1', { style: styles.pageTitle }, t('rolesTitle')),
+            h('p', { style: styles.pageLead }, t('rolesIntro')),
 
             h(
               'div',
               { style: styles.toolbar },
               h(Select, {
-                value: String(perTier),
+                value: String(perRole),
                 options: ['5', '10', '20', '50'].map((value) => ({
                   value,
-                  label: `${t('perTierLabel')}: ${value}`,
+                  label: `${t('perRoleLabel')}: ${value}`,
                 })),
-                onChange: (value) => setPerTier(Number(value)),
+                onChange: (value) => setPerRole(Number(value)),
               }),
               h(Button, { label: t('refresh'), onClick: reload }),
-              h(Button, {
-                label: runBusy ? t('dreamRunning') : t('runDreamNow'),
-                variant: 'primary',
-                disabled: runBusy,
-                onClick: runDream,
-              }),
               h('span', { style: styles.toolbarSpacer }),
               data === undefined
                 ? null
                 : h(
                     'span',
                     { style: styles.muted },
-                    `${t('tierArchived')}: ${formatCount(counts.archived)} · ${t('tierPinnedCount')}: ${formatCount(
+                    `${t('roleArchived')}: ${formatCount(counts.archived)} · ${t('rolePinnedCount')}: ${formatCount(
                       data.pinnedCount,
                     )}`,
                   ),
@@ -2738,27 +2745,29 @@ window.__ModuleLoader__.load({
                     h(
                       'div',
                       { style: styles.columns },
-                      (columns || []).map((column) =>
-                        h(TierColumn, {
-                          key: column.tier,
+                      (ROLE_COLUMNS || []).map((role) =>
+                        h(RoleColumn, {
+                          key: role,
                           t,
-                          tier: column.tier,
-                          count: column.count,
-                          items: column.items,
-                          busy: busyId,
-                          onAct: act,
+                          role,
+                          count: counts[role],
+                          items: data.columns[role],
+                          busyId,
+                          modeOf,
+                          onMode: chooseMode,
                           onPin: pin,
+                          onUnpin: unpin,
                         }),
                       ),
                     ),
                     h(
                       Section,
-                      { title: t('recentChangesTitle'), hint: t('recentChangesHint') },
+                      { title: t('roleChangesTitle'), hint: t('roleChangesHint') },
                       h(DataTable, {
                         columns: changeColumns,
                         rows: data === undefined ? [] : data.recentChanges,
-                        rowKey: (row) => `${row.at}-${row.id}-${row.reason}`,
-                        emptyLabel: t('noRecentChanges'),
+                        rowKey: (row) => `${row.at}-${row.id}-${row.from}-${row.to}`,
+                        emptyLabel: t('noRoleChanges'),
                       }),
                     ),
                   ),
@@ -2767,7 +2776,7 @@ window.__ModuleLoader__.load({
           )
         }
 
-        module.exports = { TiersPage, reasonKey, tierLabel }
+        module.exports = { RolesPage, roleLabel, reasonKey, pinModeLabel, ROLE_COLUMNS }
       })(module, module.exports, localRequire)
       return module.exports
     })()
@@ -4130,27 +4139,20 @@ window.__ModuleLoader__.load({
         "remoteFailed": "The memory Remote call failed.",
         "tabsLabel": "Memory sections",
         "tabMemories": "Memories",
-        "tabTiers": "Tiers",
+        "tabRoles": "Roles",
         "tabVault": "Vault",
         "tabDream": "Dream & health",
-        "tiersTitle": "Tier board",
-        "tiersIntro": "L1 memories are injected automatically, L2 is the working set and L3 is the cold pool. Manual moves are audited; pinned memories are exempt from automatic transitions.",
-        "tierLegacyNote": "Read-only legacy view for the v0.2 migration: pool/role now decide injection and search; promote/demote actions are disabled for one release.",
-        "tierL1": "L1 · Injected",
-        "tierL2": "L2 · Working set",
-        "tierL3": "L3 · Cold pool",
-        "tierEmpty": "No memories in this tier.",
-        "perTierLabel": "Rows per tier",
-        "tierArchived": "Archived",
-        "tierPinnedCount": "Pinned",
-        "promote": "Promote",
-        "demote": "Demote",
+        "rolesTitle": "Role board",
+        "rolesIntro": "The retrieval role decides how a memory is used: core is injected on every turn, project is injected for its project, broad is found by search, and thread carries a conversation digest. A pin is the only way to give a memory the core role.",
+        "roleEmpty": "No memories with this role.",
+        "perRoleLabel": "Rows per role",
+        "roleArchived": "Archived",
+        "rolePinnedCount": "Pinned",
+        "tierL1": "Injection budget L1",
+        "tierL2": "Working set L2",
+        "tierL3": "Cold pool L3",
         "pin": "Pin",
         "unpin": "Unpin",
-        "tierBoundaryTop": "Already the warmest tier.",
-        "tierBoundaryBottom": "Already the coldest tier.",
-        "tierPromoted": "Memory promoted.",
-        "tierDemoted": "Memory demoted.",
         "tierPinned": "Memory pinned.",
         "tierUnpinned": "Memory unpinned.",
         "pinModeLabel": "Pin lifetime",
@@ -4158,22 +4160,17 @@ window.__ModuleLoader__.load({
         "pinModeDecaying": "Decays when unused",
         "pinPermanentWarning": "A permanent pin is never demoted automatically and only an unpin removes it. Content meant to last belongs in AGENTS.md instead, so keep permanent pins few.",
         "lastHitLabel": "Last hit",
-        "recentChangesTitle": "Recent tier changes",
-        "recentChangesHint": "Manual moves and dream decisions, newest first.",
-        "noRecentChanges": "No tier changes recorded yet.",
+        "roleChangesTitle": "Recent role changes",
+        "roleChangesHint": "Decisions of the last dream runs, newest first.",
+        "noRoleChanges": "No role changes recorded yet.",
         "colTime": "Time",
-        "colChange": "Change",
         "colReason": "Reason",
-        "tierReasonPromote": "Promoted",
-        "tierReasonDemote": "Demoted manually",
-        "tierReasonManual": "Manual",
-        "tierReasonL1Idle": "L1 idle",
-        "tierReasonL2Idle": "L2 idle",
-        "tierReasonRevive": "Revived from L3",
-        "tierReasonForget": "Forgotten",
-        "tierReasonPin": "Pinned",
-        "tierReasonUnpin": "Unpinned",
-        "runDreamNow": "Run dream now",
+        "colFromRole": "From role",
+        "colToRole": "To role",
+        "roleReasonPromoteHits": "Promoted by recent use",
+        "roleReasonCoreIdle": "Core idle",
+        "roleReasonCoreExpired": "Core pin expired",
+        "roleReasonProjectIdle": "Project idle",
         "dreamRunning": "Dream running…",
         "dreamRunDone": "Dream finished.",
         "dreamRunBusy": "A dream run is already in progress.",
@@ -4266,7 +4263,7 @@ window.__ModuleLoader__.load({
         "healthDbBytes": "Database size",
         "healthWalBytes": "WAL size",
         "healthMemories": "Memories",
-        "healthByTier": "By tier",
+        "healthByTier": "Injection tier (budget)",
         "healthByStatus": "By status",
         "healthProjectIndex": "Project index entries",
         "healthVault": "Vault",
@@ -4302,7 +4299,7 @@ window.__ModuleLoader__.load({
         "dreamTriggerManual": "Manual",
         "dreamTriggerDaily": "Daily",
         "dreamTriggerIdle": "Idle",
-        "dreamStatTierChanges": "Tier changes",
+        "dreamStatTierChanges": "Mechanical tier changes",
         "dreamStatRoleChanges": "Role changes",
         "dreamStatForgotten": "Forgotten",
         "dreamStatHitsPruned": "Hits pruned",
@@ -4516,27 +4513,20 @@ window.__ModuleLoader__.load({
         "remoteFailed": "记忆 Remote 调用失败。",
         "tabsLabel": "记忆分区",
         "tabMemories": "记忆浏览",
-        "tabTiers": "分级看板",
+        "tabRoles": "角色看板",
         "tabVault": "保险库",
         "tabDream": "梦境与健康",
-        "tiersTitle": "分级看板",
-        "tiersIntro": "L1 记忆会自动注入，L2 是工作集，L3 是冷池。手动升降会写入审计；已固定的记忆不参与自动升降。",
-        "tierLegacyNote": "v0.2 迁移期的只读旧视图：注入与检索已由 pool/role 决定；promote/demote 操作保留一个版本后移除。",
-        "tierL1": "L1 · 自动注入",
-        "tierL2": "L2 · 工作集",
-        "tierL3": "L3 · 冷池",
-        "tierEmpty": "该层级暂无记忆。",
-        "perTierLabel": "每列条数",
-        "tierArchived": "已归档",
-        "tierPinnedCount": "已固定",
-        "promote": "升级",
-        "demote": "降级",
+        "rolesTitle": "角色看板",
+        "rolesIntro": "检索角色决定记忆的用法：核心每轮注入，项目按项目注入，通用靠搜索命中，线程保存对话摘要。只有固定（pin）才能把记忆升为核心角色。",
+        "roleEmpty": "该角色下暂无记忆。",
+        "perRoleLabel": "每列条数",
+        "roleArchived": "已归档",
+        "rolePinnedCount": "已固定",
+        "tierL1": "注入预算 L1",
+        "tierL2": "工作集 L2",
+        "tierL3": "冷池 L3",
         "pin": "固定",
         "unpin": "取消固定",
-        "tierBoundaryTop": "已是最热层级。",
-        "tierBoundaryBottom": "已是最冷层级。",
-        "tierPromoted": "记忆已升级。",
-        "tierDemoted": "记忆已降级。",
         "tierPinned": "记忆已固定。",
         "tierUnpinned": "记忆已取消固定。",
         "pinModeLabel": "固定期限",
@@ -4544,22 +4534,17 @@ window.__ModuleLoader__.load({
         "pinModeDecaying": "长期不用会降级",
         "pinPermanentWarning": "永久 pin 不参与任何自动降级，只有手动取消固定才能移除。要长期保留的内容更适合写进 AGENTS.md；永久 pin 请保持少量。",
         "lastHitLabel": "最近命中",
-        "recentChangesTitle": "近期升降流水",
-        "recentChangesHint": "手动操作与梦境决策，最新在前。",
-        "noRecentChanges": "暂无升降记录。",
+        "roleChangesTitle": "近期角色变更",
+        "roleChangesHint": "最近几次梦境运行的决策，最新在前。",
+        "noRoleChanges": "暂无角色变更记录。",
         "colTime": "时间",
-        "colChange": "变化",
         "colReason": "原因",
-        "tierReasonPromote": "升级",
-        "tierReasonDemote": "手动降级",
-        "tierReasonManual": "手动",
-        "tierReasonL1Idle": "L1 空闲",
-        "tierReasonL2Idle": "L2 空闲",
-        "tierReasonRevive": "从 L3 复活",
-        "tierReasonForget": "已遗忘",
-        "tierReasonPin": "已固定",
-        "tierReasonUnpin": "已取消固定",
-        "runDreamNow": "立即运行梦境",
+        "colFromRole": "原角色",
+        "colToRole": "新角色",
+        "roleReasonPromoteHits": "近期使用晋升",
+        "roleReasonCoreIdle": "核心角色空闲",
+        "roleReasonCoreExpired": "核心固定到期",
+        "roleReasonProjectIdle": "项目角色空闲",
         "dreamRunning": "梦境运行中…",
         "dreamRunDone": "梦境已完成。",
         "dreamRunBusy": "已有梦境任务在运行。",
@@ -4652,7 +4637,7 @@ window.__ModuleLoader__.load({
         "healthDbBytes": "数据库大小",
         "healthWalBytes": "WAL 大小",
         "healthMemories": "记忆总数",
-        "healthByTier": "层级分布",
+        "healthByTier": "注入层级（预算）",
         "healthByStatus": "状态分布",
         "healthProjectIndex": "项目索引条目",
         "healthVault": "保险库",
@@ -4688,7 +4673,7 @@ window.__ModuleLoader__.load({
         "dreamTriggerManual": "手动",
         "dreamTriggerDaily": "每日",
         "dreamTriggerIdle": "空闲",
-        "dreamStatTierChanges": "升降数",
+        "dreamStatTierChanges": "机械层 tier 变化",
         "dreamStatRoleChanges": "角色变更",
         "dreamStatForgotten": "遗忘数",
         "dreamStatHitsPruned": "清理命中",

@@ -35,6 +35,7 @@ import {
   type SettingsOverrides,
   type VaultSession,
 } from '../../src/remote.ts'
+import { recordAudit } from '../../src/store/audit.ts'
 import { archiveMemory, getMemory, saveMemory, setMemoryVector } from '../../src/store/memories.ts'
 import { openDb, resolveDataDir } from '../../src/store/db.ts'
 import { recordHit } from '../../src/store/hits.ts'
@@ -877,7 +878,7 @@ test('client halves parse, locale copy is complete and the manifest exports the 
     'client/pages/shared.js',
     'client/pages/settings.js',
     'client/pages/memories.js',
-    'client/pages/tiers.js',
+    'client/pages/roles.js',
     'client/pages/vault.js',
     'client/pages/dream.js',
   ]
@@ -887,7 +888,7 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   // main panel reserves the desktop caption-bar clearance, table rows are
   // keyboard-activatable, and the save note is localized on the client while
   // the Host only returns its code.
-  const pages = ['shared', 'settings', 'memories', 'tiers', 'vault', 'dream']
+  const pages = ['shared', 'settings', 'memories', 'roles', 'vault', 'dream']
   for (const page of pages) {
     const source = readFileSync(join(root, 'client', 'pages', `${page}.js`), 'utf8')
     assert.equal(
@@ -923,17 +924,22 @@ test('client halves parse, locale copy is complete and the manifest exports the 
     assert.ok(settingsSource.includes(marker), `settings.js renders ${marker}`)
   }
 
-  // T17 surfaces: the tier board calls its four Remote methods, the vault page
-  // never reads a secret/ciphertext field from a response and masks its input,
-  // and the dream page uses the health/history/run methods.
-  const tiersSource = readFileSync(join(root, 'client', 'pages', 'tiers.js'), 'utf8')
-  for (const call of ['tierBoard', 'dreamRun']) {
-    assert.ok(tiersSource.includes(`'${call}'`), `tiers.js calls ${call}`)
+  // T17 surfaces: the role board reads the role columns and drives pin/unpin,
+  // the vault page never reads a secret/ciphertext field from a response and
+  // masks its input, and the dream page uses the health/history/run methods.
+  const rolesSource = readFileSync(join(root, 'client', 'pages', 'roles.js'), 'utf8')
+  for (const call of ['roleBoard', 'pin']) {
+    assert.ok(rolesSource.includes(`'${call}'`), `roles.js calls ${call}`)
   }
-  assert.ok(
-    tiersSource.includes("t('tierLegacyNote')"),
-    'the v0.2 tier board is the read-only legacy view',
-  )
+  // v0.3.2: the physical tier board is gone; the role board must not keep a
+  // dead entry point or the v0.2 legacy note.
+  assert.equal(rolesSource.includes('tierBoard'), false, 'roles.js must not call tierBoard')
+  assert.equal(rolesSource.includes("'promote'"), false, 'roles.js has no promote action')
+  assert.equal(rolesSource.includes("'demote'"), false, 'roles.js has no demote action')
+  assert.equal(rolesSource.includes('tierLegacyNote'), false, 'the legacy note is gone')
+  for (const marker of ['roleCore', 'roleProject', 'roleBroad', 'roleThread']) {
+    assert.ok(rolesSource.includes(marker), `roles.js renders the ${marker} column`)
+  }
   const vaultSource = readFileSync(join(root, 'client', 'pages', 'vault.js'), 'utf8')
   for (const call of ['vaultStatus', 'vaultUnlock', 'vaultLock', 'vaultList', 'vaultAdd', 'vaultRotate', 'vaultSetAllowlist', 'vaultRemove', 'vaultAudit']) {
     assert.ok(vaultSource.includes(`'${call}'`), `vault.js calls ${call}`)
@@ -974,7 +980,7 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   )
   assert.ok(pinHandler.includes("'pin'"), 'the detail dialog can pin a pinnable row')
   assert.ok(pinHandler.includes('pinned: true'), 'the pin action sets the flag')
-  assert.ok(tiersSource.includes('pinMode'), 'the tier board can show the pin mode')
+  assert.ok(rolesSource.includes('pinMode'), 'the role board can show the pin mode')
   assert.ok(memoriesSource.includes("mode: 'decaying'"), 'the pin call sends an explicit mode')
   const dreamSource = readFileSync(join(root, 'client', 'pages', 'dream.js'), 'utf8')
   for (const call of ['health', 'dreamHistory', 'dreamRun']) {
@@ -992,7 +998,7 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   )
   assert.ok(dreamSource.includes("t('dreamStatRoute')"), 'the route label is localized')
   const entrySource = readFileSync(join(root, 'client', 'index.js'), 'utf8')
-  for (const marker of ['Tabs', 'TiersPage', 'VaultPage', 'DreamPage', 'tierBoard', 'vaultUnlock', 'dreamHistory', 'health', 'remote.credentials', 'remoteNamespace']) {
+  for (const marker of ['Tabs', 'RolesPage', 'VaultPage', 'DreamPage', 'roleBoard', 'vaultUnlock', 'dreamHistory', 'health', 'remote.credentials', 'remoteNamespace']) {
     assert.ok(entrySource.includes(marker), `client/index.js wires ${marker}`)
   }
   // The pages receive a plain Remote view; handing them `ctx.remote` made every
@@ -1033,27 +1039,30 @@ test('client halves parse, locale copy is complete and the manifest exports the 
       'categoryLabel',
       'confidenceLabel',
       'tabMemories',
-      'tabTiers',
+      'tabRoles',
       'tabVault',
       'tabDream',
-      'tiersTitle',
+      'rolesTitle',
+      'rolesIntro',
+      'roleEmpty',
+      'perRoleLabel',
+      'roleArchived',
+      'rolePinnedCount',
+      'roleChangesTitle',
+      'noRoleChanges',
+      'colFromRole',
+      'colToRole',
+      'roleReasonPromoteHits',
+      'roleReasonCoreIdle',
+      'roleReasonCoreExpired',
+      'roleReasonProjectIdle',
+      // The physical tier survives only as the injection budget, shown by the
+      // dream/health by-tier line.
       'tierL1',
       'tierL2',
       'tierL3',
-      'tierReasonPromote',
-      'tierReasonL1Idle',
-      'tierReasonL2Idle',
-      'tierReasonRevive',
-      'tierReasonForget',
-      'tierReasonDemote',
-      'tierReasonPin',
-      'tierReasonUnpin',
-      'tierReasonManual',
-      'promote',
-      'demote',
       'pin',
       'unpin',
-      'runDreamNow',
       'vaultIntro',
       'vaultCreateAction',
       'vaultLostKeyfileTitle',
@@ -1268,14 +1277,19 @@ test('client entry mounts the memory contribution and registers its UI surfaces'
       }
       settings: { SettingsPage: unknown }
       memories: { MemoriesPage: unknown }
-      tiers: { TiersPage: unknown; reasonKey(reason: string): string | null }
+      roles: {
+        RolesPage: unknown
+        roleLabel(t: (key: string) => string, role: string): string
+        reasonKey(reason: string): string | null
+        pinModeLabel(t: (key: string) => string, mode: string): string
+      }
       vault: { VaultPage: unknown; vaultErrorKey(code: string): string | null }
       dream: { DreamPage: unknown; formatBytes(value: number): string }
       locale: Record<string, Record<string, unknown>>
     }
     assert.equal(typeof pages.settings.SettingsPage, 'function')
     assert.equal(typeof pages.memories.MemoriesPage, 'function')
-    assert.equal(typeof pages.tiers.TiersPage, 'function')
+    assert.equal(typeof pages.roles.RolesPage, 'function')
     assert.equal(typeof pages.vault.VaultPage, 'function')
     assert.equal(typeof pages.dream.DreamPage, 'function')
     assert.equal(typeof pages.shared.Tabs, 'function')
@@ -1618,24 +1632,41 @@ function addMemory(fixture: Fixture, l0: string, extra: Record<string, unknown> 
   } as never)
 }
 
-test('tierBoard returns three tier columns, counts, recent changes and a clamped page size', async () => {
+test('roleBoard lists every active memory under its own role column', async () => {
   const fixture = makeFixture()
   try {
     const ids = seed(fixture)
-    fixture.db.prepare('UPDATE memories SET tier = 1, pinned = 1, pin_mode = ? WHERE id = ?').run(
-      'permanent',
-      ids.globalId,
-    )
-    fixture.db.prepare('UPDATE memories SET tier = 3 WHERE id = ?').run(ids.projectId)
-    for (let index = 0; index < 6; index += 1) addMemory(fixture, `Working memory ${index}`)
+    const coreId = addMemory(fixture, 'Core memory', { role: 'core' })
+    const threadId = addMemory(fixture, 'Thread memory', { kind: 'thread_digest' })
+    fixture.db.prepare('UPDATE memories SET role = ? WHERE id = ?').run('core', ids.globalId)
+    fixture.db.prepare('UPDATE memories SET updated_at = ? WHERE id = ?').run(1000, ids.globalId)
+    fixture.db.prepare('UPDATE memories SET updated_at = ? WHERE id = ?').run(2000, coreId)
 
-    const board = await fixture.remote.tierBoard({ perTier: 1 })
-    assert.deepEqual(board.counts, { l1: 1, l2: 6, l3: 1, archived: 1 })
-    assert.equal(board.pinnedCount, 1)
-    assert.equal(board.columns.l1.length, 1)
-    assert.equal(board.columns.l2.length, 5, 'perTier is clamped to at least 5')
-    assert.equal(board.columns.l3.length, 1)
-    assert.deepEqual(Object.keys(board.columns.l1[0]!).sort(), [
+    const board = await fixture.remote.roleBoard({})
+    assert.deepEqual(board.counts, { core: 2, project: 1, broad: 0, thread: 1, archived: 1 })
+    assert.deepEqual(
+      board.columns.core.map((item) => item.id),
+      [coreId, ids.globalId],
+      'newest first, id ascending on a tie',
+    )
+    assert.deepEqual(board.columns.project.map((item) => item.id), [ids.projectId])
+    assert.deepEqual(board.columns.broad, [])
+    assert.deepEqual(board.columns.thread.map((item) => item.id), [threadId])
+    for (const role of ['core', 'project', 'broad', 'thread'] as const) {
+      const stored = board.columns[role].map(
+        (item) =>
+          (fixture.db.prepare('SELECT role FROM memories WHERE id = ?').get(item.id) as {
+            role: string
+          }).role,
+      )
+      assert.equal(
+        stored.every((value) => value === role),
+        true,
+        `the ${role} column only holds ${role} rows`,
+      )
+    }
+    // The row shape is a metadata projection: no body text and no physical tier.
+    assert.deepEqual(Object.keys(board.columns.core[0]!).sort(), [
       'id',
       'importance',
       'kind',
@@ -1644,29 +1675,69 @@ test('tierBoard returns three tier columns, counts, recent changes and a clamped
       'pinMode',
       'pinned',
       'scope',
-      'tier',
       'updatedAt',
     ])
-    const pinned = board.columns.l1[0]!
-    assert.equal(pinned.id, ids.globalId)
-    assert.equal(pinned.tier, 1)
-    assert.equal(pinned.pinned, true)
-    assert.equal(pinned.pinMode, 'permanent', 'the board carries the pin lifetime')
-    assert.equal(pinned.scope, 'global')
+    assert.equal(board.pinnedCount, 0)
+    assert.deepEqual(board.recentChanges, [])
+  } finally {
+    fixture.db.close()
+  }
+})
 
-    const wide = await fixture.remote.tierBoard({})
-    assert.equal(wide.columns.l2.length, 6, 'the default page size keeps every row')
-    assert.equal((await fixture.remote.tierBoard({ perTier: 999 })).columns.l2.length, 6)
-    for (let index = 0; index < 51; index += 1) addMemory(fixture, `Overflow memory ${index}`)
+test('roleBoard excludes project index rows from the columns, counts and pinned count', async () => {
+  const fixture = makeFixture()
+  try {
+    const ids = seed(fixture)
+    const indexId = saveMemory(fixture.db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: '/work/beta',
+      l0: 'Index row',
+      l1: 'i',
+      role: 'project',
+    })
+    fixture.db.prepare('UPDATE memories SET pinned = 1 WHERE id = ?').run(indexId)
+
+    const board = await fixture.remote.roleBoard({})
+    assert.equal(board.counts.project, 1, 'the index row does not count as a project memory')
     assert.equal(
-      (await fixture.remote.tierBoard({ perTier: 999 })).columns.l2.length,
-      50,
-      'perTier is clamped to at most 50',
+      board.columns.project.some((item) => item.id === indexId),
+      false,
+      'the index row never enters a column',
     )
-    assert.equal(board.recentChanges.length, 0)
+    assert.equal(
+      board.columns.broad.some((item) => item.id === indexId),
+      false,
+      'forcing another role does not smuggle the index row in',
+    )
+    assert.equal(board.pinnedCount, 0, 'an index row pin is a dream exemption, not a user pin')
+
+    // A real user pin is still counted.
+    assert.deepEqual(await fixture.remote.pin({ id: ids.globalId, pinned: true }), {
+      ok: true,
+      pinned: true,
+    })
+    assert.equal((await fixture.remote.roleBoard({})).pinnedCount, 1)
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('roleBoard clamps perRole to 5..50 and defaults to 20', async () => {
+  const fixture = makeFixture()
+  try {
+    seed(fixture)
+    for (let index = 0; index < 6; index += 1) addMemory(fixture, `Working memory ${index}`)
+    for (let index = 0; index < 51; index += 1) addMemory(fixture, `Overflow memory ${index}`)
+
+    assert.equal((await fixture.remote.roleBoard({ perRole: 1 })).columns.broad.length, 5)
+    assert.equal((await fixture.remote.roleBoard({ perRole: 999 })).columns.broad.length, 50)
+    const wide = await fixture.remote.roleBoard({})
+    assert.equal(wide.columns.broad.length, 20, 'the default page size is 20')
+    assert.equal(wide.counts.broad, 58, 'counts are totals, not page sizes')
 
     await assert.rejects(
-      () => fixture.remote.tierBoard({ perTier: 'many' }),
+      () => fixture.remote.roleBoard({ perRole: 'many' }),
       (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
     )
   } finally {
@@ -1674,50 +1745,81 @@ test('tierBoard returns three tier columns, counts, recent changes and a clamped
   }
 })
 
-test('promote and demote move active unpinned memories within the tier bounds', async () => {
+test('roleBoard reports four empty columns and zero counts on an empty store', async () => {
+  const fixture = makeFixture()
+  try {
+    const board = await fixture.remote.roleBoard(undefined)
+    assert.deepEqual(board.counts, { core: 0, project: 0, broad: 0, thread: 0, archived: 0 })
+    for (const role of ['core', 'project', 'broad', 'thread'] as const) {
+      assert.deepEqual(board.columns[role], [])
+    }
+    assert.equal(board.pinnedCount, 0)
+    assert.deepEqual(board.recentChanges, [])
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('roleBoard lists only role-string audit transitions, newest first', async () => {
   const fixture = makeFixture()
   try {
     const ids = seed(fixture)
-    assert.deepEqual(await fixture.remote.promote({ id: ids.globalId }), { ok: true, tier: 1 })
-    assert.equal(getMemory(fixture.db, ids.globalId)!.tier, 1)
-    const promoteAudit = fixture.db
-      .prepare("SELECT detail FROM audit_log WHERE action = 'promote' ORDER BY id DESC LIMIT 1")
-      .get() as { detail: string }
-    assert.deepEqual(JSON.parse(promoteAudit.detail), { from: 2, to: 1, source: 'manual' })
+    recordAudit(fixture.db, {
+      actor: 'tiers',
+      action: 'promote',
+      memoryId: ids.projectId,
+      detail: { from: 'broad', to: 'project', reason: 'promote-hits' },
+      at: 1000,
+    })
+    recordAudit(fixture.db, {
+      actor: 'tiers',
+      action: 'demote',
+      memoryId: ids.globalId,
+      detail: { from: 'core', to: 'broad', reason: 'core-idle' },
+      at: 2000,
+    })
+    // Legacy numeric tier transitions and unrelated actions must be filtered out.
+    recordAudit(fixture.db, {
+      actor: 'ui',
+      action: 'promote',
+      memoryId: ids.globalId,
+      detail: { from: 2, to: 1, source: 'manual' },
+      at: 3000,
+    })
+    recordAudit(fixture.db, {
+      actor: 'tiers',
+      action: 'demote',
+      memoryId: ids.globalId,
+      detail: { from: 1, to: 2, reason: 'l1-idle' },
+      at: 4000,
+    })
+    recordAudit(fixture.db, {
+      actor: 'ui',
+      action: 'pin',
+      memoryId: ids.globalId,
+      detail: { from: 2, to: 1 },
+      at: 5000,
+    })
 
-    assert.deepEqual(await fixture.remote.demote({ id: ids.globalId }), { ok: true, tier: 2 })
-    assert.equal(getMemory(fixture.db, ids.globalId)!.tier, 2)
-    const demoteAudit = fixture.db
-      .prepare("SELECT detail FROM audit_log WHERE action = 'demote' ORDER BY id DESC LIMIT 1")
-      .get() as { detail: string }
-    assert.deepEqual(JSON.parse(demoteAudit.detail), { from: 1, to: 2, source: 'manual' })
-
-    // L1 cannot be promoted any further; L3 cannot be demoted any further.
-    await fixture.remote.promote({ id: ids.globalId })
-    await assert.rejects(
-      () => fixture.remote.promote({ id: ids.globalId }),
-      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+    const board = await fixture.remote.roleBoard({})
+    assert.equal(board.recentChanges.length, 2)
+    assert.deepEqual(Object.keys(board.recentChanges[0]!).sort(), [
+      'at',
+      'from',
+      'id',
+      'l0',
+      'reason',
+      'to',
+    ])
+    assert.deepEqual(
+      board.recentChanges.map((change) => [change.id, change.from, change.to, change.reason]),
+      [
+        [ids.globalId, 'core', 'broad', 'core-idle'],
+        [ids.projectId, 'broad', 'project', 'promote-hits'],
+      ],
     )
-    await fixture.remote.demote({ id: ids.projectId })
-    await assert.rejects(
-      () => fixture.remote.demote({ id: ids.projectId }),
-      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
-    )
-
-    // Archived and pinned memories are user decisions, not manual moves.
-    await assert.rejects(
-      () => fixture.remote.promote({ id: ids.archivedId }),
-      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
-    )
-    await fixture.remote.pin({ id: ids.globalId, pinned: true })
-    await assert.rejects(
-      () => fixture.remote.demote({ id: ids.globalId }),
-      (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
-    )
-    await assert.rejects(
-      () => fixture.remote.promote({ id: 'missing-id' }),
-      (error: unknown) => error instanceof RemoteError && error.code === 'memory/not-found',
-    )
+    assert.equal(board.recentChanges[0]!.l0, 'Alpha global fact')
+    assert.ok(board.recentChanges[0]!.at > board.recentChanges[1]!.at, 'newest first')
   } finally {
     fixture.db.close()
   }
@@ -1847,7 +1949,7 @@ test('restore unarchives a project memory without pinning it', async () => {
   }
 })
 
-test('an archived memory is listable, restorable through pin and shown as L3 -> L1', async () => {
+test('an archived memory is listable and restorable through pin', async () => {
   const fixture = makeFixture()
   try {
     const ids = seed(fixture)
@@ -1864,46 +1966,6 @@ test('an archived memory is listable, restorable through pin and shown as L3 -> 
     assert.equal(restored.tier, 1)
     const active = await fixture.remote.listMemories({ status: 'active', limit: 50 })
     assert.ok(active.items.some((item) => item.id === ids.archivedId))
-
-    // The audit trail carries the real jump, not just a bare "pinned" row.
-    const board = await fixture.remote.tierBoard({})
-    const change = board.recentChanges.find(
-      (item) => item.id === ids.archivedId && item.reason === 'pin',
-    )
-    assert.ok(change, 'the restore is visible on the tier board')
-    assert.equal(change!.from, 3)
-    assert.equal(change!.to, 1)
-  } finally {
-    fixture.db.close()
-  }
-})
-
-test('tierBoard lists recent tier changes from the audit log, newest first', async () => {
-  const fixture = makeFixture()
-  try {
-    const ids = seed(fixture)
-    await fixture.remote.promote({ id: ids.globalId })
-    await fixture.remote.demote({ id: ids.projectId })
-    const board = await fixture.remote.tierBoard({})
-    assert.equal(board.recentChanges.length, 2)
-    assert.deepEqual(Object.keys(board.recentChanges[0]!).sort(), [
-      'at',
-      'from',
-      'id',
-      'l0',
-      'reason',
-      'to',
-    ])
-    const [latest, previous] = board.recentChanges
-    assert.equal(latest!.id, ids.projectId)
-    assert.equal(latest!.l0, 'Beta project decision')
-    assert.equal(latest!.from, 2)
-    assert.equal(latest!.to, 3)
-    assert.equal(latest!.reason, 'demote')
-    assert.equal(typeof latest!.at, 'number')
-    assert.equal(previous!.reason, 'promote')
-    assert.equal(previous!.from, 2)
-    assert.equal(previous!.to, 1)
   } finally {
     fixture.db.close()
   }
@@ -2982,16 +3044,16 @@ test('apply mounts the memory remote over the shared vault runtime and a real da
     await remote.vaultAdd({ label: 'ui token', secret: 'sk-live-ui' })
     assert.equal((await remote.vaultList()).items.length, 2)
 
-    // Memories saved through the registered tool are visible to the tier board.
+    // Memories saved through the registered tool are visible to the role board.
     const saveTool = tools.get('memory_save')
     assert.ok(saveTool, 'memory_save is registered')
     await saveTool.execute(
       { scope: 'user', kind: 'fact', l0: 'Wired fact', l1: 'Visible through the remote board' },
       {},
     )
-    const board = await remote.tierBoard({})
-    assert.equal(board.counts.l2, 1)
-    assert.equal(board.columns.l2[0]!.l0, 'Wired fact')
+    const board = await remote.roleBoard({})
+    assert.equal(board.counts.broad, 1)
+    assert.equal(board.columns.broad[0]!.l0, 'Wired fact')
 
     // A disabled dream schedule is reported in-band instead of running.
     assert.deepEqual(await remote.dreamRun({}), { ok: false, error: 'dream-disabled' })
@@ -3159,7 +3221,7 @@ test('apply drives the real passphrase keyguard and auto-capture shares its sess
 async function loadPagesWithRecorder(): Promise<{
   shared: Record<string, any>
   settings: Record<string, any>
-  tiers: Record<string, any>
+  roles: Record<string, any>
   vault: Record<string, any>
   dream: Record<string, any>
   memories: Record<string, any>
@@ -3199,14 +3261,14 @@ test('shared tabs expose the tablist contract and keyboard navigation', async ()
   const t = (key: string): string => key
   const tabs = [
     { key: 'memories', labelKey: 'tabMemories' },
-    { key: 'tiers', labelKey: 'tabTiers' },
+    { key: 'roles', labelKey: 'tabRoles' },
     { key: 'vault', labelKey: 'tabVault' },
     { key: 'dream', labelKey: 'tabDream' },
   ]
   const bar = pages.shared.Tabs({
     t,
     tabs,
-    active: 'tiers',
+    active: 'roles',
     onChange: (key: string) => changed.push(key),
     idPrefix: 'memory',
   }) as RecordedElement
@@ -3218,10 +3280,10 @@ test('shared tabs expose the tablist contract and keyboard navigation', async ()
   const active = buttons[1]!
   assert.equal(active.props.role, 'tab')
   assert.equal(active.props['aria-selected'], true)
-  assert.equal(active.props['aria-controls'], 'memory-panel-tiers')
+  assert.equal(active.props['aria-controls'], 'memory-panel-roles')
   assert.equal(active.props.tabIndex, 0)
   assert.equal(buttons[0]!.props.tabIndex, -1)
-  assert.equal(active.children[0], 'tabTiers')
+  assert.equal(active.children[0], 'tabRoles')
   // Exactly one tab carries the indicator: the base style always sets an
   // explicit color, and the active style is the only one that changes it.
   assert.equal(active.props.style.borderBottomColor, 'var(--dsw-alias-label-primary)')
@@ -3398,24 +3460,22 @@ test('the key rows store a credential through the remote without echoing it', as
 test('advanced pages expose localization and formatting helpers', async () => {
   const pages = await loadPagesWithRecorder()
   const reasons: Record<string, string> = {
-    promote: 'tierReasonPromote',
-    demote: 'tierReasonDemote',
-    'l1-idle': 'tierReasonL1Idle',
-    'l2-idle': 'tierReasonL2Idle',
-    revive: 'tierReasonRevive',
-    forget: 'tierReasonForget',
-    pin: 'tierReasonPin',
-    unpin: 'tierReasonUnpin',
+    'promote-hits': 'roleReasonPromoteHits',
+    'core-idle': 'roleReasonCoreIdle',
+    'core-expired': 'roleReasonCoreExpired',
+    'project-idle': 'roleReasonProjectIdle',
   }
   for (const [reason, key] of Object.entries(reasons)) {
-    assert.equal(pages.tiers.reasonKey(reason), key)
+    assert.equal(pages.roles.reasonKey(reason), key)
   }
-  assert.equal(pages.tiers.reasonKey('manual'), 'tierReasonManual')
-  assert.equal(pages.tiers.reasonKey('unknown-action'), null)
+  assert.equal(pages.roles.reasonKey('unknown-reason'), null)
   const idT = (key: string): string => key
-  assert.equal(pages.tiers.tierLabel(idT, 1), 'tierL1')
-  assert.equal(pages.tiers.tierLabel(idT, 3), 'tierL3')
-  assert.equal(pages.tiers.tierLabel(idT, 9), 'L9')
+  assert.equal(pages.roles.roleLabel(idT, 'core'), 'roleCore')
+  assert.equal(pages.roles.roleLabel(idT, 'thread'), 'roleThread')
+  assert.equal(pages.roles.roleLabel(idT, 'nope'), 'nope')
+  assert.equal(pages.roles.pinModeLabel(idT, 'permanent'), 'pinModePermanent')
+  assert.equal(pages.roles.pinModeLabel(idT, 'decaying'), 'pinModeDecaying')
+  assert.equal(pages.roles.pinModeLabel(idT, 'odd'), 'odd')
 
   const vaultErrors: Record<string, string> = {
     'vault-wrong-passphrase': 'vaultErrorWrongPassphrase',

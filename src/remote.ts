@@ -180,11 +180,10 @@ export interface DreamSchedulerLike {
   isRunning(): boolean
 }
 
-/** One row of the tier board; never contains memory body text. */
-export interface TierBoardItem {
+/** One row of the role board; never contains memory body text. */
+export interface RoleBoardItem {
   id: string
   l0: string
-  tier: number
   scope: string
   kind: string
   importance: number
@@ -195,22 +194,27 @@ export interface TierBoardItem {
   pinMode: 'permanent' | 'decaying' | null
 }
 
-/** One recent tier transition read from the audit trail. */
-export interface TierBoardChange {
+/** One recent role transition read from the audit trail. */
+export interface RoleBoardChange {
   id: string
   l0: string
-  from: number
-  to: number
+  from: string
+  to: string
   reason: string
   at: number
 }
 
-/** The three-column board returned by `tierBoard`. */
-export interface TierBoardView {
-  counts: { l1: number; l2: number; l3: number; archived: number }
-  columns: { l1: TierBoardItem[]; l2: TierBoardItem[]; l3: TierBoardItem[] }
-  recentChanges: TierBoardChange[]
+/** The four-column board returned by `roleBoard`. */
+export interface RoleBoardView {
+  counts: { core: number; project: number; broad: number; thread: number; archived: number }
+  columns: {
+    core: RoleBoardItem[]
+    project: RoleBoardItem[]
+    broad: RoleBoardItem[]
+    thread: RoleBoardItem[]
+  }
   pinnedCount: number
+  recentChanges: RoleBoardChange[]
 }
 
 /** One vault entry as the UI sees it: metadata only, never a secret. */
@@ -596,17 +600,20 @@ const MAX_LIST_LIMIT = 100
 /** Cap of `getMemory` recent hits. */
 const MAX_RECENT_HITS = 20
 
-/** Default rows per tier column of `tierBoard`. */
-const DEFAULT_TIER_PAGE = 20
+/** Columns of `roleBoard`, in display order. */
+const ROLE_BOARD_COLUMNS = ['core', 'project', 'broad', 'thread'] as const
 
-/** Smallest accepted per-tier page size of `tierBoard`. */
-const MIN_TIER_PAGE = 5
+/** Default rows per role column of `roleBoard`. */
+const DEFAULT_ROLE_PAGE = 20
 
-/** Largest accepted per-tier page size of `tierBoard`. */
-const MAX_TIER_PAGE = 50
+/** Smallest accepted per-role page size of `roleBoard`. */
+const MIN_ROLE_PAGE = 5
 
-/** Newest tier transitions shown by `tierBoard`. */
-const RECENT_TIER_CHANGES = 20
+/** Largest accepted per-role page size of `roleBoard`. */
+const MAX_ROLE_PAGE = 50
+
+/** Newest role transitions shown by `roleBoard`. */
+const RECENT_ROLE_CHANGES = 20
 
 /** Default rows of `dreamHistory` and `vaultAudit`. */
 const DEFAULT_HISTORY_LIMIT = 20
@@ -641,17 +648,14 @@ const HEALTH_WAL_WARN_BYTES = 64 * 1024 * 1024
 /** Keys a sanitized audit detail must never copy (prototype pollution). */
 const FORBIDDEN_DETAIL_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
 
-/** Tier transitions `tierBoard.recentChanges` reads from the audit trail. */
-const TIER_CHANGE_ACTIONS = [
-  'promote',
-  'demote',
-  'l1-idle',
-  'l2-idle',
-  'revive',
-  'forget',
-  'pin',
-  'unpin',
-] as const
+/**
+ * Role transitions `roleBoard.recentChanges` reads from the audit trail.
+ *
+ * Only an audit row whose `detail.from`/`detail.to` name a role counts: the
+ * legacy v0.2 rows carry numeric physical tiers under the same action names and
+ * are filtered out, so the board never shows "2 → 1" as a role change.
+ */
+const ROLE_CHANGE_ACTIONS = ['promote', 'demote'] as const
 
 /** Remote methods exported on the `memory` namespace, in declaration order. */
 export const REMOTE_METHOD_NAMES = [
@@ -663,9 +667,7 @@ export const REMOTE_METHOD_NAMES = [
   'deleteMemory',
   'searchMemories',
   'stats',
-  'tierBoard',
-  'promote',
-  'demote',
+  'roleBoard',
   'pin',
   'restore',
   'vaultStatus',
@@ -889,13 +891,13 @@ function requiredId(value: unknown): string {
   return requiredText(value, 'id', 128)
 }
 
-/** Clamp the per-tier page size of `tierBoard`. */
-function perTierPage(value: unknown): number {
-  if (value === undefined) return DEFAULT_TIER_PAGE
+/** Clamp the per-role page size of `roleBoard`. */
+function perRolePage(value: unknown): number {
+  if (value === undefined) return DEFAULT_ROLE_PAGE
   if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw invalidInput('perTier', 'must be a finite number')
+    throw invalidInput('perRole', 'must be a finite number')
   }
-  return Math.min(MAX_TIER_PAGE, Math.max(MIN_TIER_PAGE, Math.floor(value)))
+  return Math.min(MAX_ROLE_PAGE, Math.max(MIN_ROLE_PAGE, Math.floor(value)))
 }
 
 /**
@@ -2137,21 +2139,20 @@ export class MemoryRemote extends TypertRemoteService {
     throw error
   }
 
-  /** One tier column of the board. */
-  private tierColumn(tier: number, perTier: number): TierBoardItem[] {
+  /** One role column of the board. */
+  private roleColumn(role: string, perRole: number): RoleBoardItem[] {
     const rows = this.deps.db
       .prepare(
-        `SELECT id, l0, tier, scope, kind, importance, last_hit_at, updated_at, pinned, pin_mode
+        `SELECT id, l0, scope, kind, importance, last_hit_at, updated_at, pinned, pin_mode
            FROM memories
-          WHERE status = 'active' AND tier = ?
+          WHERE status = 'active' AND role = ? AND kind <> ?
           ORDER BY updated_at DESC, id ASC
           LIMIT ?`,
       )
-      .all(tier, perTier) as Array<Record<string, unknown>>
+      .all(role, PROJECT_INDEX_KIND, perRole) as Array<Record<string, unknown>>
     return rows.map((row) => ({
       id: String(row.id ?? ''),
       l0: String(row.l0 ?? ''),
-      tier: finiteNumber(row.tier, tier),
       scope: String(row.scope ?? ''),
       kind: String(row.kind ?? ''),
       importance: finiteNumber(row.importance, 0),
@@ -2162,136 +2163,102 @@ export class MemoryRemote extends TypertRemoteService {
     }))
   }
 
-  /** Newest tier transitions recorded by the dream and manual paths. */
-  private tierChanges(): TierBoardChange[] {
-    const placeholders = TIER_CHANGE_ACTIONS.map(() => '?').join(', ')
+  /** Newest role transitions recorded by the A0 lifecycle pass. */
+  private roleChanges(): RoleBoardChange[] {
+    const actionPlaceholders = ROLE_CHANGE_ACTIONS.map(() => '?').join(', ')
+    const rolePlaceholders = ROLE_BOARD_COLUMNS.map(() => '?').join(', ')
+    // `json_valid` first: a hand-edited audit row must not turn the board into
+    // a SQLite "malformed JSON" failure. The role-string filter is what keeps
+    // the legacy numeric tier transitions off the board.
     const rows = this.deps.db
       .prepare(
-        `SELECT a.at AS at, a.action AS action, a.memory_id AS memory_id,
-                a.detail AS detail, m.l0 AS l0, m.tier AS current_tier
+        `SELECT a.at AS at, a.detail AS detail, a.memory_id AS memory_id, m.l0 AS l0
            FROM audit_log a
            LEFT JOIN memories m ON m.id = a.memory_id
-          WHERE a.action IN (${placeholders})
+          WHERE a.action IN (${actionPlaceholders})
+            AND json_valid(a.detail)
+            AND json_extract(a.detail, '$.from') IN (${rolePlaceholders})
+            AND json_extract(a.detail, '$.to') IN (${rolePlaceholders})
           ORDER BY a.id DESC
           LIMIT ?`,
       )
-      .all(...TIER_CHANGE_ACTIONS, RECENT_TIER_CHANGES) as Array<Record<string, unknown>>
+      .all(
+        ...ROLE_CHANGE_ACTIONS,
+        ...ROLE_BOARD_COLUMNS,
+        ...ROLE_BOARD_COLUMNS,
+        RECENT_ROLE_CHANGES,
+      ) as Array<Record<string, unknown>>
     return rows.map((row) => {
       const detail = jsonRecordOf(row.detail) ?? {}
-      const currentTier = finiteNumber(row.current_tier, 0)
       return {
         id: String(row.memory_id ?? ''),
         l0: String(row.l0 ?? ''),
-        from: finiteNumber(detail.from, currentTier),
-        to: finiteNumber(detail.to, currentTier),
-        reason: String(row.action ?? ''),
+        from: String(detail.from ?? ''),
+        to: String(detail.to ?? ''),
+        reason: typeof detail.reason === 'string' ? detail.reason : '',
         at: finiteNumber(row.at, 0),
       }
     })
   }
 
   /**
-   * Three-column tier board with counts and the recent transition trail.
+   * Four-column role board with counts and the recent role-transition trail.
    *
-   * Columns hold active memories only (archived rows are counted, not listed);
-   * `perTier` is clamped to 5..50 so one column can never flood the page.
+   * Columns hold active memories only (archived rows are counted, not listed)
+   * and leave the project index out: hundreds of per-file index rows would
+   * otherwise drown the real memories. `perRole` is clamped to 5..50 so one
+   * column can never flood the page. `recentChanges` lists audited role
+   * transitions only, never the legacy numeric tier moves.
    *
-   * @param input `{ perTier? }`.
+   * @param input `{ perRole? }`.
    * @param signal Caller cancellation.
-   * @returns Counts, columns and the newest audited tier transitions.
+   * @returns Counts per role, the four columns and the newest role changes.
    */
-  async tierBoard(input: unknown, signal?: AbortSignal): Promise<TierBoardView> {
+  async roleBoard(input: unknown, signal?: AbortSignal): Promise<RoleBoardView> {
     throwIfAborted(signal)
     const raw = input === undefined ? {} : recordOf(input, 'input')
-    const perTier = perTierPage(raw.perTier)
-    const counts = { l1: 0, l2: 0, l3: 0, archived: 0 }
+    const perRole = perRolePage(raw.perRole)
+    const counts: RoleBoardView['counts'] = {
+      core: 0,
+      project: 0,
+      broad: 0,
+      thread: 0,
+      archived: 0,
+    }
     for (const row of this.deps.db
-      .prepare('SELECT status, tier, COUNT(*) AS total FROM memories GROUP BY status, tier')
-      .all() as Array<Record<string, unknown>>) {
+      .prepare(
+        `SELECT role, COUNT(*) AS total
+           FROM memories
+          WHERE status = 'active' AND kind <> ?
+          GROUP BY role`,
+      )
+      .all(PROJECT_INDEX_KIND) as Array<Record<string, unknown>>) {
       const total = finiteNumber(row.total, 0)
-      const status = String(row.status ?? '')
-      const tier = finiteNumber(row.tier, 0)
-      if (status === 'archived') counts.archived += total
-      else if (status === 'active') {
-        if (tier === 1) counts.l1 += total
-        else if (tier === 2) counts.l2 += total
-        else if (tier === 3) counts.l3 += total
+      const role = String(row.role ?? '')
+      if (role === 'core' || role === 'project' || role === 'broad' || role === 'thread') {
+        counts[role] += total
       }
     }
-    const pinned = this.deps.db
-      .prepare('SELECT COUNT(*) AS total FROM memories WHERE pinned = 1')
+    const archived = this.deps.db
+      .prepare("SELECT COUNT(*) AS total FROM memories WHERE status = 'archived'")
       .get() as { total?: unknown } | undefined
+    counts.archived = finiteNumber(archived?.total, 0)
+    // The project index's `pinned = 1` is the dream exemption, not a user pin;
+    // counting it would report hundreds of pins the user never made.
+    const pinned = this.deps.db
+      .prepare('SELECT COUNT(*) AS total FROM memories WHERE pinned = 1 AND kind <> ?')
+      .get(PROJECT_INDEX_KIND) as { total?: unknown } | undefined
     return {
       counts,
       columns: {
-        l1: this.tierColumn(1, perTier),
-        l2: this.tierColumn(2, perTier),
-        l3: this.tierColumn(3, perTier),
+        core: this.roleColumn('core', perRole),
+        project: this.roleColumn('project', perRole),
+        broad: this.roleColumn('broad', perRole),
+        thread: this.roleColumn('thread', perRole),
       },
-      recentChanges: this.tierChanges(),
       pinnedCount: finiteNumber(pinned?.total, 0),
+      recentChanges: this.roleChanges(),
     }
-  }
-
-  /**
-   * Move one active, unpinned memory one tier up or down.
-   *
-   * @param id Memory id.
-   * @param delta `-1` promotes, `1` demotes.
-   * @returns The new tier, already committed with its audit row.
-   */
-  private moveTier(id: string, delta: -1 | 1): { ok: boolean; tier: number } {
-    return this.inTransaction(() => {
-      const row = getMemoryRow(this.deps.db, id)
-      if (row === undefined) throw notFound(id)
-      if (row.status !== 'active' || row.pinned) {
-        throw invalidInput('id', 'must be an active, unpinned memory')
-      }
-      const target = row.tier + delta
-      if (target < 1) throw invalidInput('tier', 'is already the top tier')
-      if (target > 3) throw invalidInput('tier', 'is already the coldest tier')
-      const result = this.deps.db
-        .prepare(
-          "UPDATE memories SET tier = ? WHERE id = ? AND status = 'active' AND pinned = 0",
-        )
-        .run(target, id)
-      if (Number(result.changes) === 0) {
-        throw invalidInput('id', 'must be an active, unpinned memory')
-      }
-      this.audit({
-        actor: 'ui',
-        action: delta < 0 ? 'promote' : 'demote',
-        memoryId: id,
-        detail: { from: row.tier, to: target, source: 'manual' },
-      })
-      return { ok: true, tier: target }
-    })
-  }
-
-  /**
-   * Promote one memory to a warmer tier (an active, unpinned row only).
-   *
-   * @param input `{ id }`.
-   * @param signal Caller cancellation.
-   * @returns `{ ok, tier }`; L1 cannot be promoted further.
-   */
-  async promote(input: unknown, signal?: AbortSignal): Promise<{ ok: boolean; tier: number }> {
-    throwIfAborted(signal)
-    const record = recordOf(input, 'input')
-    return this.moveTier(requiredId(record.id), -1)
-  }
-
-  /**
-   * Demote one memory to a colder tier (an active, unpinned row only).
-   *
-   * @param input `{ id }`.
-   * @param signal Caller cancellation.
-   * @returns `{ ok, tier }`; L3 cannot be demoted further.
-   */
-  async demote(input: unknown, signal?: AbortSignal): Promise<{ ok: boolean; tier: number }> {
-    throwIfAborted(signal)
-    const record = recordOf(input, 'input')
-    return this.moveTier(requiredId(record.id), 1)
   }
 
   /**

@@ -53,9 +53,7 @@ window.__ModuleLoader__.load({
       { method: 'deleteMemory', parameters: ['input'] },
       { method: 'searchMemories', parameters: ['input'] },
       { method: 'stats', parameters: [] },
-      { method: 'tierBoard', parameters: ['input'] },
-      { method: 'promote', parameters: ['input'] },
-      { method: 'demote', parameters: ['input'] },
+      { method: 'roleBoard', parameters: ['input'] },
       { method: 'pin', parameters: ['input'] },
       { method: 'restore', parameters: ['input'] },
       { method: 'vaultStatus', parameters: [] },
@@ -77,7 +75,7 @@ window.__ModuleLoader__.load({
     /** Tabs of the main memory panel, in display order. */
     const TABS = [
       { key: 'memories', labelKey: 'tabMemories' },
-      { key: 'tiers', labelKey: 'tabTiers' },
+      { key: 'roles', labelKey: 'tabRoles' },
       { key: 'vault', labelKey: 'tabVault' },
       { key: 'dream', labelKey: 'tabDream' },
     ]
@@ -250,8 +248,8 @@ window.__ModuleLoader__.load({
       function MemoryTabsPage(props) {
         const [active, setActive] = React.useState('memories')
         const activePage =
-          active === 'tiers'
-            ? pages.tiers.TiersPage
+          active === 'roles'
+            ? pages.roles.RolesPage
             : active === 'vault'
               ? pages.vault.VaultPage
               : active === 'dream'
