@@ -114,6 +114,10 @@ lost-keyfile 状态，而不是在旧行上静默初始化新库。需要可恢�
 ## 7. 导出与备份
 
 - 文档包含全部记忆文本列、tags、provenance、计数与时间戳、全部链接，以及 Vault 条目元数据。
+- `version: 1` 文档的记忆行携带三个**可选**生命周期字段：`role`、`pinMode`、`coreUntil`。旧版本写出的
+  文档缺这三个字段仍可导入：role 由 `scope`/`kind` 推导（thread digest 为 `thread`、project index 行为
+  `broad`、project scope 为 `project`、其余为 `broad`），`pinned` 行没有 pinMode 时按 `decaying` 落地。
+  反过来不保证：旧版本插件不保证能读新版本写出的文档。
 - 文档**永不**包含向量、命中历史、审计行、梦境运行、Vault 密文、nonce、tag、fingerprint 或明文
   secret。测试会用 canary secret 与已存 blob 字节深度扫描导出字符串。
 - 只要给了 `passphrase`，整个文档都用全新 scrypt salt 派生的密钥做 AES-256-GCM 封装

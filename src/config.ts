@@ -208,7 +208,15 @@ export const Config = z.object({
       /**
        * Literal phrases that force a turn's candidates to be kept even when the
        * extractor marked them `keep: false` (an explicit "remember this").
-       * Matching is a case-insensitive substring test on the assembled turn text.
+       *
+       * Matching scans the current turn's **user** texts only (role = `user`;
+       * an assistant's "remember this" never forces a write) and is a
+       * case-insensitive substring test: both sides are lowercased and
+       * `String.includes` decides, so there is no word-boundary or whole-word
+       * rule, and an entry that is only whitespace is ignored. A hit sets
+       * `keep: true` for the whole batch and raises importance to at least 0.7;
+       * the admission thresholds (`minImportance`, `minConfidence`,
+       * `minTextLength`) still apply.
        */
       triggerWords: z.array(z.string()).default([
         '记住',

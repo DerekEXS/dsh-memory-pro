@@ -138,6 +138,12 @@ reports the referenced ids without touching the vault.
 
 - A document contains every memory text column, tags, provenance, counters and timestamps, all links,
   and vault entry metadata.
+- Memory rows of a `version: 1` document carry three **optional** lifecycle fields: `role`,
+  `pinMode` and `coreUntil`. A document written by an older build omits them and still imports: the
+  role is derived from `scope`/`kind` (thread digests are `thread`, project index rows are `broad`,
+  project-scope rows are `project`, everything else is `broad`) and a `pinned` row without a pin mode
+  lands as `decaying`. The reverse is not guaranteed: an older build is not promised to read a
+  document written by a newer one.
 - A document **never** contains embeddings, hit history, audit rows, dream runs, vault ciphertext,
   nonces, tags, fingerprints or plaintext secrets. Tests deep-scan the exported strings for a canary
   secret and for the stored blob bytes.
