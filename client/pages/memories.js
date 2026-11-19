@@ -53,6 +53,9 @@ const KIND_LABEL = {
 /** Locale keys of the scope labels. */
 const SCOPE_LABEL = { global: 'scopeGlobal', user: 'scopeUser', project: 'scopeProject' }
 
+/** Locale keys of the retrieval-role labels. */
+const ROLE_LABEL = { core: 'roleCore', project: 'roleProject', broad: 'roleBroad', thread: 'roleThread' }
+
 /** Locale keys of the status labels. */
 const STATUS_LABEL = { active: 'statusActive', archived: 'statusArchived' }
 
@@ -485,7 +488,7 @@ function listInputOf(query, filters, tags, limit, offset) {
   const input = { status: filters.status === '' ? 'active' : filters.status, limit, offset }
   if (query !== '') input.query = query
   if (filters.scope !== '') input.scope = filters.scope
-  if (filters.tier !== '') input.tier = Number(filters.tier)
+  if (filters.role !== '') input.role = filters.role
   if (filters.kind !== '') input.kind = filters.kind
   if (filters.project !== '') input.project = filters.project
   if (tags.length > 0) input.tags = tags
@@ -503,7 +506,7 @@ function MemoriesPage(props) {
   const [query, setQuery] = React.useState('')
   const [filters, setFilters] = React.useState({
     scope: '',
-    tier: '',
+    role: '',
     kind: '',
     status: 'active',
     project: '',
@@ -525,7 +528,7 @@ function MemoriesPage(props) {
       t,
       query,
       filters.scope,
-      filters.tier,
+      filters.role,
       filters.kind,
       filters.status,
       filters.project,
@@ -537,7 +540,7 @@ function MemoriesPage(props) {
   const dependencies = [
     query,
     filters.scope,
-    filters.tier,
+    filters.role,
     filters.kind,
     filters.status,
     filters.project,
@@ -590,7 +593,7 @@ function MemoriesPage(props) {
   const resetAll = () => {
     setQueryDraft('')
     setQuery('')
-    setFilters({ scope: '', tier: '', kind: '', status: 'active', project: '' })
+    setFilters({ scope: '', role: '', kind: '', status: 'active', project: '' })
     setProjectDraft('')
     setTags([])
     setTagsDraft('')
@@ -608,7 +611,11 @@ function MemoriesPage(props) {
       label: t('colMemory'),
       render: (row) => h('div', null, row.l0, row.pinned ? h(Badge, { tone: 'on' }, t('pinned')) : null),
     },
-    { key: 'tier', label: t('colTier'), render: (row) => `L${row.tier}` },
+    {
+      key: 'role',
+      label: t('roleLabel'),
+      render: (row) => h(Badge, null, labelled(t, ROLE_LABEL, row.role)),
+    },
     { key: 'scope', label: t('colScope'), render: (row) => labelled(t, SCOPE_LABEL, row.scope) },
     { key: 'kind', label: t('colKind'), render: (row) => labelled(t, KIND_LABEL, row.kind) },
     { key: 'importance', label: t('colImportance'), render: (row) => formatScore(row.importance) },
@@ -653,11 +660,11 @@ function MemoriesPage(props) {
         },
       ),
       h(Select, {
-        value: filters.tier,
-        options: [{ value: '', label: t('allTiers') }].concat(
-          ['1', '2', '3'].map((value) => ({ value, label: `L${value}` })),
+        value: filters.role,
+        options: [{ value: '', label: t('allRoles') }].concat(
+          Object.keys(ROLE_LABEL).map((value) => ({ value, label: t(ROLE_LABEL[value]) })),
         ),
-        onChange: (value) => setFilter('tier', value),
+        onChange: (value) => setFilter('role', value),
       }),
       h(Select, {
         value: filters.kind,

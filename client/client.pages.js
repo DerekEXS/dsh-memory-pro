@@ -1709,6 +1709,9 @@ window.__ModuleLoader__.load({
         /** Locale keys of the scope labels. */
         const SCOPE_LABEL = { global: 'scopeGlobal', user: 'scopeUser', project: 'scopeProject' }
 
+        /** Locale keys of the retrieval-role labels. */
+        const ROLE_LABEL = { core: 'roleCore', project: 'roleProject', broad: 'roleBroad', thread: 'roleThread' }
+
         /** Locale keys of the status labels. */
         const STATUS_LABEL = { active: 'statusActive', archived: 'statusArchived' }
 
@@ -2141,7 +2144,7 @@ window.__ModuleLoader__.load({
           const input = { status: filters.status === '' ? 'active' : filters.status, limit, offset }
           if (query !== '') input.query = query
           if (filters.scope !== '') input.scope = filters.scope
-          if (filters.tier !== '') input.tier = Number(filters.tier)
+          if (filters.role !== '') input.role = filters.role
           if (filters.kind !== '') input.kind = filters.kind
           if (filters.project !== '') input.project = filters.project
           if (tags.length > 0) input.tags = tags
@@ -2159,7 +2162,7 @@ window.__ModuleLoader__.load({
           const [query, setQuery] = React.useState('')
           const [filters, setFilters] = React.useState({
             scope: '',
-            tier: '',
+            role: '',
             kind: '',
             status: 'active',
             project: '',
@@ -2181,7 +2184,7 @@ window.__ModuleLoader__.load({
               t,
               query,
               filters.scope,
-              filters.tier,
+              filters.role,
               filters.kind,
               filters.status,
               filters.project,
@@ -2193,7 +2196,7 @@ window.__ModuleLoader__.load({
           const dependencies = [
             query,
             filters.scope,
-            filters.tier,
+            filters.role,
             filters.kind,
             filters.status,
             filters.project,
@@ -2246,7 +2249,7 @@ window.__ModuleLoader__.load({
           const resetAll = () => {
             setQueryDraft('')
             setQuery('')
-            setFilters({ scope: '', tier: '', kind: '', status: 'active', project: '' })
+            setFilters({ scope: '', role: '', kind: '', status: 'active', project: '' })
             setProjectDraft('')
             setTags([])
             setTagsDraft('')
@@ -2264,7 +2267,11 @@ window.__ModuleLoader__.load({
               label: t('colMemory'),
               render: (row) => h('div', null, row.l0, row.pinned ? h(Badge, { tone: 'on' }, t('pinned')) : null),
             },
-            { key: 'tier', label: t('colTier'), render: (row) => `L${row.tier}` },
+            {
+              key: 'role',
+              label: t('roleLabel'),
+              render: (row) => h(Badge, null, labelled(t, ROLE_LABEL, row.role)),
+            },
             { key: 'scope', label: t('colScope'), render: (row) => labelled(t, SCOPE_LABEL, row.scope) },
             { key: 'kind', label: t('colKind'), render: (row) => labelled(t, KIND_LABEL, row.kind) },
             { key: 'importance', label: t('colImportance'), render: (row) => formatScore(row.importance) },
@@ -2309,11 +2316,11 @@ window.__ModuleLoader__.load({
                 },
               ),
               h(Select, {
-                value: filters.tier,
-                options: [{ value: '', label: t('allTiers') }].concat(
-                  ['1', '2', '3'].map((value) => ({ value, label: `L${value}` })),
+                value: filters.role,
+                options: [{ value: '', label: t('allRoles') }].concat(
+                  Object.keys(ROLE_LABEL).map((value) => ({ value, label: t(ROLE_LABEL[value]) })),
                 ),
-                onChange: (value) => setFilter('tier', value),
+                onChange: (value) => setFilter('role', value),
               }),
               h(Select, {
                 value: filters.kind,
@@ -4028,7 +4035,7 @@ window.__ModuleLoader__.load({
         "search": "Search",
         "searchPlaceholder": "Search memories",
         "allScopes": "All scopes",
-        "allTiers": "All tiers",
+        "allRoles": "All roles",
         "allKinds": "All kinds",
         "filterTags": "Filter by tag",
         "filterProject": "Project key",
@@ -4052,7 +4059,7 @@ window.__ModuleLoader__.load({
         "lastDreamLabel": "Last dream",
         "pinned": "Pinned",
         "colMemory": "Memory",
-        "colTier": "Tier",
+        "roleLabel": "Role",
         "colScope": "Scope",
         "colKind": "Kind",
         "colImportance": "Importance",
@@ -4071,7 +4078,11 @@ window.__ModuleLoader__.load({
         "kindLabel": "Kind",
         "categoryLabel": "Category",
         "confidenceLabel": "Confidence",
-        "tierLabel": "Tier",
+        "tierLabel": "Injection tier (budget)",
+        "roleCore": "Core",
+        "roleProject": "Project",
+        "roleBroad": "Broad",
+        "roleThread": "Thread",
         "scopeLabel": "Scope",
         "statusLabel": "Status",
         "projectKeyLabel": "Project",
@@ -4410,7 +4421,7 @@ window.__ModuleLoader__.load({
         "search": "搜索",
         "searchPlaceholder": "搜索记忆",
         "allScopes": "全部范围",
-        "allTiers": "全部层级",
+        "allRoles": "全部角色",
         "allKinds": "全部类型",
         "filterTags": "按标签筛选",
         "filterProject": "项目键",
@@ -4434,7 +4445,7 @@ window.__ModuleLoader__.load({
         "lastDreamLabel": "上次梦境维护",
         "pinned": "已固定",
         "colMemory": "记忆",
-        "colTier": "层级",
+        "roleLabel": "角色",
         "colScope": "范围",
         "colKind": "类型",
         "colImportance": "重要度",
@@ -4453,7 +4464,11 @@ window.__ModuleLoader__.load({
         "kindLabel": "类型",
         "categoryLabel": "分类",
         "confidenceLabel": "置信度",
-        "tierLabel": "层级",
+        "tierLabel": "注入层级（预算）",
+        "roleCore": "核心",
+        "roleProject": "项目",
+        "roleBroad": "通用",
+        "roleThread": "线程",
         "scopeLabel": "范围",
         "statusLabel": "状态",
         "projectKeyLabel": "项目",

@@ -43,6 +43,7 @@ import { buildFtsMatch, searchFts } from './store/fts.ts'
 import { loadMemoriesByIds } from './store/hits.ts'
 import {
   MEMORY_KINDS,
+  MEMORY_ROLES,
   MEMORY_SCOPES,
   buildSearchText,
   deleteMemory as deleteMemoryRow,
@@ -1565,8 +1566,10 @@ export class MemoryRemote extends TypertRemoteService {
    * SQL filters narrow the page before the limit is applied, so `total` counts
    * every match. `tags` matches rows carrying **any** of the requested tags
    * (JSON1 `json_each` exists-check against the stored JSON array); `project`
-   * matches the exact project key. An empty or tokenless query returns an empty
-   * page.
+   * matches the exact project key. `role` narrows the page to one retrieval
+   * role (the same condition `searchFts` applies), while `tier` stays as the
+   * physical-pool filter for tools and tests. An empty or tokenless query
+   * returns an empty page.
    *
    * @param input Filters, optional query and paging.
    * @param signal Caller cancellation.
@@ -1579,6 +1582,7 @@ export class MemoryRemote extends TypertRemoteService {
     const scope = optionalScope(raw.scope)
     const kind = optionalKind(raw.kind)
     const tier = optionalTier(raw.tier)
+    const role = optionalRole(raw.role)
     const project =
       raw.project === undefined ? undefined : requiredText(raw.project, 'project', 1024)
     const tags = raw.tags === undefined ? undefined : tagList(raw.tags)
@@ -1617,6 +1621,10 @@ export class MemoryRemote extends TypertRemoteService {
     if (tier !== undefined) {
       conditions.push('m.tier = ?')
       parameters.push(tier)
+    }
+    if (role !== undefined) {
+      conditions.push('m.role = ?')
+      parameters.push(role)
     }
     if (project !== undefined) {
       conditions.push('m.project_key = ?')
@@ -3100,6 +3108,13 @@ function optionalTier(value: unknown): number | undefined {
   if (value === undefined) return undefined
   if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 3) return value
   throw invalidInput('tier', 'must be 1, 2 or 3')
+}
+
+/** Validate an optional retrieval-role filter. */
+function optionalRole(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value === 'string' && (MEMORY_ROLES as readonly string[]).includes(value)) return value
+  throw invalidInput('role', `must be one of ${MEMORY_ROLES.join(', ')}`)
 }
 
 /** Require a string query (empty allowed for search). */

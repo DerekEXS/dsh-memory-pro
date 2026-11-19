@@ -548,6 +548,38 @@ test('listMemories rejects an unknown status, scope, tier, kind or bad input', a
   }
 })
 
+test('listMemories filters by role and rejects an unknown role', async () => {
+  const fixture = makeFixture()
+  try {
+    const ids = seed(fixture)
+    // `core` is never derived from scope/kind: an explicit pin or a lifecycle
+    // decision writes it, so seed that state to exercise the filter.
+    fixture.db.prepare("UPDATE memories SET role = 'core' WHERE id = ?").run(ids.globalId)
+
+    const core = await fixture.remote.listMemories({ role: 'core' })
+    assert.equal(core.total, 1)
+    assert.deepEqual(
+      core.items.map((row) => row.id),
+      [ids.globalId],
+    )
+    assert.equal(core.items[0]!.role, 'core')
+    assert.equal((await fixture.remote.listMemories({ role: 'project' })).total, 1)
+    // The remaining broad row is the archived preference, so the status filter
+    // still applies after the role condition.
+    assert.equal((await fixture.remote.listMemories({ role: 'broad' })).total, 0)
+    assert.equal((await fixture.remote.listMemories({ role: 'broad', status: 'all' })).total, 1)
+    assert.equal((await fixture.remote.listMemories({ role: 'thread' })).total, 0)
+
+    await assert.rejects(
+      () => fixture.remote.listMemories({ role: 'nope' } as never),
+      (error: unknown) =>
+        error instanceof RemoteError && error.code === 'memory/invalid-input',
+    )
+  } finally {
+    fixture.db.close()
+  }
+})
+
 test('getMemory returns the full row and recent hits, and reports an unknown id', async () => {
   const fixture = makeFixture()
   try {
@@ -914,6 +946,14 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   const memoriesSource = readFileSync(join(root, 'client', 'pages', 'memories.js'), 'utf8')
   // Restore is its own Host path: it keeps the tier and role and writes no pin,
   // so a project-scoped row (which `pin` refuses) can come back too.
+  // v0.3.2 presents the retrieval role in the list and filters by it; the
+  // physical tier only survives in the detail panel as the injection budget.
+  for (const marker of ['roleCore', 'roleProject', 'roleBroad', 'roleThread']) {
+    assert.ok(memoriesSource.includes(marker), `memories.js renders ${marker}`)
+  }
+  assert.equal(memoriesSource.includes("t('allTiers')"), false, 'the tier filter is gone')
+  assert.equal(memoriesSource.includes("t('colTier')"), false, 'the Tier column is gone')
+  assert.ok(memoriesSource.includes("t('tierLabel')"), 'the detail panel still explains the tier')
   assert.ok(memoriesSource.includes("'restore'"), 'archived memories are restored through restore')
   const restoreHandler = memoriesSource.slice(
     memoriesSource.indexOf('const onRestore'),
