@@ -5,6 +5,40 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.3.2 — 2026-11-19
+
+### Changed
+
+- The UI shows roles, not the old tier hierarchy. The Memories table has a `Role` column and a role
+  filter (`core`/`project`/`broad`/`thread`) instead of the `Tier` column and tier filter; the Tiers
+  tab is replaced by a **Roles** board with one column per role, per-role counts, a pinned count, a
+  pin/unpin action with a lifetime, and the recent role transitions. `L1`/`L2`/`L3` now appear only
+  where they still mean something: the injection-budget line in the memory detail and the store-health
+  summary.
+- The physical tier wording in the dream page is disambiguated: `Mechanical tier changes` (the
+  mechanical phase) is listed separately from `Role changes` (dream phase A0).
+
+### Removed
+
+- The read-only tier board and its client entry points: `tierBoard`, `promote` and `demote` are gone
+  from the remote surface, `client/pages/tiers.js` is deleted, and the manual tier nudging that only
+  that page used is gone. Role changes now come from pin/unpin, restore and dream phase A0 only.
+
+### Added
+
+- End-to-end pin lifecycle tests: `untilDays` expiry demotion (keyed and keyless targets),
+  `permanent` pins that never decay, `permanent + untilDays` honouring the explicit expiry,
+  `memory_restore` bringing an archived project-scoped memory back into injection, and the no-op
+  semantics of unpinning a row that is not pinned.
+
+### Docs
+
+- `triggerWords` documents the implemented matching rule (user turns only); the export format section
+  states that `role`/`pinMode`/`coreUntil` are optional row fields, that older documents still import,
+  and that older plugin versions are not guaranteed to read a newer document.
+- README (both languages) describes roles as the user-facing model and keeps L1/L2/L3 as budget and
+  cold-pool bookkeeping.
+
 ## 0.3.1 — 2026-11-19
 
 ### Added

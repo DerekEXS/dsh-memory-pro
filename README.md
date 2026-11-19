@@ -20,9 +20,11 @@ DSH credential store, and the encrypted vault uses only `node:crypto`.
 
 - **Cross-session memory** with a cap of 5 extracted candidates per turn, admission thresholds,
   embedding-based dedupe and a provenance trail back to the source session/message.
-- **Three tiers**: L1 is injected automatically, L2 is the working set, L3 is the cold pool.
-  Promotion, demotion, revival and forgetting are driven by recorded hits and configurable
-  thresholds. A pinned memory is exempt from every automatic transition.
+- **Roles decide visibility**: `core` (only from an explicit pin — injected every turn, `decaying` or
+  `permanent`), `project` (injected by project key), `broad` (retrieved on demand) and `thread`
+  (thread digests). Real use drives the transitions: hits promote a keyed `broad` memory to `project`,
+  dream phase A0 demotes idle or expired pins, and writing never declares a memory constitution-level.
+  The physical L1/L2/L3 tiers remain as injection-budget and cold-pool bookkeeping.
 - **Retrieval** that fuses FTS5 (with CJK bigram tokenization) and vector similarity through RRF,
   applies decay/importance/MMR, and optionally reranks through a provider. Every model dependency is
   optional: without embedding/rerank the search degrades to keywords instead of failing.
@@ -46,7 +48,7 @@ DSH credential store, and the encrypted vault uses only `node:crypto`.
 - **Import/export**: JSON backup of memories and links with optional whole-document passphrase
   encryption and an optional passphrase-encrypted vault secrets blob. Exports deliberately exclude
   embeddings, hit history, audit rows and dream runs.
-- **Web UI**: a settings section and a Memory panel with Memories, Tiers, Vault and Dream & health
+- **Web UI**: a settings section and a Memory panel with Memories, Roles, Vault and Dream & health
   tabs.
 - **No telemetry, no network on load**: providers are only contacted when a feature needs them.
 
@@ -200,7 +202,7 @@ after the plugin reloads; every other value is read from the plugin configuratio
 | --- | --- |
 | Settings → Memory | Editable embedding, rerank and extraction model routes (endpoint, model, credential reference, tuning) with per-provider "Save API key" rows, plus injection, retrieval, project and dream settings; vault state is shown read-only. |
 | Memory → Memories | Search and filter, paginate, open a memory, edit text/tags/importance, delete, restore archived rows. Viewing a memory is not counted as a hit. |
-| Memory → Tiers | L1/L2/L3 columns, manual promote/demote, pin/unpin, recent tier transitions, "run dream now". |
+| Memory → Roles | core/project/broad/thread columns with per-role counts, pin/unpin with a lifetime, recent role transitions, "run dream now". |
 | Memory → Vault | Create/unlock/lock the vault, list entry metadata, add/rotate/delete entries, edit host allowlists, read the vault audit log, and use the backup section to download a backup document or import one (optional passphrase). Secrets are never displayed. |
 | Memory → Dream & health | Store/vault/provider health, alerts, recent hits, stored dream-run history and a manual run button. |
 
@@ -222,12 +224,16 @@ same scope, deduplicated by a model decision (with a similarity fallback), and s
 transaction with their audit rows. If the model is unavailable, extraction is skipped and manual
 `memory_save` still works.
 
-### Three tiers and dream
+### Roles, tiers and dream
 
-- **L1**: injected automatically on each user turn; promoted by hits and importance.
-- **L2**: the default working set.
-- **L3**: the cold pool; searched as a fallback and revived on a relevant hit.
+- **core**: only an explicit pin creates it; injected every turn and exempt from idle decay, with a
+  `decaying` (default) or `permanent` lifetime and an optional `untilDays` expiry.
+- **project**: the working role for keyed writes; injected when the session cwd matches the key.
+- **broad**: everything else; retrieved on demand and promoted to `project` by real hits.
+- **thread**: per-thread digests; machine-managed and never pinned.
 - **Archived**: forgotten after `tiers.forgetAfterDays`; reversible through the UI Restore or `memory_restore`, and `memory_pin` revives an archived row it is allowed to pin.
+- **L1/L2/L3** are no longer a user-facing hierarchy: they only describe the injection budget and the
+  cold pool. Role changes come from pin/unpin, restore and dream phase A0.
 
 Dream runs on a daily schedule (`dream.dailyAt`, default 04:00), after `dream.idleMinutes` of
 inactivity, or manually. The mechanical phase applies tier rules, prunes old hits, optimizes FTS and

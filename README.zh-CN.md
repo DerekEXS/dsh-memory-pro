@@ -16,8 +16,10 @@
 
 - **跨会话记忆**：每轮最多抽取 5 条候选，经过准入门槛、向量相似度去重与模型判重，并保留指回来源
   会话/消息的 provenance。
-- **三级记忆**：L1 自动注入、L2 工作集、L3 冷池；晋升、降级、复活与遗忘由命中记录和可配置阈值驱动，
-  pin 住的记忆豁免所有自动迁移。
+- **角色决定可见性**：`core`（只由显式 pin 产生；每轮注入，分 `decaying` / `permanent` 两种期限）、
+  `project`（按 project key 注入）、`broad`（按需检索）与 `thread`（线程摘要）。迁移由真实使用驱动：
+  命中把带 key 的 `broad` 升为 `project`，梦境 A0 把闲置或到期的 pin 降级；写入侧再也不能自称宪法级。
+  物理 L1/L2/L3 只保留「注入预算 / 冷池」的含义。
 - **检索**：FTS5（中文按 bigram 分词）与向量相似度经 RRF 融合，再做时间衰减/重要度/MMR，可选调用
   rerank provider。所有模型依赖都可缺失：没有 embedding/rerank 时退化为关键词检索，而不是失败。
 - **可选 LanceDB 冷池镜像**：打开 `retrieval.cold.enabled` 并安装可选依赖 `@lancedb/lancedb`
@@ -34,7 +36,7 @@
   与有预算的语义段（去重合并、SUPERSEDE、摘要重写、项目重索引），运行报告写入 `dream_runs`。
 - **导入导出**：记忆与链接的 JSON 备份，可选用 passphrase 整体加密，可选导出 passphrase 加密的
   Vault secrets blob。导出**不包含**向量、命中历史、审计行与梦境运行记录。
-- **Web UI**：设置区 + Memory 面板（Memories / Tiers / Vault / Dream & health 四个标签页）。
+- **Web UI**：设置区 + Memory 面板（Memories / Roles / Vault / Dream & health 四个标签页）。
 - **无遥测、加载时不联网**：只有功能真正需要时才联系 provider。
 
 ---
@@ -180,7 +182,7 @@ store。逐项说明、各 provider 示例与凭据模型见 [docs/zh/configurat
 | --- | --- |
 | 设置 → 记忆 | 可编辑向量嵌入、重排序与记忆抽取三条模型路由（端点、模型、凭据引用名与调参），每类提供「保存 API 密钥」行；另有注入、检索、项目与梦境设置；保险库状态只读展示。 |
 | 记忆 → Memories | 搜索过滤、分页、查看详情、编辑文本/tags/importance、删除、恢复归档。查看详情不计命中。 |
-| 记忆 → Tiers | L1/L2/L3 三列、手动升/降级、pin/unpin、最近迁移流水、"立即运行梦境"。 |
+| 记忆 → Roles | core/project/broad/thread 四列与计数、pin/unpin（可选期限）、最近角色迁移流水、"立即运行梦境"。 |
 | 记忆 → Vault | 创建/解锁/锁定保险库、查看条目元数据、添加/轮换/删除、编辑域名 allowlist、查看保险库审计日志，以及用备份区块下载备份文档或导入备份（可填 passphrase）。secret 永不显示。 |
 | 记忆 → Dream & health | 库/保险库/provider 健康、告警、最近命中、梦境运行历史与手动运行按钮。 |
 
@@ -199,12 +201,16 @@ store。逐项说明、各 provider 示例与凭据模型见 [docs/zh/configurat
 条候选通过准入门槛，做 embedding、与同 scope 记忆比对、由模型判重（相似度兜底），最后在一个事务里
 连同审计行写入。模型不可用时跳过自动抽取，手动 `memory_save` 仍然可用。
 
-### 三级与梦境
+### 角色、层级与梦境
 
-- **L1**：每个用户轮自动注入；按命中与重要度晋升。
-- **L2**：默认工作集。
-- **L3**：冷池；作为检索回退，并在相关命中时复活。
+- **core**：只有显式 pin 会产生；每轮注入、豁免闲置衰减，期限为 `decaying`（默认）或 `permanent`，
+  可带 `untilDays` 显式到期。
+- **project**：带 key 的默认工作角色；会话 cwd 命中 key 时注入。
+- **broad**：其余记忆；按需检索，被真实命中后升级为 `project`。
+- **thread**：线程摘要；机器管理，永不 pin。
 - **Archived**：超过 `tiers.forgetAfterDays` 后归档/遗忘；可通过 UI 的 Restore 或 `memory_restore` 恢复，`memory_pin` 也能复活它有权 pin 的归档行。
+- **L1/L2/L3** 不再是用户可读的层级：它们只表示注入预算与冷池。角色变更只来自 pin/unpin、restore
+  与梦境 A0。
 
 梦境在每日 `dream.dailyAt`（默认 04:00）、空闲 `dream.idleMinutes` 后或手动触发。机械段执行分级
 规则、裁剪过期命中、FTS optimize 与 VACUUM；语义段在 `dream.llmMaxCalls` / `dream.llmMaxTokens`
