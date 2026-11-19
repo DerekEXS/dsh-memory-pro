@@ -83,6 +83,11 @@ The pin state is stored on the memory row:
 | `core_until` | epoch milliseconds \| `NULL` | Explicit expiry set by `untilDays`; it overrides the inactivity rule. |
 | `role` | `core` only with a pin | A core memory is injected every turn within the `injection.l1MaxTokens` budget. |
 
+`permanent` exempts a pin from idle decay only: an explicit `core_until` still wins, so
+`permanent + untilDays` demotes on that date while `permanent` without `untilDays` never demotes. Pinning
+also stamps `last_used_at` with the pin time, so a `decaying` pin restarts its `dream.coreDecayDays`
+window instead of inheriting the row's older clock.
+
 All other role changes are behavior-driven, applied by dream phase A0 from real use only (tool and
 manual hits; injections never count):
 

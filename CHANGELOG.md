@@ -5,6 +5,37 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.3.1 — 2026-11-19
+
+### Added
+
+- Dream history shows the model route each semantic phase actually used. A run stores
+  `semantic.route: { provider, model }`; `DreamRunStatsView.semantic.route` projects it only when both
+  halves are non-empty strings, and the Dream page renders it as "Route" / 「模型路由」 in the run detail.
+  Runs written before the field existed carry no route, and neither the view nor the page invents one.
+- `memory_restore({ id })` brings one archived memory back to `active` without pinning it — the agent-side
+  counterpart of the Restore action on the Memories page. The retrieval role is derived from the project
+  key (`project` when present, `broad` otherwise); `project_index` and `thread_digest` rows, and rows that
+  are not archived, are refused with a reason. This gives back the memories that may not carry a pin
+  (`project` scope above all).
+
+### Fixed
+
+- Export and import keep role and pin state. Every exported memory carries `role`, `pinMode` and
+  `coreUntil`; the importer validates them (`role` in `core|project|thread|broad`, `pinMode` in
+  `permanent|decaying|null`, a finite integer `coreUntil`) and writes them back, so a round trip no longer
+  drops a pin lifetime. A document written before these fields existed still imports: a missing `role` is
+  derived from scope/kind and a missing `pinMode` becomes `decaying` when the row is pinned and `null`
+  otherwise. A row that claims `role='core'` without a pin (or without a pin mode) imports as `broad`
+  with one warning instead of creating a core row the lifecycle cannot demote.
+- Pinning restarts the decay clock. `pinMemory` stamps `last_used_at` with the pin time — a pin is a
+  manual real use, not an injection — so the `dream.coreDecayDays` window counts from the pin and a
+  memory that sat unused for months is not demoted by the next dream; existing decaying pins no longer
+  demote immediately after the upgrade.
+- `permanent + untilDays` honours the explicit expiry. Dream phase A0 checks `core_until` before the
+  `permanent` flag, so a pin with both is demoted when it expires while a `permanent` pin without
+  `untilDays` still never demotes for idleness.
+
 ## 0.3.0 — 2026-11-18
 
 ### Breaking changes

@@ -151,7 +151,7 @@ store。逐项说明、各 provider 示例与凭据模型见 [docs/zh/configurat
 | `memory_save` | 保存一条记忆（`scope`、`kind`、`l0`、`l1`、可选 `l2`、tags、importance、confidence、provenance）。入库前会打码密钥。 |
 | `memory_get` | 按 id 读取一条记忆，含全文与 provenance。 |
 | `memory_delete` | 永久删除一条记忆（搜索索引行一并删除；UI 删除还会清理它的链接与命中）。 |
-| `memory_pin` / `memory_unpin` | 将记忆 pin 在 L1（自动注入、豁免自动分级迁移）或解除。 |
+| `memory_pin` / `memory_unpin` | 将记忆 pin 在 L1（自动注入、豁免自动分级迁移）或解除。pin 可复活已归档的记忆，但 project scope 的行不能 pin——它们只能通过 `memory_restore` 恢复。 |
 | `memory_restore` | 把归档的记忆恢复为 active，但不授予 pin；检索角色由 project key 推导，project_index/thread_digest 行不可恢复。 |
 | `memory_search` | 按 scope/kind/project/tier 混合检索（先 L2，必要时回退 L3），并记录命中。 |
 | `memory_stats` | 库大小、分级/scope 分布、provider 配置状态与降级状态。 |
@@ -204,7 +204,7 @@ store。逐项说明、各 provider 示例与凭据模型见 [docs/zh/configurat
 - **L1**：每个用户轮自动注入；按命中与重要度晋升。
 - **L2**：默认工作集。
 - **L3**：冷池；作为检索回退，并在相关命中时复活。
-- **Archived**：超过 `tiers.forgetAfterDays` 后归档/遗忘；可通过 UI 或 `memory_pin` 恢复。
+- **Archived**：超过 `tiers.forgetAfterDays` 后归档/遗忘；可通过 UI 的 Restore 或 `memory_restore` 恢复，`memory_pin` 也能复活它有权 pin 的归档行。
 
 梦境在每日 `dream.dailyAt`（默认 04:00）、空闲 `dream.idleMinutes` 后或手动触发。机械段执行分级
 规则、裁剪过期命中、FTS optimize 与 VACUUM；语义段在 `dream.llmMaxCalls` / `dream.llmMaxTokens`

@@ -171,7 +171,7 @@ after the plugin reloads; every other value is read from the plugin configuratio
 | `memory_save` | Store one memory (`scope`, `kind`, `l0`, `l1`, optional `l2`, tags, importance, confidence, provenance). Secrets are redacted before storing. |
 | `memory_get` | Read one memory by id, including its full text and provenance. |
 | `memory_delete` | Permanently delete one memory (its search index row goes with it; the UI delete additionally clears its links and hits). |
-| `memory_pin` / `memory_unpin` | Pin a memory at L1 (injected; exempt from automatic tier moves) or release it. |
+| `memory_pin` / `memory_unpin` | Pin a memory at L1 (injected; exempt from automatic tier moves) or release it. A pin revives an archived memory, but project-scoped rows cannot be pinned — `memory_restore` is their way back. |
 | `memory_restore` | Bring an archived memory back to active without pinning it; the retrieval role is derived from the project key, and project index/thread digest rows cannot be restored. |
 | `memory_search` | Hybrid search (L2 first, L3 fallback) over scopes, kinds, projects and tiers. Records hits. |
 | `memory_stats` | Store size, tier/scope distribution, configured providers and degraded state. |
@@ -227,7 +227,7 @@ transaction with their audit rows. If the model is unavailable, extraction is sk
 - **L1**: injected automatically on each user turn; promoted by hits and importance.
 - **L2**: the default working set.
 - **L3**: the cold pool; searched as a fallback and revived on a relevant hit.
-- **Archived**: forgotten after `tiers.forgetAfterDays`; reversible via the UI/`memory_pin`.
+- **Archived**: forgotten after `tiers.forgetAfterDays`; reversible through the UI Restore or `memory_restore`, and `memory_pin` revives an archived row it is allowed to pin.
 
 Dream runs on a daily schedule (`dream.dailyAt`, default 04:00), after `dream.idleMinutes` of
 inactivity, or manually. The mechanical phase applies tier rules, prunes old hits, optimizes FTS and

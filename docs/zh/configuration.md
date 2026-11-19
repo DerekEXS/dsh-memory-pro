@@ -78,6 +78,10 @@ pin 状态保存在记忆行上：
 | `core_until` | epoch 毫秒 \| `NULL` | 由 `untilDays` 设置的显式到期，覆盖「空闲降级」规则。 |
 | `role` | 仅 pin 后为 `core` | core 记忆每轮注入，受 `injection.l1MaxTokens` 预算约束。 |
 
+`permanent` 只豁免「空闲降级」：显式 `core_until` 仍然优先，所以 `permanent + untilDays` 会在到期日
+降级，而 `permanent` 不带 `untilDays` 永不降级。pin 成功时还会把 `last_used_at` 写成 pin 时刻，因此
+`decaying` pin 的 `dream.coreDecayDays` 窗口从 pin 起算，不再继承该行更早的时钟。
+
 其余角色变化都是行为驱动的，由梦境 A0 阶段只依据真实使用执行（tool/manual 命中；注入永不计入）：
 
 - 有 project key 的 `broad` 记忆在 `tiers.promoteWindowDays` 内达到 `tiers.promoteHits` 次命中 →
