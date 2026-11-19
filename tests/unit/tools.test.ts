@@ -304,6 +304,7 @@ test('apply registers all memory tools against a real database', async () => {
       'memory_import',
       'memory_pin',
       'memory_reindex',
+      'memory_restore',
       'memory_save',
       'memory_search',
       'memory_stats',
@@ -480,6 +481,98 @@ test('memory_pin fixes a memory at L1 and memory_unpin releases it', async () =>
       pinned: false,
       id: 'missing-id',
     })
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('memory_restore unarchives a project-scoped memory without pinning it', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness()
+  apply(harness.ctx, Config({ dataDir }))
+  try {
+    const save = harness.registered.get('memory_save')!
+    const restore = harness.registered.get('memory_restore')!
+    assert.deepEqual(
+      Object.keys((restore.parameters as { properties: Record<string, unknown> }).properties),
+      ['id'],
+      'memory_restore advertises only an id, never pin lifetime arguments',
+    )
+
+    const saved = (await save.execute(
+      { scope: 'project', kind: 'decision', projectKey: 'e:/repo', l0: 'Archived', l1: 'detail' },
+      {},
+    )) as { id: string }
+    const seeding = openDb(dataDir)
+    try {
+      seeding
+        .prepare("UPDATE memories SET status = 'archived', pool = 'cold', role = 'broad' WHERE id = ?")
+        .run(saved.id)
+    } finally {
+      seeding.close()
+    }
+
+    assert.deepEqual(await restore.execute({ id: saved.id }, {}), {
+      restored: true,
+      id: saved.id,
+    })
+
+    const verify = openDb(dataDir)
+    try {
+      const row = verify
+        .prepare('SELECT status, role, pinned FROM memories WHERE id = ?')
+        .get(saved.id) as { status: string; role: string; pinned: number }
+      assert.equal(row.status, 'active')
+      assert.equal(row.role, 'project')
+      assert.equal(Number(row.pinned), 0)
+    } finally {
+      verify.close()
+    }
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('memory_restore refuses an already active memory and names its status', async () => {
+  const harness = makeHarness()
+  apply(harness.ctx, Config({ dataDir: makeDataDir() }))
+  try {
+    const save = harness.registered.get('memory_save')!
+    const restore = harness.registered.get('memory_restore')!
+    const saved = (await save.execute(
+      { scope: 'global', kind: 'fact', l0: 'Active memory', l1: 'detail' },
+      {},
+    )) as { id: string }
+
+    await assert.rejects(restore.execute({ id: saved.id }, {}), /not archived.*status: active/)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('memory_restore refuses a project index row with its management reason', async () => {
+  const harness = makeHarness()
+  apply(harness.ctx, Config({ dataDir: makeDataDir() }))
+  try {
+    const save = harness.registered.get('memory_save')!
+    const restore = harness.registered.get('memory_restore')!
+    const index = (await save.execute(
+      { scope: 'project', kind: 'project_index', projectKey: 'e:/repo', l0: 'Index', l1: 'i' },
+      {},
+    )) as { id: string }
+
+    await assert.rejects(restore.execute({ id: index.id }, {}), /managed by the scanner/)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('memory_restore rejects an unknown id as not found', async () => {
+  const harness = makeHarness()
+  apply(harness.ctx, Config({ dataDir: makeDataDir() }))
+  try {
+    const restore = harness.registered.get('memory_restore')!
+    await assert.rejects(restore.execute({ id: 'missing-id' }, {}), /memory missing-id not found/)
   } finally {
     harness.dispose()
   }

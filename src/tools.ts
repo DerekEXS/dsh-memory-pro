@@ -42,6 +42,8 @@ import {
 import {
   pinMemory,
   pinRefusalReason,
+  restoreMemory,
+  restoreRefusalReason,
   unpinMemory,
   unpinRefusalReason,
   type PinOptions,
@@ -218,6 +220,14 @@ const UNPIN_PARAMETERS = {
   additionalProperties: false,
 } satisfies JsonSchemaNode
 
+/** `memory_restore` takes only an id; restoring never grants a pin. */
+const RESTORE_PARAMETERS = {
+  type: 'object',
+  properties: { id: { type: 'string', description: 'Memory id.' } },
+  required: ['id'],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
 const PIN_OUTPUT: JsonSchemaNode = {
   type: 'object',
   properties: {
@@ -225,6 +235,19 @@ const PIN_OUTPUT: JsonSchemaNode = {
     id: { type: 'string' },
   },
   required: ['pinned', 'id'],
+  additionalProperties: false,
+}
+
+const RESTORE_OUTPUT: JsonSchemaNode = {
+  type: 'object',
+  properties: {
+    restored: {
+      type: 'boolean',
+      description: 'Whether the archived memory is active again after the call.',
+    },
+    id: { type: 'string' },
+  },
+  required: ['restored', 'id'],
   additionalProperties: false,
 }
 
@@ -2100,8 +2123,8 @@ export function createVaultTools(
  * @param db Open memory database.
  * @param options Optional retrieval service and provider configuration flags.
  * @returns Definitions for `memory_save`, `memory_get`, `memory_delete`,
- *   `memory_pin`, `memory_unpin`, `memory_search`, `memory_stats`,
- *   `memory_reindex`, `memory_export` and `memory_import`.
+ *   `memory_pin`, `memory_unpin`, `memory_restore`, `memory_search`,
+ *   `memory_stats`, `memory_reindex`, `memory_export` and `memory_import`.
  */
 export function createMemoryTools(
   db: DatabaseSync,
@@ -2302,6 +2325,29 @@ export function createMemoryTools(
           throw new Error(`memory ${id} cannot be unpinned: ${reason}`)
         }
         return { pinned: false, id }
+      },
+    },
+    {
+      name: 'memory_restore',
+      description:
+        'Restore one archived long-term memory: it becomes active again with its retrieval role derived from its project key, without becoming a pin. Project index rows are managed by the scanner and thread digest rows by the dream task, so both are refused.',
+      parameters: RESTORE_PARAMETERS,
+      output: {
+        schema: RESTORE_OUTPUT,
+        render: (_args, value) => text(`Restored memory ${(value as { id: string }).id}`),
+      },
+      async execute(args: unknown): Promise<unknown> {
+        const id = parseIdArgs(args)
+        if (restoreMemory(db, id, nowMs())) return { restored: true, id }
+        const row = db.prepare('SELECT status, kind FROM memories WHERE id = ?').get(id)
+        if (row === undefined) throw new Error(`memory ${id} not found`)
+        // An existing row may be unrestorable for a real reason; name it instead
+        // of reporting "not found", which would read as a deleted memory.
+        const reason = restoreRefusalReason(row.kind)
+        if (reason !== null) throw new Error(`memory ${id} cannot be restored: ${reason}`)
+        throw new Error(
+          `memory ${id} cannot be restored: the memory is not archived (status: ${String(row.status ?? '')})`,
+        )
       },
     },
     {

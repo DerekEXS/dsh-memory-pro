@@ -152,6 +152,7 @@ store。逐项说明、各 provider 示例与凭据模型见 [docs/zh/configurat
 | `memory_get` | 按 id 读取一条记忆，含全文与 provenance。 |
 | `memory_delete` | 永久删除一条记忆（搜索索引行一并删除；UI 删除还会清理它的链接与命中）。 |
 | `memory_pin` / `memory_unpin` | 将记忆 pin 在 L1（自动注入、豁免自动分级迁移）或解除。 |
+| `memory_restore` | 把归档的记忆恢复为 active，但不授予 pin；检索角色由 project key 推导，project_index/thread_digest 行不可恢复。 |
 | `memory_search` | 按 scope/kind/project/tier 混合检索（先 L2，必要时回退 L3），并记录命中。 |
 | `memory_stats` | 库大小、分级/scope 分布、provider 配置状态与降级状态。 |
 | `memory_reindex` | 为缺少向量的 active 记忆重新生成 embedding，也修复由其他 embedding 模型/维度产生的向量（例如导入之后或更换 provider 之后）。`limit` 默认 100、上限 500；没有可用 provider 或调用失败时返回带 `reason` 的 `degraded` 而不是报错。 |

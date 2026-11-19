@@ -73,6 +73,7 @@ own lifetime.
 | `memory_save({ …, pin: true })` | Saves and pins in one transaction. Only `global` and `user` scopes are accepted; `project` scope, `project_index` and `thread_digest` rows are refused. |
 | `memory_pin({ id, mode?, untilDays? })` | Pins an existing memory and makes it injectable (`role='core'`, `pool='active'`, `status='active'`), reviving a cold or archived row. `mode` defaults to `decaying`; `untilDays` sets an explicit expiry. |
 | `memory_unpin({ id })` | Releases the pin and restores the retrieval role: `project` when the row has a project key, `broad` otherwise. `project_index` rows cannot be unpinned. |
+| `memory_restore({ id })` | Brings an archived memory back to `active` without pinning it. The retrieval role is derived from the project key (`project` when present, `broad` otherwise); `project_index` and `thread_digest` rows cannot be restored. |
 
 The pin state is stored on the memory row:
 

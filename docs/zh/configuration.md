@@ -68,6 +68,7 @@ Web 设置页可以把**白名单子集**持久化为数据库覆盖值。它们
 | `memory_save({ …, pin: true })` | 在同一个事务里保存并 pin。只接受 `global` 与 `user` scope；`project` scope、`project_index` 与 `thread_digest` 行都会被拒绝。 |
 | `memory_pin({ id, mode?, untilDays? })` | pin 一条已有记忆并使其可被注入（`role='core'`、`pool='active'`、`status='active'`），可复活冷池或已归档的行。`mode` 默认 `decaying`；`untilDays` 设置显式到期。 |
 | `memory_unpin({ id })` | 解除 pin 并恢复检索角色：有 project key 的行回到 `project`，其余回到 `broad`。`project_index` 行不可 unpin。 |
+| `memory_restore({ id })` | 把归档的记忆恢复为 `active`，但不授予 pin。检索角色由 project key 推导（有则 `project`，否则 `broad`）；`project_index` 与 `thread_digest` 行不可恢复。 |
 
 pin 状态保存在记忆行上：
 

@@ -1578,7 +1578,7 @@ test('apply registers all eight vault tools and reports a disabled vault', async
   try {
     applyTools(harness, { dataDir, runtime })
     for (const name of VAULT_TOOL_NAMES) assert.ok(harness.tools.has(name), `missing tool ${name}`)
-    assert.equal(harness.tools.size, 18, 'ten memory tools plus eight vault tools')
+    assert.equal(harness.tools.size, 19, 'eleven memory tools plus eight vault tools')
 
     const disabled = makeToolHarness()
     try {

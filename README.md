@@ -172,6 +172,7 @@ after the plugin reloads; every other value is read from the plugin configuratio
 | `memory_get` | Read one memory by id, including its full text and provenance. |
 | `memory_delete` | Permanently delete one memory (its search index row goes with it; the UI delete additionally clears its links and hits). |
 | `memory_pin` / `memory_unpin` | Pin a memory at L1 (injected; exempt from automatic tier moves) or release it. |
+| `memory_restore` | Bring an archived memory back to active without pinning it; the retrieval role is derived from the project key, and project index/thread digest rows cannot be restored. |
 | `memory_search` | Hybrid search (L2 first, L3 fallback) over scopes, kinds, projects and tiers. Records hits. |
 | `memory_stats` | Store size, tier/scope distribution, configured providers and degraded state. |
 | `memory_reindex` | Re-embed active memories whose vector is missing or was produced by a different embedding model/dimension (for example after an import or an embedding-provider change). `limit` defaults to 100 and is capped at 500; without a provider, or when its call fails, it reports `degraded: true` with a `reason` instead of failing. |
