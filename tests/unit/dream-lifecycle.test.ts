@@ -8,6 +8,7 @@ import { runRoleLifecycle, type RoleLifecycleConfig } from '../../src/dream/life
 import { openDb } from '../../src/store/db.ts'
 import { getMemory, saveMemory } from '../../src/store/memories.ts'
 import { recordHits } from '../../src/store/hits.ts'
+import { pinMemory } from '../../src/tiers.ts'
 
 const createdDirs: string[] = []
 
@@ -119,7 +120,24 @@ test('an idle decaying core demotes to project when it has a project key', () =>
   }
 })
 
-test('a permanent core never demotes and never expires', () => {
+test('a permanent core without an explicit expiry never demotes', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = seed(db, {
+      role: 'core',
+      pinned: true,
+      pinMode: 'permanent',
+      coreUntil: null,
+      lastUsedAt: NOW - 999 * DAY,
+    })
+    assert.deepEqual(runRoleLifecycle(db, NOW, CFG), [])
+    assert.equal(getMemory(db, id)?.role, 'core')
+  } finally {
+    db.close()
+  }
+})
+
+test('a permanent core still demotes after an explicit untilDays expiry', () => {
   const db = openDb(makeTempDir())
   try {
     const id = seed(db, {
@@ -127,10 +145,42 @@ test('a permanent core never demotes and never expires', () => {
       pinned: true,
       pinMode: 'permanent',
       coreUntil: NOW - DAY,
-      lastUsedAt: NOW - 999 * DAY,
+      lastUsedAt: NOW - 1000,
     })
-    assert.deepEqual(runRoleLifecycle(db, NOW, CFG), [])
-    assert.equal(getMemory(db, id)?.role, 'core')
+    assert.deepEqual(runRoleLifecycle(db, NOW, CFG), [
+      { id, from: 'core', to: 'broad', reason: 'core-expired' },
+    ])
+    const row = getMemory(db, id)!
+    assert.equal(row.role, 'broad')
+    assert.equal(row.pinned, false, 'a demoted core loses its pin')
+    assert.equal(row.pinMode, null)
+    assert.equal(row.coreUntil, null)
+    const audit = db
+      .prepare("SELECT detail FROM audit_log WHERE memory_id=? AND action='demote'")
+      .get(id)
+    assert.ok(audit !== undefined)
+    assert.match(String(audit.detail), /core-expired/)
+  } finally {
+    db.close()
+  }
+})
+
+test('pinning an idle decaying memory restarts its decay clock', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, { scope: 'user', kind: 'fact', l0: 'stale pin', l1: 'd' })
+    db.prepare('UPDATE memories SET role=?, pinned=?, last_used_at=? WHERE id=?').run(
+      'broad',
+      0,
+      NOW - 90 * DAY,
+      id,
+    )
+    assert.equal(pinMemory(db, id, NOW, { mode: 'decaying' }), true)
+
+    assert.deepEqual(runRoleLifecycle(db, NOW, CFG), [], 'pin 前 90 天未用不能立刻降级')
+    const row = getMemory(db, id)!
+    assert.equal(row.role, 'core')
+    assert.equal(row.pinMode, 'decaying')
   } finally {
     db.close()
   }

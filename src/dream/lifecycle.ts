@@ -7,9 +7,10 @@
  *
  * - a `broad` memory with a project key that was really used (tool/manual hits)
  *   often enough inside `promoteWindowDays` becomes `project`;
- * - a decaying `core` memory with no real use for `coreDecayDays`, or one whose
+ * - a `core` memory with no real use for `coreDecayDays`, or one whose
  *   `core_until` has passed, falls back to `project` (when it has a project
- *   key) or `broad`;
+ *   key) or `broad`; a `permanent` pin only skips the idle rule, an explicit
+ *   `core_until` expiry applies to it as well;
  * - an idle `project` memory falls back to `broad` after `projectDecayDays`.
  *
  * Injection is exposure, not use: only `tool`/`manual` hits count, so a memory
@@ -178,11 +179,13 @@ export function runRoleLifecycle(
     }
 
     if (role === 'core') {
-      if (String(row.pin_mode ?? '') === 'permanent') continue
       const coreUntil = numberOr(row.core_until, Number.NaN)
+      const permanent = String(row.pin_mode ?? '') === 'permanent'
+      // An explicit expiry outranks the permanent flag: `permanent + untilDays`
+      // means "no idle decay, but it still ends on this date".
       if (Number.isFinite(coreUntil) && coreUntil <= at) {
         changes.push({ id, from: 'core', to: target, reason: 'core-expired' })
-      } else if (lastUsed < coreIdleBefore) {
+      } else if (!permanent && lastUsed < coreIdleBefore) {
         changes.push({ id, from: 'core', to: target, reason: 'core-idle' })
       }
       continue

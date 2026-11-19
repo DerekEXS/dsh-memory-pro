@@ -495,6 +495,21 @@ test('pinMemory forces tier 1, records audit and unpinMemory releases it', () =>
   })
 })
 
+test('pinning restarts the decay clock from the pin time', () => {
+  withDb((db) => {
+    const id = makeMemory(db, 'stale pin')
+    place(db, id, { tier: 2, updatedAt: NOW - 90 * DAY })
+    db.prepare('UPDATE memories SET last_used_at = ? WHERE id = ?').run(NOW - 90 * DAY, id)
+
+    assert.equal(pinMemory(db, id, NOW, { mode: 'decaying' }), true)
+
+    const pinned = getMemory(db, id)!
+    assert.equal(pinned.role, 'core')
+    assert.equal(pinned.pinMode, 'decaying')
+    assert.equal(pinned.lastUsedAt, NOW, 'pin 是手动真实使用，闲置窗口从 pin 起算')
+  })
+})
+
 test('hits recorded before an l1-idle demotion do not re-promote the memory', () => {
   withDb((db) => {
     const id = makeMemory(db, 'demotion cooldown')

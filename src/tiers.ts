@@ -426,8 +426,11 @@ export function restoreRefusalReason(kind: unknown): string | null {
  *
  * The same statement makes the row injectable: `role = 'core'`, `pool =
  * 'active'` and `status = 'active'` are what the injector reads, so a pin on a
- * cold or archived row really brings it back. The audit record keeps the tier
- * the memory came from, the chosen mode and any explicit expiry.
+ * cold or archived row really brings it back. `last_used_at` becomes the pin
+ * time: a pin is a manual real use, so the idle window of the lifecycle restarts
+ * here and a row that sat unused for months is not demoted by the next dream.
+ * The audit record keeps the tier the memory came from, the chosen mode and any
+ * explicit expiry.
  *
  * Rows that must never be pinnable — project-scope memories (injected by
  * project key), `project_index` rows (whose `pinned = 1` is the dream
@@ -464,10 +467,11 @@ export function pinMemory(
     .prepare(
       `UPDATE memories
           SET pinned = 1, role = 'core', pool = 'active', status = 'active',
-              cold_since = NULL, tier = 1, pin_mode = ?, core_until = ?
+              cold_since = NULL, tier = 1, pin_mode = ?, core_until = ?,
+              last_used_at = ?
         WHERE id = ?`,
     )
-    .run(mode, coreUntil, id)
+    .run(mode, coreUntil, at, id)
   if (Number(result.changes) === 0) return false
 
   recordAudit(db, {
