@@ -58,18 +58,24 @@ export const Config = z.object({
       /** Hours since the thread's last activity before it is surfaced again. */
       threadIdleHours: z.natural().default(12),
       /**
-       * v0.3.3 standing knowledge slot: project memories surfaced on a rotation
-       * that ignores query relevance, so cross-topic operating knowledge does
-       * not stay invisible just because it never matched a question. `0` items
-       * disables the slot.
+       * v0.3.4 cross-scope recall: a second, stricter retrieval channel over
+       * `global`/`user` operating knowledge plus the current project, so a
+       * session in a project with no memories of its own still receives what is
+       * known. Replaces the v0.3.3 rotation slot.
        */
-      standingEnabled: z.boolean().default(true),
-      /** Standing knowledge rows per turn. */
-      standingMaxItems: z.natural().default(1),
-      /** Token budget of the standing slot, carved out of projectMaxTokens. */
-      standingMaxTokens: z.natural().default(350),
-      /** Minimum importance a memory needs to enter the standing rotation. */
-      standingMinImportance: z.percent().default(0.8),
+      crossScopeEnabled: z.boolean().default(true),
+      /** Cross-scope rows per turn. */
+      crossScopeMaxItems: z.natural().default(2),
+      /** Token budget of the cross-scope section. */
+      crossScopeMaxTokens: z.natural().default(400),
+      /** Minimum normalized relevance for a cross-scope row (stricter than project). */
+      crossScopeMinScore: z.percent().default(0.55),
+      /**
+       * Skip automatic injection for messages that carry no question: greetings,
+       * slash commands, bare acknowledgements and emoji-only turns. A memory
+       * keyword in the message overrides the skip.
+       */
+      adaptiveGating: z.boolean().default(true),
       /**
        * Maximum number of automatically promoted (not pinned) L1 memories in
        * one block. Pinned memories are always injected; this cap keeps a

@@ -250,6 +250,10 @@ export interface DreamRunStatsView {
   tierChanges: number
   /** Role promotions/demotions applied by the A0 lifecycle pass (v0.3). */
   roleChanges: number
+  /** Transitions that produced oleChanges, capped for storage. */
+  roleChangeDetails: Array<{ id: string; from: string; to: string; reason: string }>
+  /** Transitions omitted from oleChangeDetails by the cap. */
+  roleChangeDetailsTruncated: number
   forgotten: number
   hitsPruned: number
   vacuumed: boolean
@@ -3123,11 +3127,40 @@ function boundedDreamStats(stats: DreamStats): DreamStats {
 }
 
 /** Bounded stats summary of one stored dream report. */
+/**
+ * Read the stored role-transition details of one dream run.
+ *
+ * The stored shape is untrusted JSON written by an older or newer build, so each
+ * field is validated and anything unrecognisable is dropped rather than surfaced.
+ *
+ * @param value Raw `stats.roleChangeDetails`.
+ * @returns Validated transitions; an empty list when the value is not an array.
+ */
+function changeDetailsOf(
+  value: unknown,
+): Array<{ id: string; from: string; to: string; reason: string }> {
+  if (!Array.isArray(value)) return []
+  const details: Array<{ id: string; from: string; to: string; reason: string }> = []
+  for (const entry of value) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const record = entry as Record<string, unknown>
+    const id = record.id
+    const from = record.from
+    const to = record.to
+    const reason = record.reason
+    if (typeof id !== 'string' || typeof from !== 'string' || typeof to !== 'string') continue
+    details.push({ id, from, to, reason: typeof reason === 'string' ? reason : 'unknown' })
+  }
+  return details
+}
+
 function dreamStatsViewOf(value: unknown): DreamRunStatsView | null {  const record = jsonRecordOf(value)
   if (record === null) return null
   const view: DreamRunStatsView = {
     tierChanges: finiteNumber(record.tierChanges, 0),
     roleChanges: finiteNumber(record.roleChanges, 0),
+    roleChangeDetails: changeDetailsOf(record.roleChangeDetails),
+    roleChangeDetailsTruncated: finiteNumber(record.roleChangeDetailsTruncated, 0),
     forgotten: finiteNumber(record.forgotten, 0),
     hitsPruned: finiteNumber(record.hitsPruned, 0),
     vacuumed: record.vacuumed === true,

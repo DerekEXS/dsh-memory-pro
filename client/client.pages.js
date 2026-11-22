@@ -3524,7 +3524,7 @@ window.__ModuleLoader__.load({
         return require(specifier)
       }
       ;(function (module, exports, require) {
-        /**
+        ﻿/**
          * Dream/health page: store health, provider configuration, the last run and the
          * run history, plus a manual "run dream now" button.
          *
@@ -3664,6 +3664,39 @@ window.__ModuleLoader__.load({
           return parts.join(' · ')
         }
 
+        /**
+         * Reason lines of one stored run's role transitions.
+         *
+         * A bare count cannot be acted on: "roleChanges: 3" says nothing about whether
+         * something was promoted for real use or demoted for idleness. Each line names
+         * the memory, the direction and the rule, so a surprising run can be explained
+         * without opening the database.
+         */
+        function roleChangeLines(t, stats) {
+          const details = stats.roleChangeDetails
+          if (!Array.isArray(details) || details.length === 0) return []
+          const lines = details.map((entry) => {
+            const from = typeof entry.from === 'string' ? entry.from : '?'
+            const to = typeof entry.to === 'string' ? entry.to : '?'
+            const reasonKey = ROLE_CHANGE_REASON_KEY[entry.reason]
+            const reason = reasonKey === undefined ? String(entry.reason ?? '') : t(reasonKey)
+            return `${from} → ${to} (${reason}) · ${String(entry.id ?? '').slice(0, 8)}`
+          })
+          const truncated = stats.roleChangeDetailsTruncated
+          if (typeof truncated === 'number' && truncated > 0) {
+            lines.push(`${t('dreamRoleChangesTruncated')}: ${formatCount(truncated)}`)
+          }
+          return lines
+        }
+
+        /** Locale key of one role-transition reason. */
+        const ROLE_CHANGE_REASON_KEY = {
+          'promote-hits': 'roleReasonPromoteHits',
+          'core-idle': 'roleReasonCoreIdle',
+          'core-expired': 'roleReasonCoreExpired',
+          'project-idle': 'roleReasonProjectIdle',
+        }
+
         /** Field row of one provider configuration flag. */
         function providerText(t, provider) {
           return provider.configured === true ? t('configured') : t('notConfigured')
@@ -3749,6 +3782,16 @@ window.__ModuleLoader__.load({
               key: 'stats',
               label: t('dreamColStats'),
               render: (row) => statsText(t, row.stats),
+            },
+            {
+              // v0.3.4: a bare roleChanges count cannot be acted on, so each transition
+              // gets its own line naming the direction and the rule that caused it.
+              key: 'roleChanges',
+              label: t('dreamColRoleChanges'),
+              render: (row) => {
+                const lines = roleChangeLines(t, row.stats)
+                return lines.length === 0 ? t('none') : lines.join('\n')
+              },
             },
             {
               key: 'errors',
@@ -4167,10 +4210,10 @@ window.__ModuleLoader__.load({
         "colReason": "Reason",
         "colFromRole": "From role",
         "colToRole": "To role",
-        "roleReasonPromoteHits": "Promoted by recent use",
-        "roleReasonCoreIdle": "Core idle",
-        "roleReasonCoreExpired": "Core pin expired",
-        "roleReasonProjectIdle": "Project idle",
+        "roleReasonPromoteHits": "promoted by recent use",
+        "roleReasonCoreIdle": "demoted: core idle",
+        "roleReasonCoreExpired": "demoted: pin expired",
+        "roleReasonProjectIdle": "demoted: project idle",
         "dreamRunning": "Dream running…",
         "dreamRunDone": "Dream finished.",
         "dreamRunBusy": "A dream run is already in progress.",
@@ -4294,6 +4337,8 @@ window.__ModuleLoader__.load({
         "dreamColStarted": "Started",
         "dreamColDuration": "Duration",
         "dreamColStatus": "Result",
+        "dreamColRoleChanges": "Role changes",
+        "dreamRoleChangesTruncated": "more not shown",
         "dreamColStats": "Stats",
         "dreamColErrors": "Errors",
         "dreamTriggerManual": "Manual",
@@ -4541,10 +4586,10 @@ window.__ModuleLoader__.load({
         "colReason": "原因",
         "colFromRole": "原角色",
         "colToRole": "新角色",
-        "roleReasonPromoteHits": "近期使用晋升",
-        "roleReasonCoreIdle": "核心角色空闲",
-        "roleReasonCoreExpired": "核心固定到期",
-        "roleReasonProjectIdle": "项目角色空闲",
+        "roleReasonPromoteHits": "近期被使用，升级",
+        "roleReasonCoreIdle": "降级：核心闲置",
+        "roleReasonCoreExpired": "降级：pin 到期",
+        "roleReasonProjectIdle": "降级：项目闲置",
         "dreamRunning": "梦境运行中…",
         "dreamRunDone": "梦境已完成。",
         "dreamRunBusy": "已有梦境任务在运行。",
@@ -4668,6 +4713,8 @@ window.__ModuleLoader__.load({
         "dreamColStarted": "开始时间",
         "dreamColDuration": "耗时",
         "dreamColStatus": "结果",
+        "dreamColRoleChanges": "角色变更",
+        "dreamRoleChangesTruncated": "条未显示",
         "dreamColStats": "统计",
         "dreamColErrors": "错误",
         "dreamTriggerManual": "手动",

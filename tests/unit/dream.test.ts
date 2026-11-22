@@ -1,4 +1,4 @@
-import { after, test } from 'node:test'
+﻿import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -71,6 +71,8 @@ function makeStats(overrides: Partial<DreamStats> = {}): DreamStats {
     ranAt: NOW,
     tierChanges: 0,
     roleChanges: 0,
+  roleChangeDetails: [],
+  roleChangeDetailsTruncated: 0,
     forgotten: 0,
     hitsPruned: 0,
     vacuumed: false,
@@ -853,4 +855,66 @@ test('a failing scheduler run is reported but does not poison later runs', async
 
   failing = false
   assert.ok(await scheduler.runNow())
+})
+
+test('runMechanical records why each role changed, not just how many', async () => {
+  await withDreamDb(async (db) => {
+    // A decaying core row with no project key, idle past the decay window: it
+    // must demote, and the stats must say which rule did it.
+    const idle = makeMemory(db, 'idle core memory')
+    db.prepare(
+      `UPDATE memories SET role='core', pinned=1, pin_mode='decaying', last_used_at=?
+        WHERE id=?`,
+    ).run(NOW - 40 * DAY, idle)
+
+    // A broad row with real recent use: it must promote, and that reason must
+    // appear too.
+    const used = makeMemory(db, 'recently used memory')
+    db.prepare(
+      `UPDATE memories SET role='broad', project_key='e:/repo', last_used_at=? WHERE id=?`,
+    ).run(NOW - DAY, used)
+    for (let index = 0; index < 3; index += 1) {
+      db.prepare("INSERT INTO memory_hits (memory_id, at, kind) VALUES (?, ?, 'tool')").run(
+        used,
+        NOW - MINUTE * (index + 1),
+      )
+    }
+
+    const stats = await runMechanical(db, { tiers: TIERS, dream: DREAM, now: NOW })
+
+    assert.equal(stats.roleChanges, 2, 'both transitions applied')
+    assert.equal(stats.roleChangeDetails.length, 2, 'each transition is explained')
+    const byId = new Map(stats.roleChangeDetails.map((entry) => [entry.id, entry]))
+    assert.equal(byId.get(used)?.reason, 'promote-hits')
+    assert.equal(byId.get(used)?.from, 'broad')
+    assert.equal(byId.get(used)?.to, 'project')
+    assert.equal(byId.get(idle)?.reason, 'core-idle')
+    assert.equal(byId.get(idle)?.from, 'core')
+    assert.equal(byId.get(idle)?.to, 'broad', 'a keyless core row demotes to broad')
+    assert.equal(stats.roleChangeDetailsTruncated, 0)
+  })
+})
+
+test('the stored role-change details survive the round trip into dream history', async () => {
+  await withDreamDb(async (db) => {
+    const row = makeMemory(db, 'stored detail row')
+    db.prepare(
+      `UPDATE memories SET role='core', pinned=1, pin_mode='permanent', core_until=?
+        WHERE id=?`,
+    ).run(NOW - DAY, row)
+
+    const stats = await runMechanical(db, { tiers: TIERS, dream: DREAM, now: NOW })
+    assert.equal(stats.roleChangeDetails.length, 1)
+
+    // `runMechanical` returns the stats the scheduler persists verbatim, so the
+    // contract to protect is that the details survive JSON serialisation.
+    const parsed = JSON.parse(JSON.stringify(stats)) as {
+      roleChangeDetails?: Array<{ id: string; reason: string }>
+      roleChangeDetailsTruncated?: number
+    }
+    assert.equal(parsed.roleChangeDetails?.length, 1, 'the detail is persisted, not recomputed')
+    assert.equal(parsed.roleChangeDetails?.[0]?.id, row)
+    assert.equal(parsed.roleChangeDetails?.[0]?.reason, 'core-expired')
+    assert.equal(parsed.roleChangeDetailsTruncated, 0)
+  })
 })

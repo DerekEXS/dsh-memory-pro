@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Dream semantic (T12, fix round 1) and its runner composition.
  *
  * Every test runs against a real SQLite database and fake model/embedding
@@ -281,6 +281,8 @@ function makeMechStats(overrides: Partial<DreamStats> = {}): DreamStats {
     ranAt: NOW,
     tierChanges: 0,
     roleChanges: 0,
+  roleChangeDetails: [],
+  roleChangeDetailsTruncated: 0,
     forgotten: 0,
     hitsPruned: 0,
     vacuumed: false,

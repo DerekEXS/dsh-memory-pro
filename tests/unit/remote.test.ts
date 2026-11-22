@@ -259,7 +259,7 @@ test('getSettings returns a public summary without any secret material', async (
   process.env.BAILIAN = 'sk-test-secret-do-not-leak'
   try {
     const settings = await fixture.remote.getSettings()
-    assert.equal(settings.version, '0.3.3')
+    assert.equal(settings.version, '0.3.4')
     assert.equal(settings.paths.dataDir, resolveDataDir(fixture.dir))
     assert.equal(settings.injection.enabled, true)
     assert.equal(typeof settings.retrieval.topK, 'number')
@@ -2406,6 +2406,8 @@ test('dreamRun invokes the injected scheduler once and reports its stats', async
     ranAt: 1_800_000_000_000,
     tierChanges: 2,
     roleChanges: 0,
+    roleChangeDetails: [],
+    roleChangeDetailsTruncated: 0,
     forgotten: 1,
     hitsPruned: 3,
     vacuumed: true,
@@ -2452,6 +2454,8 @@ test('dreamRun bounds warning counts in the returned stats copy', async () => {
     ranAt: 1_800_000_000_500,
     tierChanges: 0,
     roleChanges: 0,
+    roleChangeDetails: [],
+    roleChangeDetailsTruncated: 0,
     forgotten: 0,
     hitsPruned: 0,
     vacuumed: false,
@@ -2559,6 +2563,8 @@ test('dreamHistory returns bounded run reports with a stats summary', async () =
       ranAt: 1000,
       tierChanges: 4,
       roleChanges: 5,
+      roleChangeDetails: [],
+      roleChangeDetailsTruncated: 0,
       forgotten: 2,
       hitsPruned: 6,
       vacuumed: true,
@@ -2610,6 +2616,8 @@ test('dreamHistory returns bounded run reports with a stats summary', async () =
     assert.deepEqual(all.items[2]!.stats, {
       tierChanges: 4,
       roleChanges: 5,
+      roleChangeDetails: [],
+      roleChangeDetailsTruncated: 0,
       forgotten: 2,
       hitsPruned: 6,
       vacuumed: true,
@@ -2643,6 +2651,8 @@ test('dreamHistory projects the merge-candidate report and defaults old runs to 
       ranAt: 1000,
       tierChanges: 0,
       roleChanges: 0,
+      roleChangeDetails: [],
+      roleChangeDetailsTruncated: 0,
       forgotten: 0,
       hitsPruned: 0,
       vacuumed: false,
@@ -2684,6 +2694,8 @@ test('dreamHistory projects the semantic model route only when the run stored on
       ranAt: 1000,
       tierChanges: 0,
       roleChanges: 0,
+      roleChangeDetails: [],
+      roleChangeDetailsTruncated: 0,
       forgotten: 0,
       hitsPruned: 0,
       vacuumed: false,

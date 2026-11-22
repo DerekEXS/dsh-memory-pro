@@ -254,7 +254,7 @@ test('a disabled injector or a budget below one block injects nothing', async ()
     assert.deepEqual(await disabled.selectFor(makeAgent(), 'hello'), {
       items: [],
       projectItems: [],
-      standingItems: [],
+      sharedItems: [],
       threadItems: [],
       truncated: 0,
     })
@@ -498,7 +498,7 @@ test('a zero item cap disables l1 injection exactly like a zero token budget', a
       { db },
       injectionConfig({ l1MaxItems: 0, l1MaxTokens: 100_000 }),
     )
-    assert.deepEqual(await noItems.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], standingItems: [], threadItems: [], truncated: 0 })
+    assert.deepEqual(await noItems.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], sharedItems: [], threadItems: [], truncated: 0 })
     const decision = await noItems.handlePreStep(
       { agent: makeAgent() },
       async () => enter(userMessage('hello')),
@@ -506,7 +506,7 @@ test('a zero item cap disables l1 injection exactly like a zero token budget', a
     assert.equal(memoryTexts(decision).length, 1, 'no empty block is appended')
 
     const noTokens = createInjector({ db }, injectionConfig({ l1MaxTokens: 0 }))
-    assert.deepEqual(await noTokens.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], standingItems: [], threadItems: [], truncated: 0 })
+    assert.deepEqual(await noTokens.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], sharedItems: [], threadItems: [], truncated: 0 })
   } finally {
     db.close()
   }
@@ -1046,9 +1046,12 @@ test('thread digests surface on the first turn and respect the project key', asy
       l1: '- earlier decision',
     })
     const injector = createInjector({ db }, injectionConfig())
+    // 'hello' would now be gated as a greeting with no question (v0.3.4), so the
+    // turn uses a real continuation ask: adaptive gating must not be the reason
+    // a first-turn digest is missing.
     const selection = await injector.selectFor(
       { session: { header: { cwd: 'E:/repo' }, deriveMessages: () => [] } },
-      'hello',
+      '我们上次聊到哪了',
     )
     assert.deepEqual(selection.threadItems.map((row) => row.id), [digest])
   } finally {
@@ -1056,179 +1059,208 @@ test('thread digests surface on the first turn and respect the project key', asy
   }
 })
 
-test('the standing slot surfaces never-injected project knowledge regardless of the query', async () => {
+
+test('cross-scope recall reaches global knowledge a project channel cannot see', async () => {
   const db = makeDb()
   try {
-    // A high-value operating memory that shares no words with the question.
-    const unused = saveMemory(db, {
-      scope: 'project',
-      kind: 'fact',
-      projectKey: 'e:/repo',
-      l0: 'Push releases through the SSH host and its 7890 reverse proxy',
-      l1: 'Operating procedure for publishing.',
+    // A session in a project with no memories of its own: only global/user
+    // operating knowledge can answer. This is the other-workspace case from the design
+    // doc — without this channel the block is empty.
+    const shared = saveMemory(db, {
+      scope: 'global',
+      kind: 'lesson',
+      l0: 'CBM hard-depends on USERPROFILE and exits when it is missing',
+      l1: 'Operating knowledge that applies in every project.',
       importance: 0.9,
     })
-    // A same-value memory that was already surfaced once.
-    const already = saveMemory(db, {
+    const other = saveMemory(db, {
       scope: 'project',
       kind: 'fact',
-      projectKey: 'e:/repo',
-      l0: 'Some other remembered procedure',
-      l1: 'Already shown.',
+      projectKey: 'e:/elsewhere',
+      l0: 'A fact that belongs to a different project entirely',
+      l1: 'Must not leak.',
       importance: 0.95,
     })
-    db.prepare('UPDATE memories SET last_injected_at = ? WHERE id = ?').run(1, already)
+    const index = createBruteForceIndex()
+    index.upsert(db, shared, [1, 0])
+    index.upsert(db, other, [1, 0])
 
-    const injector = createInjector({ db }, injectionConfig({ projectMaxItems: 0 }))
-    // `projectMaxItems: 0` disables the relevance channel entirely, so anything
-    // selected here can only come from the standing rotation.
-    const selection = await injector.selectFor(makeAgent({ cwd: 'E:/repo' }), 'unrelated question')
+    const injector = createInjector(
+      { db, vectorRuntime: () => ({ embedder: makeEmbedder([1, 0]), vectorIndex: index }) },
+      injectionConfig({ crossScopeMinScore: 0.05, projectMinScore: 1 }),
+    )
+    const selection = await injector.selectFor(
+      makeAgent({ cwd: 'E:/empty-project' }),
+      'USERPROFILE environment variable',
+    )
 
     assert.deepEqual(
-      selection.standingItems.map((row) => row.id),
-      [unused],
-      'the never-injected row wins over the higher-importance row already shown',
+      selection.sharedItems.map((row) => row.id),
+      [shared],
+      'global knowledge is reachable from a project with no memories of its own',
     )
-    assert.deepEqual(selection.projectItems, [], 'the relevance channel stayed shut')
+    const all = [...selection.items, ...selection.projectItems, ...selection.sharedItems]
+    assert.equal(all.some((row) => row.id === other), false, 'another project never leaks')
   } finally {
     db.close()
   }
 })
 
-test('the standing slot never selects index rows or repeats a relevance pick', async () => {
+test('cross-scope recall is relevance gated and never repeats a project pick', async () => {
   const db = makeDb()
   try {
-    const index = saveMemory(db, {
-      scope: 'project',
-      kind: 'project_index',
-      projectKey: 'e:/repo',
-      l0: 'src/a.ts — module',
-      l1: 'Title: module',
-      importance: 1,
-    })
-    const shared = saveMemory(db, {
-      scope: 'project',
-      kind: 'fact',
-      projectKey: 'e:/repo',
-      l0: 'shared fact about the repo',
+    const aligned = saveMemory(db, {
+      scope: 'global',
+      kind: 'decision',
+      l0: 'publish through the SSH host and its reverse proxy',
       l1: 'detail',
       importance: 0.9,
     })
+    const orthogonal = saveMemory(db, {
+      scope: 'global',
+      kind: 'event',
+      l0: 'an unrelated historical incident about billing',
+      l1: 'detail',
+      importance: 0.99,
+    })
+    const projectRow = saveMemory(db, {
+      scope: 'project',
+      kind: 'fact',
+      projectKey: 'e:/repo',
+      l0: 'publish through the SSH host in this repo too',
+      l1: 'detail',
+      importance: 0.9,
+    })
+    const index = createBruteForceIndex()
+    index.upsert(db, aligned, [1, 0])
+    index.upsert(db, orthogonal, [0, 1])
+    index.upsert(db, projectRow, [1, 0])
 
-    const injector = createInjector({ db }, injectionConfig())
-    const selection = await injector.selectFor(makeAgent({ cwd: 'E:/repo' }), 'shared fact about the repo')
+    const injector = createInjector(
+      { db, vectorRuntime: () => ({ embedder: makeEmbedder([1, 0]), vectorIndex: index }) },
+      injectionConfig({ crossScopeMinScore: 0.5, projectMinScore: 0.5 }),
+    )
+    const selection = await injector.selectFor(makeAgent({ cwd: 'E:/repo' }), 'publish through the SSH host')
+
+    const sharedIds = selection.sharedItems.map((row) => row.id)
+    assert.equal(sharedIds.includes(orthogonal), false, 'an off-topic row is not injected')
 
     const allIds = [
       ...selection.items,
       ...selection.projectItems,
-      ...selection.standingItems,
+      ...selection.sharedItems,
       ...selection.threadItems,
     ].map((row) => row.id)
-    assert.equal(allIds.includes(index), false, 'an index row is never injected')
+    assert.equal(new Set(allIds).size, allIds.length, 'no id appears twice in one block')
+    // Whichever channel wins the project row, the other must not repeat it.
+    const inProject = selection.projectItems.some((row) => row.id === projectRow)
+    const inShared = sharedIds.includes(projectRow)
+    assert.equal(inProject && inShared, false, 'a project row is picked by one channel only')
+  } finally {
+    db.close()
+  }
+})
+
+test('cross-scope injection is exposure only and carries the shared marker', async () => {
+  const db = makeDb()
+  try {
+    const id = saveMemory(db, {
+      scope: 'user',
+      kind: 'lesson',
+      l0: 'OCR needs an explicit ocrPath, no PATH fallback',
+      l1: 'detail',
+      importance: 0.9,
+    })
+    const index = createBruteForceIndex()
+    index.upsert(db, id, [1, 0])
+    const injector = createInjector(
+      { db, vectorRuntime: () => ({ embedder: makeEmbedder([1, 0]), vectorIndex: index }) },
+      injectionConfig({ crossScopeMinScore: 0.05, projectMinScore: 1 }),
+    )
+    const agent = makeAgent({ cwd: 'E:/unrelated' })
+    const selection = await injector.selectFor(agent, 'ocrPath')
+    assert.equal(selection.sharedItems.length, 1)
+
+    const row = db
+      .prepare('SELECT hit_count, last_used_at, last_injected_at FROM memories WHERE id = ?')
+      .get(id) as { hit_count: number; last_used_at: number | null; last_injected_at: number | null }
+    assert.equal(Number(row.hit_count), 0, 'injection is not use')
+    assert.equal(row.last_used_at, null, 'the real-use clock is untouched')
+    assert.notEqual(row.last_injected_at, null, 'only the exposure clock advances')
+
+    const decision = await injector.handlePreStep({ agent }, async () => enter(userMessage('ocrPath')))
+    const texts = memoryTexts(decision)
     assert.equal(
-      allIds.filter((id) => id === shared).length <= 1,
+      texts.some((entry) => entry.includes('[L2 shared]')),
       true,
-      'a memory selected by the relevance channel is not repeated by the standing slot',
+      'cross-scope rows are marked apart from project context',
     )
   } finally {
     db.close()
   }
 })
 
-test('standing injection is exposure only and carries its own marker', async () => {
+test('crossScopeMaxItems zero disables the channel', async () => {
+  const db = makeDb()
+  try {
+    const id = saveMemory(db, {
+      scope: 'global',
+      kind: 'lesson',
+      l0: 'a globally relevant lesson',
+      l1: 'detail',
+      importance: 0.95,
+    })
+    const index = createBruteForceIndex()
+    index.upsert(db, id, [1, 0])
+    const injector = createInjector(
+      { db, vectorRuntime: () => ({ embedder: makeEmbedder([1, 0]), vectorIndex: index }) },
+      injectionConfig({ crossScopeMaxItems: 0, crossScopeMinScore: 0.05 }),
+    )
+    const selection = await injector.selectFor(makeAgent({ cwd: 'E:/repo' }), 'a globally relevant lesson')
+    assert.deepEqual(selection.sharedItems, [])
+  } finally {
+    db.close()
+  }
+})
+
+test('adaptive gating skips turns with no question but never a memory keyword', async () => {
   const db = makeDb()
   try {
     const id = saveMemory(db, {
       scope: 'project',
       kind: 'decision',
       projectKey: 'e:/repo',
-      l0: 'Decided to keep the branch until a private repo exists',
+      l0: 'keep the branch until a private repo exists',
       l1: 'detail',
       importance: 0.9,
     })
-    const injector = createInjector({ db }, injectionConfig({ projectMaxItems: 0 }))
-    const agent = makeAgent({ cwd: 'E:/repo' })
-    const selection = await injector.selectFor(agent, 'nothing related')
-    assert.equal(selection.standingItems.length, 1)
-
-    const row = db.prepare('SELECT hit_count, last_used_at, last_injected_at FROM memories WHERE id = ?').get(id) as {
-      hit_count: number
-      last_used_at: number | null
-      last_injected_at: number | null
-    }
-    assert.equal(Number(row.hit_count), 0, 'injection is not use')
-    assert.equal(row.last_used_at, null, 'injection must not stamp the real-use clock')
-    assert.notEqual(row.last_injected_at, null, 'the rotation clock is what advances')
-
-    const decision = await injector.handlePreStep(
-      { agent },
-      async () => enter(userMessage('nothing related')),
-    )
-    const texts = memoryTexts(decision)
-    assert.equal(
-      texts.some((entry) => entry.includes('[L2 standing]')),
-      true,
-      'standing rows are marked as background, not as relevance-selected context',
-    )
-  } finally {
-    db.close()
-  }
-})
-
-test('standingMaxItems zero disables the slot and its budget reserve', async () => {
-  const db = makeDb()
-  try {
-    saveMemory(db, {
-      scope: 'project',
-      kind: 'fact',
-      projectKey: 'e:/repo',
-      l0: 'background knowledge',
-      l1: 'detail',
-      importance: 0.95,
-    })
+    const index = createBruteForceIndex()
+    index.upsert(db, id, [1, 0])
     const injector = createInjector(
-      { db },
-      injectionConfig({ standingMaxItems: 0, projectMaxItems: 0 }),
+      { db, vectorRuntime: () => ({ embedder: makeEmbedder([1, 0]), vectorIndex: index }) },
+      injectionConfig({ projectMinScore: 0, crossScopeMinScore: 0 }),
     )
-    const selection = await injector.selectFor(makeAgent({ cwd: 'E:/repo' }), 'unrelated')
-    assert.deepEqual(selection.standingItems, [])
-    assert.deepEqual(selection.projectItems, [])
-  } finally {
-    db.close()
-  }
-})
-
-test('the standing rotation keeps advancing after every candidate has been injected once', async () => {
-  const db = makeDb()
-  try {
-    // All three rows already have a last_injected_at, which is the state a
-    // boolean "is it null" ordering collapses on: it would repeat the single
-    // highest-importance row forever instead of rotating.
-    const ids = [0.99, 0.95, 0.9].map((importance, index) =>
-      saveMemory(db, {
-        scope: 'project',
-        kind: 'fact',
-        projectKey: 'e:/repo',
-        l0: `procedure ${index}`,
-        l1: 'detail',
-        importance,
-      }),
-    )
-    db.prepare('UPDATE memories SET last_injected_at = ? WHERE id = ?').run(100, ids[0])
-    db.prepare('UPDATE memories SET last_injected_at = ? WHERE id = ?').run(200, ids[1])
-    db.prepare('UPDATE memories SET last_injected_at = ? WHERE id = ?').run(300, ids[2])
-
-    const injector = createInjector({ db }, injectionConfig({ projectMaxItems: 0 }))
     const agent = makeAgent({ cwd: 'E:/repo' })
-    const seen: string[] = []
-    for (let turn = 0; turn < 3; turn += 1) {
-      const sel = await injector.selectFor(agent, `turn ${turn}`)
-      assert.equal(sel.standingItems.length, 1)
-      seen.push(sel.standingItems[0]!.id)
+
+    for (const noise of ['hi', '你好', '/ponytail', 'ok', '好的', '👍']) {
+      const selection = await injector.selectFor(agent, noise)
+      assert.equal(selection.projectItems.length, 0, `${noise} must not pull project memory`)
+      assert.equal(selection.sharedItems.length, 0, `${noise} must not pull shared memory`)
     }
 
-    assert.equal(new Set(seen).size, 3, 'the least-recently-injected row goes next each turn')
-    assert.deepEqual(seen, [ids[0], ids[1], ids[2]], 'smallest (oldest) last_injected_at goes first')
+    // A memory keyword overrides the skip even in a very short turn.
+    const kept = await injector.selectFor(agent, '上次那个?')
+    assert.ok(
+      kept.projectItems.length + kept.sharedItems.length > 0,
+      'a memory keyword keeps the turn injectable',
+    )
+
+    // A short real question is not noise: only listed phrases are.
+    const question = await injector.selectFor(agent, '怎么办？')
+    assert.ok(
+      question.projectItems.length + question.sharedItems.length > 0,
+      'a short question still receives memory',
+    )
   } finally {
     db.close()
   }

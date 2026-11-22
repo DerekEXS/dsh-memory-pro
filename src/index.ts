@@ -1,4 +1,4 @@
-import type { Context } from '@deepseek-ai/cordis'
+﻿import type { Context } from '@deepseek-ai/cordis'
 // Type-only side effect: pulls the `systemPrompt` service declaration into this
 // program so `ctx.systemPrompt.section` is checked against the host contract.
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -8,7 +8,9 @@ import type {} from '@deepseek-ai/dsh-user-approval'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { DatabaseSync } from 'node:sqlite'
 import { existsSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { PluginConfig } from './config.ts'
 import type { DreamStats } from './dream/mechanical.ts'
 import { createDreamRunner, createDreamScheduler, type DreamTimer } from './dream/scheduler.ts'
@@ -88,7 +90,7 @@ import {
 export const name = 'dsh-memory-pro'
 
 /** Services this plugin needs before `apply` runs. */
-export const inject = ['tools', 'systemPrompt']
+export const inject = ['tools', 'systemPrompt', 'skills']
 
 export { Config } from './config.ts'
 
@@ -194,6 +196,81 @@ function isRerankConfigured(config: PluginConfig): boolean {
     config.rerank.baseURL.trim() !== '' &&
     (config.rerank.protocol === 'tei' || config.rerank.model.trim() !== '')
   )
+}
+
+/**
+ * Register the `memory-recall` skill that tells the agent when and how to search
+ * long-term memory.
+ *
+ * The skill is the discoverable half of recall: most memories (every `broad` row)
+ * have no automatic injection channel, so without something in the catalog the
+ * agent never learns that searching is the way to reach them. It ships inside the
+ * package and is registered on the skill registry; failures are logged and
+ * swallowed because a missing skill must not cost the plugin its other services.
+ *
+ * @param ctx Plugin context carrying the `skills` service.
+ * @param config Resolved plugin configuration.
+ */
+function registerMemoryRecallSkill(ctx: Context, config: PluginConfig): void {
+  try {
+    const registry =
+      typeof ctx.get === 'function'
+        ? (ctx.get('skills') as
+            | { register(skill: Record<string, unknown>): unknown }
+            | undefined)
+        : undefined
+    if (registry === undefined || typeof registry.register !== 'function') return
+    const dir = fileURLToPath(new URL('../skills/memory-recall', import.meta.url))
+    const skillFile = join(dir, 'SKILL.md')
+    let raw: string
+    try {
+      raw = readFileSync(skillFile, 'utf8')
+    } catch {
+      return
+    }
+    const parsed = parseSkillMarkdown(raw)
+    if (parsed === undefined) return
+    const provider = 'dsh-memory-pro'
+    ctx.effect(() =>
+      (registry.register as (skill: Record<string, unknown>) => () => void).call(registry, {
+        name: parsed.name,
+        description: parsed.description,
+        invocation: 'model',
+        source: 'bundle',
+        provider,
+        resourceBase: { kind: 'directory', path: dir },
+        path: skillFile,
+        content: parsed.body,
+      }),
+    )
+  } catch (error) {
+    ctx.logger?.warn?.(
+      `memory recall skill not registered: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+}
+
+/**
+ * Read the frontmatter fields the skill registry requires.
+ *
+ * @param raw Skill file contents.
+ * @returns Name, description and body, or `undefined` when the block is unusable.
+ */
+function parseSkillMarkdown(raw: string): { name: string; description: string; body: string } | undefined {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(raw)
+  if (match === null) return undefined
+  const fields: Record<string, string> = {}
+  for (const line of match[1]!.split(/\r?\n/)) {
+    const pair = /^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/.exec(line)
+    if (pair === null) continue
+    fields[pair[1]!] = pair[2]!.trim().replace(/^["']|["']$/g, '')
+  }
+  const name = fields['name']
+  const description = fields['description']
+  if (name === undefined || name === '' || description === undefined || description === '') {
+    return undefined
+  }
+  return { name, description, body: (match[2] ?? '').trim() }
 }
 
 /** Lazily constructed shared retrieval state for one plugin instance. */
@@ -2147,6 +2224,8 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     interpolate: false,
     text: MEMORY_USAGE_TEXT,
   })
+
+  registerMemoryRecallSkill(ctx, config)
 
   registerMemoryTools(ctx, db, {
     dataDir,

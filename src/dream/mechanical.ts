@@ -1,4 +1,4 @@
-/**
+﻿/**
  * The mechanical (LLM-free) phase of the dream maintenance task (design §12.2).
  *
  * One run performs the cheap, deterministic upkeep of the memory database:
@@ -56,6 +56,21 @@ export interface DreamMechConfig {
 }
 
 /** Report of one mechanical run, stored on the `dream_runs` row. */
+/** One applied role transition, kept in the run stats so history can explain it. */
+export interface RoleChangeDetail {
+  /** Memory id. */
+  id: string
+  /** Role before the change. */
+  from: string
+  /** Role after the change. */
+  to: string
+  /** Rule that produced the change. */
+  reason: string
+}
+
+/** Most role transitions one run records in its stats. */
+const MAX_ROLE_CHANGE_DETAILS = 20
+
 export interface DreamStats {
   /** Event time of the run in Unix epoch milliseconds. */
   ranAt: number
@@ -63,6 +78,14 @@ export interface DreamStats {
   tierChanges: number
   /** Number of role promotions/demotions applied (phase A0). */
   roleChanges: number
+  /**
+   * The role transitions this run applied, so a history view can explain each
+   * number instead of showing a bare count. Capped at {@link MAX_ROLE_CHANGE_DETAILS};
+   * the excess is reported through oleChangeDetailsTruncated.
+   */
+  roleChangeDetails: RoleChangeDetail[]
+  /** Role transitions omitted from oleChangeDetails by the cap. */
+  roleChangeDetailsTruncated: number
   /** Number of transitions that archived a memory. */
   forgotten: number
   /** Number of expired hit rows deleted. */
@@ -254,14 +277,25 @@ export async function runMechanical(db: DatabaseSync, cfg: MechanicalConfig): Pr
   // the cold-archive pass so a demoted row that is also cold-idle is archived
   // in the same run (each step keeps its own audit row).
   let roleChanges = 0
+  let roleChangeDetails: RoleChangeDetail[] = []
+  let roleChangeDetailsTruncated = 0
   db.exec('BEGIN IMMEDIATE')
   try {
-    roleChanges = runRoleLifecycle(db, now, {
+    const applied = runRoleLifecycle(db, now, {
       promoteWindowDays: cfg.tiers.promoteWindowDays,
       promoteHits: cfg.tiers.promoteHits,
       coreDecayDays: daysOf(cfg.dream.coreDecayDays, DEFAULT_ROLE_DECAY_DAYS),
       projectDecayDays: daysOf(cfg.dream.roleDecayDays, DEFAULT_ROLE_DECAY_DAYS),
-    }).length
+    })
+    roleChanges = applied.length
+    const capped = applied.slice(0, MAX_ROLE_CHANGE_DETAILS)
+    roleChangeDetails = capped.map((change) => ({
+      id: change.id,
+      from: change.from,
+      to: change.to,
+      reason: change.reason,
+    }))
+    roleChangeDetailsTruncated = applied.length - capped.length
     db.exec('COMMIT')
   } catch (error) {
     try {
@@ -396,6 +430,8 @@ export async function runMechanical(db: DatabaseSync, cfg: MechanicalConfig): Pr
     ranAt: now,
     tierChanges,
     roleChanges,
+    roleChangeDetails,
+    roleChangeDetailsTruncated,
     forgotten,
     hitsPruned: Number(pruned.changes),
     vacuumed,

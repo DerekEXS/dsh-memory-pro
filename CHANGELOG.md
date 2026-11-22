@@ -5,6 +5,31 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.3.4 — 2026-11-23
+
+### Added
+
+- **Cross-scope recall.** A second, stricter retrieval channel over `global`/`user` operating
+  knowledge plus the current project. Before this release a session opened in a project with no
+  memories of its own received nothing at all: the project channel filters by `project_key`, so a
+  measured session in another workspace had zero injected rows while 151 high-importance
+  cross-project memories sat in the store unreachable — every one of them `role='broad'`, which has
+  no automatic channel. Thresholds: 0.55 (stricter than the project channel's 0.35), 2 rows, 400
+  tokens, rendered under `[L2 shared]`.
+- **Adaptive gating.** Greetings, slash commands, bare acknowledgements and emoji-only turns skip
+  automatic injection; a memory keyword anywhere in the message overrides the skip, so "继续上次那个"
+  still receives memory. Pinned/core rows are never gated.
+- **`memory-recall` skill.** Ships the when/how of searching memory in the skill catalog, so a
+  `broad` memory — reachable only by an explicit search — has a documented route instead of relying
+  on the agent guessing.
+- Dream history now lists each role transition with its direction and the rule that caused it
+  (capped at 20 per run, with the remainder reported), instead of only a count.
+
+### Removed
+
+- The v0.3.3 rotation slot. It selected from `role='project' AND project_key IN (current)`, which is
+  empty in exactly the sessions that needed it, and it gave one role two different recall strategies.
+  Replaced by the cross-scope channel above.
 ## 0.3.3 — 2026-11-23
 
 ### Added

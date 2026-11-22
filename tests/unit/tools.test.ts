@@ -1,4 +1,4 @@
-import { after, test } from 'node:test'
+﻿import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -290,7 +290,7 @@ function makeFakeSchedulerTimer(): FakeSchedulerTimer {
 
 test('apply registers all memory tools against a real database', async () => {
   assert.equal(name, 'dsh-memory-pro')
-  assert.deepEqual(inject, ['tools', 'systemPrompt'])
+  assert.deepEqual(inject, ['tools', 'systemPrompt', 'skills'])
 
   const dataDir = makeDataDir()
   const harness = makeHarness()

@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-pro",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Long-term memory for DeepSeek Harness: SQLite store, tiers, injection, retrieval and vault.",
   "private": false,
   "keywords": [
@@ -31,7 +31,8 @@
     "cordis.patch.yml",
     "README*",
     "CHANGELOG.md",
-    "CONTRIBUTING.md"
+    "CONTRIBUTING.md",
+    "skills"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

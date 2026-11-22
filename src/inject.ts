@@ -1,4 +1,4 @@
-/**
+﻿/**
  * L1 memory injection (design §13, §17.5, R11): one curated memory block per
  * user turn, delivered as an injected user message at `agent/pre-step`.
  *
@@ -167,11 +167,13 @@ export interface L1Selection {
   /** v0.2 L2 project-role memories selected for this turn. */
   projectItems: MemoryRow[]
   /**
-   * v0.3.3 standing knowledge: project memories surfaced by rotation rather
-   * than by relevance, so cross-topic operating knowledge still reaches the
-   * model. Rendered under its own marker because it is background, not context.
+   * v0.3.4 cross-scope recall: `global`/`user` operating knowledge (plus the
+   * current project) retrieved by relevance but under a stricter threshold, so
+   * a session in a project with no memories of its own still receives what is
+   * known. Rendered under its own marker because it is shared knowledge rather
+   * than context tied to this repository.
    */
-  standingItems: MemoryRow[]
+  sharedItems: MemoryRow[]
   /** v0.2 L3 thread digest rows selected for this turn. */
   threadItems: MemoryRow[]
   /** How many selected memories the token budget dropped. */
@@ -424,77 +426,142 @@ function roleCandidateIds(
 }
 
 /**
- * Pick the standing-knowledge rows of one turn (v0.3.3).
+ * Candidate pool of the cross-scope channel (v0.3.4).
  *
- * The project channel above selects by *relevance* to the current message,
- * which structurally excludes operating knowledge that happens to be off-topic:
- * a "how to push to GitHub" memory never matches "how many memories have been
- * hit". This channel is the opposite — it ignores the query entirely and
- * rotates through the eligible pool, so every qualifying memory eventually
- * reaches the model.
+ * Two kinds of memory qualify, and neither is reachable through the project
+ * channel alone:
  *
- * Order is deliberate and must be a *scalar*, not a boolean:
+ * - `role='broad'` rows with a `global`/`user` scope: operating knowledge that
+ *   applies in every project ("this tool needs that environment variable").
+ *   The broad role has no automatic channel at all, so without this union those
+ *   rows are only ever seen by an explicit search — measured at 151 qualifying
+ *   rows, none of which had ever been injected.
+ * - `role='project'` rows of the current project, so the same strict retrieval
+ *   can promote a strong project hit that the looser project channel ranked
+ *   fifth.
  *
- *   1. `COALESCE(last_injected_at, 0)` ascending — never-injected rows (0) come
- *      first, then the longest-unseen. A boolean "is it null" test would collapse
- *      to `importance DESC` as soon as every row had been injected once, and the
- *      slot would then repeat the single highest-importance memory forever.
- *   2. importance, then age, so ties are deterministic.
- *
- * Index rows and thread digests are excluded (their `pinned`/role meaning is
- * different), as is anything already selected for this turn.
+ * Relevance is applied by {@link rankByQuery} afterwards; this function only
+ * bounds the pool. Order is newest-first so a bounded limit keeps recent
+ * knowledge rather than an arbitrary slice.
  *
  * @param db Open database.
+ * @param scopes Scopes the agent may read.
  * @param projectKeys Canonical project keys of the current session.
- * @param minImportance Lowest importance that may enter the rotation.
  * @param exclude Ids already selected for this turn.
  * @param limit Maximum ids to return.
- * @returns Candidate ids, best first.
+ * @returns Candidate ids, newest first.
  */
-function standingCandidateIds(
+function crossScopeCandidateIds(
   db: DatabaseSync,
+  scopes: string[],
   projectKeys: string[],
-  minImportance: number,
   exclude: ReadonlySet<string>,
   limit: number,
 ): string[] {
-  if (projectKeys.length === 0 || limit <= 0) return []
-  const placeholders = projectKeys.map(() => '?').join(', ')
+  if (limit <= 0) return []
+  const conditions = [
+    "pool = 'active'",
+    "status = 'active'",
+    "kind NOT IN ('project_index', 'thread_digest')",
+  ]
+  const parameters: (string | number)[] = []
+  // `global`/`user` are readable from any project; `project` rows are readable
+  // only for the current keys. The two are OR-ed because a session may match
+  // both (a user-scope decision and a project-scope fact).
+  const sharedScopes = scopes.filter((scope) => scope === 'global' || scope === 'user')
+  const arms: string[] = []
+  if (sharedScopes.length > 0) {
+    arms.push(
+      `(role = 'broad' AND scope IN (${sharedScopes.map(() => '?').join(', ')}))`,
+    )
+    parameters.push(...sharedScopes)
+  }
+  if (projectKeys.length > 0) {
+    arms.push(
+      `(role = 'project' AND project_key IN (${projectKeys.map(() => '?').join(', ')}))`,
+    )
+    parameters.push(...projectKeys)
+  }
+  if (arms.length === 0) return []
+  conditions.push(`(${arms.join(' OR ')})`)
   const excluded = [...exclude]
-  const exclusion = excluded.length === 0 ? '' : ` AND id NOT IN (${excluded.map(() => '?').join(', ')})`
+  if (excluded.length > 0) {
+    conditions.push(`id NOT IN (${excluded.map(() => '?').join(', ')})`)
+    parameters.push(...excluded)
+  }
+  parameters.push(limit)
   const rows = db
     .prepare(
       `SELECT id FROM memories
-        WHERE pool = 'active' AND status = 'active' AND role = 'project'
-          AND kind NOT IN ('project_index', 'thread_digest')
-          AND importance >= ?
-          AND project_key IN (${placeholders})${exclusion}
-        ORDER BY COALESCE(last_injected_at, 0) ASC,
-                 importance DESC,
-                 created_at ASC,
-                 id ASC
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY updated_at DESC, importance DESC, id ASC
         LIMIT ?`,
     )
-    .all(minImportance, ...projectKeys, ...excluded, limit)
+    .all(...parameters)
   return rows.flatMap((row) => (typeof row.id === 'string' ? [row.id] : []))
 }
 
 /**
- * Token budget the standing-knowledge slot reserves from the project budget.
+ * Whether a message carries no question worth injecting memory for.
  *
- * Returning it separately keeps the carve-out in one place: the project channel
- * computes `projectMaxTokens - standingSlotBudget(...)`, so enabling the slot
- * never raises the total automatic budget.
+ * Short greetings, slash commands, bare acknowledgements and emoji-only turns
+ * are turns where a memory block is pure token cost: the agent has nothing to
+ * answer yet. A memory keyword anywhere in the message overrides the skip, so
+ * "继续上次那个 bug" is never suppressed by its leading acknowledgement word.
  *
- * @param config Resolved injection configuration.
- * @returns Reserved tokens; `0` when the slot is disabled or empty.
+ * The CJK limits are deliberately tighter than MLP's (6 chars vs 15 for Latin)
+ * because a short Chinese question ("怎么办？") is a real question, while a
+ * short Latin string is usually a greeting.
+ *
+ * @param userMessage Raw user text of the turn.
+ * @returns `true` when automatic injection should be skipped.
  */
-function standingSlotBudget(config: InjectionConfig): number {
-  if (config.standingEnabled === false) return 0
-  const items = Math.max(0, Math.floor(config.standingMaxItems ?? 1))
-  if (items === 0) return 0
-  return Math.max(0, Math.floor(config.standingMaxTokens ?? 350))
+function isInjectionNoise(userMessage: string): boolean {
+  const raw = userMessage.trim()
+  if (raw === '') return true
+  if (raw.startsWith('/')) return true
+
+  const lower = raw.toLowerCase()
+  // Any memory keyword keeps the turn: the user is explicitly asking about
+  // something that was remembered or discussed before.
+  if (MEMORY_KEYWORDS.some((word) => lower.includes(word))) return false
+
+  // Strip punctuation and emoji so "hi!" and "👍" both reduce to a token.
+  const stripped = lower
+    .replace(/[\s\p{P}\p{S}]/gu, '')
+    .trim()
+  if (stripped === '') return true
+  const isAsciiOnly = /^[\x20-\x7e]*$/.test(stripped)
+  const limit = isAsciiOnly ? 12 : 6
+  if (stripped.length > limit) return false
+  return NOISE_PHRASES.has(stripped)
 }
+
+/** Short turns that carry no question, matched after punctuation stripping. */
+const NOISE_PHRASES: ReadonlySet<string> = new Set([
+  // greetings
+  'hi', 'hello', 'hey', 'yo', 'sup', 'morning', 'goodmorning', 'night',
+  '你好', '您好', '在吗', '在么', '早上好', '晚上好', '哈喽', '嗨',
+  // acknowledgements and bare continuations
+  'ok', 'okay', 'k', 'yes', 'no', 'yep', 'nope', 'sure', 'thanks', 'ty',
+  'thx', 'cool', 'nice', 'great', 'gotit', 'understood', 'continue', 'goon',
+  '好', '好的', '是', '是的', '对', '不', '不用', '可以', '行', '嗯', '哦',
+  '收到', '谢谢', '多谢', '继续', '知道了', '明白了', '没问题',
+])
+
+/**
+ * Words that mean the turn is about memory or a prior conversation.
+ *
+ * Written in the order a reader would scan them; matching is substring and
+ * case-insensitive, on purpose: a false positive only costs one block, while a
+ * false negative would hide memory from exactly the turn that asked for it.
+ */
+const MEMORY_KEYWORDS: readonly string[] = [
+  '记住', '记得', '记下', '上次', '之前', '以前', '原先', '早先', '记忆',
+  '回顾', '继续上次', '我们聊过', '说过', '提过', '那个问题', '当时',
+  'remember', 'recall', 'previously', 'last time', 'earlier', 'your memory',
+  'we discussed', 'we talked', 'before',
+]
 
 /** First turn or an explicit continuation keyword is when a thread digest is useful. */
 function shouldSurfaceThread(agent: unknown, userMessage: string, projectKeys: string[]): boolean {
@@ -686,7 +753,7 @@ function memoryLine(row: MemoryRow, index: number, section?: string): string {
  * @param hash SHA-256 of the user message the block is selected for.
  * @param truncated Number of budget-dropped memories to report.
  * @param projectItems Relevance-selected project memories.
- * @param standingItems Rotation-selected background knowledge.
+ * @param sharedItems Cross-scope operating knowledge.
  * @param threadItems Cross-session thread digests.
  * @returns The message text, or `''` when there is nothing to inject.
  */
@@ -695,13 +762,13 @@ function renderBlock(
   hash: string,
   truncated: number,
   projectItems: readonly MemoryRow[] = [],
-  standingItems: readonly MemoryRow[] = [],
+  sharedItems: readonly MemoryRow[] = [],
   threadItems: readonly MemoryRow[] = [],
 ): string {
   if (
     items.length === 0 &&
     projectItems.length === 0 &&
-    standingItems.length === 0 &&
+    sharedItems.length === 0 &&
     threadItems.length === 0
   ) {
     return ''
@@ -710,9 +777,9 @@ function renderBlock(
   let index = 0
   for (const row of items) lines.push(memoryLine(row, index++))
   for (const row of projectItems) lines.push(memoryLine(row, index++, 'L2 project'))
-  // `standing` rather than `project`: this row is background that may be
-  // unrelated to the question, and the model should weigh it differently.
-  for (const row of standingItems) lines.push(memoryLine(row, index++, 'L2 standing'))
+  // `shared` rather than `project`: this row is cross-project knowledge the
+  // model should weigh differently from context that matched this repository.
+  for (const row of sharedItems) lines.push(memoryLine(row, index++, 'L2 shared'))
   for (const row of threadItems) lines.push(memoryLine(row, index++, 'L3 thread'))
   if (truncated > 0) lines.push(`... [truncated ${truncated} memories]`)
   lines.push(`[${HASH_MARKER_PREFIX}${hash}]`)
@@ -954,7 +1021,7 @@ export function createInjector(
     const empty = (): L1Selection => ({
       items: [],
       projectItems: [],
-      standingItems: [],
+      sharedItems: [],
       threadItems: [],
       truncated: 0,
     })
@@ -967,6 +1034,11 @@ export function createInjector(
 
     const scopes = scopesFor(agent as AgentLike, config)
     const projectKeys = projectKeysOf(agent as AgentLike)
+    // v0.3.4 adaptive gating: a greeting, slash command, bare acknowledgement
+    // or emoji-only turn has nothing to answer yet, so the retrieval channels
+    // are pure token cost. Core and pinned rows are unaffected — the pin is an
+    // explicit user decision and always enters the block.
+    const gated = config.adaptiveGating !== false && isInjectionNoise(userMessage)
     const ids = candidateIds(deps.db, scopes, projectKeys)
     // Core may be empty while project/thread rows still exist; do not return
     // early or a fresh project would never get its L2 recall.
@@ -1042,7 +1114,7 @@ export function createInjector(
         ? Math.min(1, Math.max(0, config.projectMinScore))
         : 0.35
     let projectItems: MemoryRow[] = []
-    if (projectKeys.length > 0 && projectMaxItems > 0) {
+    if (!gated && projectKeys.length > 0 && projectMaxItems > 0) {
       const pidIds = roleCandidateIds(deps.db, scopes, projectKeys, 'project', L1_CANDIDATE_LIMIT)
       if (pidIds.length > 0) {
         const pRows = loadMemoriesByIds(deps.db, pidIds)
@@ -1062,13 +1134,7 @@ export function createInjector(
                 .map((entry) => entry.row)
                 .filter((row) => !selected.has(row.id) && (pRanked.find((entry) => entry.row.id === row.id)?.score ?? 0) >= projectMinScore)
         projectItems = rankedProject.slice(0, projectMaxItems)
-        // The standing slot is carved out of the project budget rather than
-        // added to it, so the total automatic budget does not grow.
-        const standingReserve = standingSlotBudget(config)
-        const projectBudget = Math.max(
-          0,
-          Math.floor(config.projectMaxTokens ?? 1000) - standingReserve,
-        )
+        const projectBudget = Math.max(0, Math.floor(config.projectMaxTokens ?? 1000))
         while (
           projectItems.length > 0 &&
           estimateTokens(renderBlock([], hash, 0, projectItems)) > projectBudget
@@ -1079,41 +1145,50 @@ export function createInjector(
       }
     }
 
-    // v0.3.3 standing knowledge: rotate through high-value project memories
-    // without consulting the query at all. This is the only channel that can
-    // surface cross-topic operating knowledge, which relevance ranking excludes
-    // by construction. It never touches hit_count (injection is exposure).
-    const standingMaxItems = Math.max(0, Math.floor(config.standingMaxItems ?? 1))
-    let standingItems: MemoryRow[] = []
-    if (config.standingEnabled !== false && standingMaxItems > 0 && projectKeys.length > 0) {
-      const standingMinImportance =
-        typeof config.standingMinImportance === 'number' &&
-        Number.isFinite(config.standingMinImportance)
-          ? Math.min(1, Math.max(0, config.standingMinImportance))
-          : 0.8
-      const sids = standingCandidateIds(
-        deps.db,
-        projectKeys,
-        standingMinImportance,
-        selected,
-        standingMaxItems,
-      )
-      if (sids.length > 0) {
-        const byId = new Map(loadMemoriesByIds(deps.db, sids).map((row) => [row.id, row]))
-        const picked = sids.flatMap((id) => {
-          const row = byId.get(id)
-          return row === undefined ? [] : [row]
+    // v0.3.4 cross-scope recall: retrieval over global/user operating knowledge
+    // and the current project under a stricter threshold than the project
+    // channel. This is what makes a session in a project with no memories of
+    // its own still receive what is known; the broad role has no other
+    // automatic channel. Injection stays exposure: hit_count is not touched.
+    const crossScopeMaxItems = Math.max(0, Math.floor(config.crossScopeMaxItems ?? 2))
+    let sharedItems: MemoryRow[] = []
+    if (!gated && config.crossScopeEnabled !== false && crossScopeMaxItems > 0) {
+      const crossScopeMinScore =
+        typeof config.crossScopeMinScore === 'number' &&
+        Number.isFinite(config.crossScopeMinScore)
+          ? Math.min(1, Math.max(0, config.crossScopeMinScore))
+          : 0.55
+      const cids = crossScopeCandidateIds(deps.db, scopes, projectKeys, selected, L1_CANDIDATE_LIMIT)
+      if (cids.length > 0) {
+        const cRows = loadMemoriesByIds(deps.db, cids)
+        const cMap = new Map(cRows.map((row) => [row.id, row]))
+        const cRanked = await rankByQuery(userMessage, scopes, cids, cMap, {
+          role: ['broad', 'project'],
+          pool: ['active'],
         })
-        const standingBudget = Math.max(0, Math.floor(config.standingMaxTokens ?? 350))
-        let kept = picked.slice(0, standingMaxItems)
+        // A working embedder that matched nothing must yield nothing here: this
+        // channel is strictly relevance-gated, so a static fallback would inject
+        // unrelated global knowledge on every turn.
+        const scoreById = new Map(cRanked?.map((entry) => [entry.row.id, entry.score]) ?? [])
+        const picked =
+          cRanked === null
+            ? []
+            : cRanked
+                .map((entry) => entry.row)
+                .filter(
+                  (row) =>
+                    !selected.has(row.id) && (scoreById.get(row.id) ?? 0) >= crossScopeMinScore,
+                )
+        let kept = picked.slice(0, crossScopeMaxItems)
+        const crossScopeBudget = Math.max(0, Math.floor(config.crossScopeMaxTokens ?? 400))
         while (
           kept.length > 0 &&
-          estimateTokens(renderBlock([], hash, 0, [], kept)) > standingBudget
+          estimateTokens(renderBlock([], hash, 0, [], kept)) > crossScopeBudget
         ) {
           kept = kept.slice(0, -1)
         }
-        standingItems.push(...kept)
-        for (const row of standingItems) selected.add(row.id)
+        sharedItems = kept
+        for (const row of sharedItems) selected.add(row.id)
       }
     }
 
@@ -1122,6 +1197,7 @@ export function createInjector(
     let threadItems: MemoryRow[] = []
     const threadMaxItems = Math.max(0, Math.floor(config.threadMaxItems ?? 2))
     if (
+      !gated &&
       threadMaxItems > 0 &&
       projectKeys.length > 0 &&
       shouldSurfaceThread(agent, userMessage, projectKeys)
@@ -1146,17 +1222,17 @@ export function createInjector(
         : 2400
     while (
       (threadItems.length > 0 ||
-        standingItems.length > 0 ||
+        sharedItems.length > 0 ||
         projectItems.length > 0 ||
         items.length > 0) &&
       estimateTokens(
-        renderBlock(items, hash, truncated, projectItems, standingItems, threadItems),
+        renderBlock(items, hash, truncated, projectItems, sharedItems, threadItems),
       ) > totalBudget
     ) {
       // Drop the cheapest-to-lose sections first: background knowledge, then
       // relevance-selected context, and only then the core block itself.
       if (threadItems.length > 0) threadItems = threadItems.slice(0, -1)
-      else if (standingItems.length > 0) standingItems = standingItems.slice(0, -1)
+      else if (sharedItems.length > 0) sharedItems = sharedItems.slice(0, -1)
       else if (projectItems.length > 0) projectItems = projectItems.slice(0, -1)
       else {
         items = items.slice(0, -1)
@@ -1170,7 +1246,7 @@ export function createInjector(
       // the turn its memory block, and it must not leave a half-recorded page.
       recordHits(
         deps.db,
-        [...items, ...projectItems, ...standingItems, ...threadItems],
+        [...items, ...projectItems, ...sharedItems, ...threadItems],
         'inject',
         { now, dedupeWindowMs: 0 },
       )
@@ -1178,7 +1254,7 @@ export function createInjector(
       // The block was already computed; injection history is bookkeeping.
     }
 
-    return { items, projectItems, standingItems, threadItems, truncated }
+    return { items, projectItems, sharedItems, threadItems, truncated }
   }
 
   /**
@@ -1224,7 +1300,7 @@ export function createInjector(
       const memoryText =
         selection.items.length === 0 &&
         selection.projectItems.length === 0 &&
-        selection.standingItems.length === 0 &&
+        selection.sharedItems.length === 0 &&
         selection.threadItems.length === 0
           ? ''
           : renderBlock(
@@ -1232,7 +1308,7 @@ export function createInjector(
               hash,
               selection.truncated,
               selection.projectItems,
-              selection.standingItems,
+              selection.sharedItems,
               selection.threadItems,
             )
       const projectText = await projectTextFor(agent)

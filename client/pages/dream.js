@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Dream/health page: store health, provider configuration, the last run and the
  * run history, plus a manual "run dream now" button.
  *
@@ -138,6 +138,39 @@ function statsText(t, stats) {
   return parts.join(' · ')
 }
 
+/**
+ * Reason lines of one stored run's role transitions.
+ *
+ * A bare count cannot be acted on: "roleChanges: 3" says nothing about whether
+ * something was promoted for real use or demoted for idleness. Each line names
+ * the memory, the direction and the rule, so a surprising run can be explained
+ * without opening the database.
+ */
+function roleChangeLines(t, stats) {
+  const details = stats.roleChangeDetails
+  if (!Array.isArray(details) || details.length === 0) return []
+  const lines = details.map((entry) => {
+    const from = typeof entry.from === 'string' ? entry.from : '?'
+    const to = typeof entry.to === 'string' ? entry.to : '?'
+    const reasonKey = ROLE_CHANGE_REASON_KEY[entry.reason]
+    const reason = reasonKey === undefined ? String(entry.reason ?? '') : t(reasonKey)
+    return `${from} → ${to} (${reason}) · ${String(entry.id ?? '').slice(0, 8)}`
+  })
+  const truncated = stats.roleChangeDetailsTruncated
+  if (typeof truncated === 'number' && truncated > 0) {
+    lines.push(`${t('dreamRoleChangesTruncated')}: ${formatCount(truncated)}`)
+  }
+  return lines
+}
+
+/** Locale key of one role-transition reason. */
+const ROLE_CHANGE_REASON_KEY = {
+  'promote-hits': 'roleReasonPromoteHits',
+  'core-idle': 'roleReasonCoreIdle',
+  'core-expired': 'roleReasonCoreExpired',
+  'project-idle': 'roleReasonProjectIdle',
+}
+
 /** Field row of one provider configuration flag. */
 function providerText(t, provider) {
   return provider.configured === true ? t('configured') : t('notConfigured')
@@ -223,6 +256,16 @@ function DreamPage(props) {
       key: 'stats',
       label: t('dreamColStats'),
       render: (row) => statsText(t, row.stats),
+    },
+    {
+      // v0.3.4: a bare roleChanges count cannot be acted on, so each transition
+      // gets its own line naming the direction and the rule that caused it.
+      key: 'roleChanges',
+      label: t('dreamColRoleChanges'),
+      render: (row) => {
+        const lines = roleChangeLines(t, row.stats)
+        return lines.length === 0 ? t('none') : lines.join('\n')
+      },
     },
     {
       key: 'errors',
