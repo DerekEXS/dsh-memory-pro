@@ -1,4 +1,4 @@
-import { after, test } from 'node:test'
+﻿import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -254,6 +254,7 @@ test('a disabled injector or a budget below one block injects nothing', async ()
     assert.deepEqual(await disabled.selectFor(makeAgent(), 'hello'), {
       items: [],
       projectItems: [],
+      standingItems: [],
       threadItems: [],
       truncated: 0,
     })
@@ -497,7 +498,7 @@ test('a zero item cap disables l1 injection exactly like a zero token budget', a
       { db },
       injectionConfig({ l1MaxItems: 0, l1MaxTokens: 100_000 }),
     )
-    assert.deepEqual(await noItems.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], threadItems: [], truncated: 0 })
+    assert.deepEqual(await noItems.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], standingItems: [], threadItems: [], truncated: 0 })
     const decision = await noItems.handlePreStep(
       { agent: makeAgent() },
       async () => enter(userMessage('hello')),
@@ -505,7 +506,7 @@ test('a zero item cap disables l1 injection exactly like a zero token budget', a
     assert.equal(memoryTexts(decision).length, 1, 'no empty block is appended')
 
     const noTokens = createInjector({ db }, injectionConfig({ l1MaxTokens: 0 }))
-    assert.deepEqual(await noTokens.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], threadItems: [], truncated: 0 })
+    assert.deepEqual(await noTokens.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], standingItems: [], threadItems: [], truncated: 0 })
   } finally {
     db.close()
   }
@@ -1050,6 +1051,148 @@ test('thread digests surface on the first turn and respect the project key', asy
       'hello',
     )
     assert.deepEqual(selection.threadItems.map((row) => row.id), [digest])
+  } finally {
+    db.close()
+  }
+})
+
+test('the standing slot surfaces never-injected project knowledge regardless of the query', async () => {
+  const db = makeDb()
+  try {
+    // A high-value operating memory that shares no words with the question.
+    const unused = saveMemory(db, {
+      scope: 'project',
+      kind: 'fact',
+      projectKey: 'e:/repo',
+      l0: 'Push releases through the SSH host and its 7890 reverse proxy',
+      l1: 'Operating procedure for publishing.',
+      importance: 0.9,
+    })
+    // A same-value memory that was already surfaced once.
+    const already = saveMemory(db, {
+      scope: 'project',
+      kind: 'fact',
+      projectKey: 'e:/repo',
+      l0: 'Some other remembered procedure',
+      l1: 'Already shown.',
+      importance: 0.95,
+    })
+    db.prepare('UPDATE memories SET last_injected_at = ? WHERE id = ?').run(1, already)
+
+    const injector = createInjector({ db }, injectionConfig({ projectMaxItems: 0 }))
+    // `projectMaxItems: 0` disables the relevance channel entirely, so anything
+    // selected here can only come from the standing rotation.
+    const selection = await injector.selectFor(makeAgent({ cwd: 'E:/repo' }), 'unrelated question')
+
+    assert.deepEqual(
+      selection.standingItems.map((row) => row.id),
+      [unused],
+      'the never-injected row wins over the higher-importance row already shown',
+    )
+    assert.deepEqual(selection.projectItems, [], 'the relevance channel stayed shut')
+  } finally {
+    db.close()
+  }
+})
+
+test('the standing slot never selects index rows or repeats a relevance pick', async () => {
+  const db = makeDb()
+  try {
+    const index = saveMemory(db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: 'e:/repo',
+      l0: 'src/a.ts — module',
+      l1: 'Title: module',
+      importance: 1,
+    })
+    const shared = saveMemory(db, {
+      scope: 'project',
+      kind: 'fact',
+      projectKey: 'e:/repo',
+      l0: 'shared fact about the repo',
+      l1: 'detail',
+      importance: 0.9,
+    })
+
+    const injector = createInjector({ db }, injectionConfig())
+    const selection = await injector.selectFor(makeAgent({ cwd: 'E:/repo' }), 'shared fact about the repo')
+
+    const allIds = [
+      ...selection.items,
+      ...selection.projectItems,
+      ...selection.standingItems,
+      ...selection.threadItems,
+    ].map((row) => row.id)
+    assert.equal(allIds.includes(index), false, 'an index row is never injected')
+    assert.equal(
+      allIds.filter((id) => id === shared).length <= 1,
+      true,
+      'a memory selected by the relevance channel is not repeated by the standing slot',
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('standing injection is exposure only and carries its own marker', async () => {
+  const db = makeDb()
+  try {
+    const id = saveMemory(db, {
+      scope: 'project',
+      kind: 'decision',
+      projectKey: 'e:/repo',
+      l0: 'Decided to keep the branch until a private repo exists',
+      l1: 'detail',
+      importance: 0.9,
+    })
+    const injector = createInjector({ db }, injectionConfig({ projectMaxItems: 0 }))
+    const agent = makeAgent({ cwd: 'E:/repo' })
+    const selection = await injector.selectFor(agent, 'nothing related')
+    assert.equal(selection.standingItems.length, 1)
+
+    const row = db.prepare('SELECT hit_count, last_used_at, last_injected_at FROM memories WHERE id = ?').get(id) as {
+      hit_count: number
+      last_used_at: number | null
+      last_injected_at: number | null
+    }
+    assert.equal(Number(row.hit_count), 0, 'injection is not use')
+    assert.equal(row.last_used_at, null, 'injection must not stamp the real-use clock')
+    assert.notEqual(row.last_injected_at, null, 'the rotation clock is what advances')
+
+    const decision = await injector.handlePreStep(
+      { agent },
+      async () => enter(userMessage('nothing related')),
+    )
+    const texts = memoryTexts(decision)
+    assert.equal(
+      texts.some((entry) => entry.includes('[L2 standing]')),
+      true,
+      'standing rows are marked as background, not as relevance-selected context',
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('standingMaxItems zero disables the slot and its budget reserve', async () => {
+  const db = makeDb()
+  try {
+    saveMemory(db, {
+      scope: 'project',
+      kind: 'fact',
+      projectKey: 'e:/repo',
+      l0: 'background knowledge',
+      l1: 'detail',
+      importance: 0.95,
+    })
+    const injector = createInjector(
+      { db },
+      injectionConfig({ standingMaxItems: 0, projectMaxItems: 0 }),
+    )
+    const selection = await injector.selectFor(makeAgent({ cwd: 'E:/repo' }), 'unrelated')
+    assert.deepEqual(selection.standingItems, [])
+    assert.deepEqual(selection.projectItems, [])
   } finally {
     db.close()
   }

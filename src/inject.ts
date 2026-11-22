@@ -166,6 +166,12 @@ export interface L1Selection {
   items: MemoryRow[]
   /** v0.2 L2 project-role memories selected for this turn. */
   projectItems: MemoryRow[]
+  /**
+   * v0.3.3 standing knowledge: project memories surfaced by rotation rather
+   * than by relevance, so cross-topic operating knowledge still reaches the
+   * model. Rendered under its own marker because it is background, not context.
+   */
+  standingItems: MemoryRow[]
   /** v0.2 L3 thread digest rows selected for this turn. */
   threadItems: MemoryRow[]
   /** How many selected memories the token budget dropped. */
@@ -417,6 +423,77 @@ function roleCandidateIds(
   return rows.flatMap((row) => (typeof row.id === 'string' ? [row.id] : []))
 }
 
+/**
+ * Pick the standing-knowledge rows of one turn (v0.3.3).
+ *
+ * The project channel above selects by *relevance* to the current message,
+ * which structurally excludes operating knowledge that happens to be off-topic:
+ * a "how to push to GitHub" memory never matches "how many memories have been
+ * hit". This channel is the opposite — it ignores the query entirely and
+ * rotates through the eligible pool, so every qualifying memory eventually
+ * reaches the model.
+ *
+ * Order is deliberate:
+ *
+ * 1. never-injected rows first — coverage is the point of the channel;
+ * 2. then the most important;
+ * 3. then the oldest, because an old memory has had fewer chances to be seen.
+ *
+ * Index rows and thread digests are excluded (their `pinned`/role meaning is
+ * different), as is anything already selected for this turn.
+ *
+ * @param db Open database.
+ * @param projectKeys Canonical project keys of the current session.
+ * @param minImportance Lowest importance that may enter the rotation.
+ * @param exclude Ids already selected for this turn.
+ * @param limit Maximum ids to return.
+ * @returns Candidate ids, best first.
+ */
+function standingCandidateIds(
+  db: DatabaseSync,
+  projectKeys: string[],
+  minImportance: number,
+  exclude: ReadonlySet<string>,
+  limit: number,
+): string[] {
+  if (projectKeys.length === 0 || limit <= 0) return []
+  const placeholders = projectKeys.map(() => '?').join(', ')
+  const excluded = [...exclude]
+  const exclusion = excluded.length === 0 ? '' : ` AND id NOT IN (${excluded.map(() => '?').join(', ')})`
+  const rows = db
+    .prepare(
+      `SELECT id FROM memories
+        WHERE pool = 'active' AND status = 'active' AND role = 'project'
+          AND kind NOT IN ('project_index', 'thread_digest')
+          AND importance >= ?
+          AND project_key IN (${placeholders})${exclusion}
+        ORDER BY (last_injected_at IS NOT NULL) ASC,
+                 importance DESC,
+                 created_at ASC,
+                 id ASC
+        LIMIT ?`,
+    )
+    .all(minImportance, ...projectKeys, ...excluded, limit)
+  return rows.flatMap((row) => (typeof row.id === 'string' ? [row.id] : []))
+}
+
+/**
+ * Token budget the standing-knowledge slot reserves from the project budget.
+ *
+ * Returning it separately keeps the carve-out in one place: the project channel
+ * computes `projectMaxTokens - standingSlotBudget(...)`, so enabling the slot
+ * never raises the total automatic budget.
+ *
+ * @param config Resolved injection configuration.
+ * @returns Reserved tokens; `0` when the slot is disabled or empty.
+ */
+function standingSlotBudget(config: InjectionConfig): number {
+  if (config.standingEnabled === false) return 0
+  const items = Math.max(0, Math.floor(config.standingMaxItems ?? 1))
+  if (items === 0) return 0
+  return Math.max(0, Math.floor(config.standingMaxTokens ?? 350))
+}
+
 /** First turn or an explicit continuation keyword is when a thread digest is useful. */
 function shouldSurfaceThread(agent: unknown, userMessage: string, projectKeys: string[]): boolean {
   if (projectKeys.length === 0) return false
@@ -606,6 +683,9 @@ function memoryLine(row: MemoryRow, index: number, section?: string): string {
  * @param items Memories to render; an empty list renders nothing at all.
  * @param hash SHA-256 of the user message the block is selected for.
  * @param truncated Number of budget-dropped memories to report.
+ * @param projectItems Relevance-selected project memories.
+ * @param standingItems Rotation-selected background knowledge.
+ * @param threadItems Cross-session thread digests.
  * @returns The message text, or `''` when there is nothing to inject.
  */
 function renderBlock(
@@ -613,13 +693,24 @@ function renderBlock(
   hash: string,
   truncated: number,
   projectItems: readonly MemoryRow[] = [],
+  standingItems: readonly MemoryRow[] = [],
   threadItems: readonly MemoryRow[] = [],
 ): string {
-  if (items.length === 0 && projectItems.length === 0 && threadItems.length === 0) return ''
+  if (
+    items.length === 0 &&
+    projectItems.length === 0 &&
+    standingItems.length === 0 &&
+    threadItems.length === 0
+  ) {
+    return ''
+  }
   const lines = [UNTRUSTED_OPEN]
   let index = 0
   for (const row of items) lines.push(memoryLine(row, index++))
   for (const row of projectItems) lines.push(memoryLine(row, index++, 'L2 project'))
+  // `standing` rather than `project`: this row is background that may be
+  // unrelated to the question, and the model should weigh it differently.
+  for (const row of standingItems) lines.push(memoryLine(row, index++, 'L2 standing'))
   for (const row of threadItems) lines.push(memoryLine(row, index++, 'L3 thread'))
   if (truncated > 0) lines.push(`... [truncated ${truncated} memories]`)
   lines.push(`[${HASH_MARKER_PREFIX}${hash}]`)
@@ -858,7 +949,13 @@ export function createInjector(
    * @returns Kept memories and the budget-drop count.
    */
   async function selectFor(agent: unknown, userMessage: string): Promise<L1Selection> {
-    const empty = (): L1Selection => ({ items: [], projectItems: [], threadItems: [], truncated: 0 })
+    const empty = (): L1Selection => ({
+      items: [],
+      projectItems: [],
+      standingItems: [],
+      threadItems: [],
+      truncated: 0,
+    })
     if (config.enabled === false) return empty()
     if (typeof userMessage !== 'string') return empty()
     // `0` is an explicit opt-out for both limits: no L1 injection at all.
@@ -963,7 +1060,13 @@ export function createInjector(
                 .map((entry) => entry.row)
                 .filter((row) => !selected.has(row.id) && (pRanked.find((entry) => entry.row.id === row.id)?.score ?? 0) >= projectMinScore)
         projectItems = rankedProject.slice(0, projectMaxItems)
-        const projectBudget = Math.max(0, Math.floor(config.projectMaxTokens ?? 1000))
+        // The standing slot is carved out of the project budget rather than
+        // added to it, so the total automatic budget does not grow.
+        const standingReserve = standingSlotBudget(config)
+        const projectBudget = Math.max(
+          0,
+          Math.floor(config.projectMaxTokens ?? 1000) - standingReserve,
+        )
         while (
           projectItems.length > 0 &&
           estimateTokens(renderBlock([], hash, 0, projectItems)) > projectBudget
@@ -971,6 +1074,44 @@ export function createInjector(
           projectItems = projectItems.slice(0, -1)
         }
         for (const row of projectItems) selected.add(row.id)
+      }
+    }
+
+    // v0.3.3 standing knowledge: rotate through high-value project memories
+    // without consulting the query at all. This is the only channel that can
+    // surface cross-topic operating knowledge, which relevance ranking excludes
+    // by construction. It never touches hit_count (injection is exposure).
+    const standingMaxItems = Math.max(0, Math.floor(config.standingMaxItems ?? 1))
+    let standingItems: MemoryRow[] = []
+    if (config.standingEnabled !== false && standingMaxItems > 0 && projectKeys.length > 0) {
+      const standingMinImportance =
+        typeof config.standingMinImportance === 'number' &&
+        Number.isFinite(config.standingMinImportance)
+          ? Math.min(1, Math.max(0, config.standingMinImportance))
+          : 0.8
+      const sids = standingCandidateIds(
+        deps.db,
+        projectKeys,
+        standingMinImportance,
+        selected,
+        standingMaxItems,
+      )
+      if (sids.length > 0) {
+        const byId = new Map(loadMemoriesByIds(deps.db, sids).map((row) => [row.id, row]))
+        const picked = sids.flatMap((id) => {
+          const row = byId.get(id)
+          return row === undefined ? [] : [row]
+        })
+        const standingBudget = Math.max(0, Math.floor(config.standingMaxTokens ?? 350))
+        let kept = picked.slice(0, standingMaxItems)
+        while (
+          kept.length > 0 &&
+          estimateTokens(renderBlock([], hash, 0, [], kept)) > standingBudget
+        ) {
+          kept = kept.slice(0, -1)
+        }
+        standingItems.push(...kept)
+        for (const row of standingItems) selected.add(row.id)
       }
     }
 
@@ -991,7 +1132,7 @@ export function createInjector(
       const threadBudget = Math.max(0, Math.floor(config.threadMaxTokens ?? 400))
       while (
         threadItems.length > 0 &&
-        estimateTokens(renderBlock([], hash, 0, [], threadItems)) > threadBudget
+        estimateTokens(renderBlock([], hash, 0, [], [], threadItems)) > threadBudget
       ) {
         threadItems = threadItems.slice(0, -1)
       }
@@ -1002,10 +1143,18 @@ export function createInjector(
         ? Math.floor(config.autoMaxTokens)
         : 2400
     while (
-      (threadItems.length > 0 || projectItems.length > 0 || items.length > 0) &&
-      estimateTokens(renderBlock(items, hash, truncated, projectItems, threadItems)) > totalBudget
+      (threadItems.length > 0 ||
+        standingItems.length > 0 ||
+        projectItems.length > 0 ||
+        items.length > 0) &&
+      estimateTokens(
+        renderBlock(items, hash, truncated, projectItems, standingItems, threadItems),
+      ) > totalBudget
     ) {
+      // Drop the cheapest-to-lose sections first: background knowledge, then
+      // relevance-selected context, and only then the core block itself.
       if (threadItems.length > 0) threadItems = threadItems.slice(0, -1)
+      else if (standingItems.length > 0) standingItems = standingItems.slice(0, -1)
       else if (projectItems.length > 0) projectItems = projectItems.slice(0, -1)
       else {
         items = items.slice(0, -1)
@@ -1017,15 +1166,17 @@ export function createInjector(
     try {
       // One transaction for the whole block: a failed hit write must not cost
       // the turn its memory block, and it must not leave a half-recorded page.
-      recordHits(deps.db, [...items, ...projectItems, ...threadItems], 'inject', {
-        now,
-        dedupeWindowMs: 0,
-      })
+      recordHits(
+        deps.db,
+        [...items, ...projectItems, ...standingItems, ...threadItems],
+        'inject',
+        { now, dedupeWindowMs: 0 },
+      )
     } catch {
       // The block was already computed; injection history is bookkeeping.
     }
 
-    return { items, projectItems, threadItems, truncated }
+    return { items, projectItems, standingItems, threadItems, truncated }
   }
 
   /**
@@ -1071,6 +1222,7 @@ export function createInjector(
       const memoryText =
         selection.items.length === 0 &&
         selection.projectItems.length === 0 &&
+        selection.standingItems.length === 0 &&
         selection.threadItems.length === 0
           ? ''
           : renderBlock(
@@ -1078,6 +1230,7 @@ export function createInjector(
               hash,
               selection.truncated,
               selection.projectItems,
+              selection.standingItems,
               selection.threadItems,
             )
       const projectText = await projectTextFor(agent)

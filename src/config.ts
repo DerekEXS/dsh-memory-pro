@@ -58,6 +58,19 @@ export const Config = z.object({
       /** Hours since the thread's last activity before it is surfaced again. */
       threadIdleHours: z.natural().default(12),
       /**
+       * v0.3.3 standing knowledge slot: project memories surfaced on a rotation
+       * that ignores query relevance, so cross-topic operating knowledge does
+       * not stay invisible just because it never matched a question. `0` items
+       * disables the slot.
+       */
+      standingEnabled: z.boolean().default(true),
+      /** Standing knowledge rows per turn. */
+      standingMaxItems: z.natural().default(1),
+      /** Token budget of the standing slot, carved out of projectMaxTokens. */
+      standingMaxTokens: z.natural().default(350),
+      /** Minimum importance a memory needs to enter the standing rotation. */
+      standingMinImportance: z.percent().default(0.8),
+      /**
        * Maximum number of automatically promoted (not pinned) L1 memories in
        * one block. Pinned memories are always injected; this cap keeps a
        * promoted set from crowding out identity/user-pinned entries.

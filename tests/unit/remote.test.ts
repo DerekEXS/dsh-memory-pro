@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Remote service (Task 16): the `memory` wire namespace that the settings page
  * and the memory browser call.
  *
@@ -259,7 +259,7 @@ test('getSettings returns a public summary without any secret material', async (
   process.env.BAILIAN = 'sk-test-secret-do-not-leak'
   try {
     const settings = await fixture.remote.getSettings()
-    assert.equal(settings.version, '0.3.2')
+    assert.equal(settings.version, '0.3.3')
     assert.equal(settings.paths.dataDir, resolveDataDir(fixture.dir))
     assert.equal(settings.injection.enabled, true)
     assert.equal(typeof settings.retrieval.topK, 'number')

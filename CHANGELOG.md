@@ -1,10 +1,31 @@
-# Changelog
+﻿# Changelog
 
 All notable changes to `dsh-memory-pro` are documented in this file.
 
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.3.3 — 2026-11-23
+
+### Added
+
+- **Standing knowledge slot.** A second project channel that ignores query relevance and rotates
+  through the eligible pool, so cross-topic operating knowledge is not permanently invisible. Before
+  this release 221 of 415 `role='project'` memories had never been injected once: a "how to publish"
+  memory scores below any relevance threshold unless you happen to ask about publishing. The slot
+  takes one row per turn (350 tokens, carved out of the project budget — the automatic total does not
+  grow) and orders candidates by never-injected first, then importance, then age. Rows render under
+  `[L2 standing]` rather than `[L2 project]`, because the model should weigh background differently
+  from context that matched the question.
+- Four configuration keys: `injection.standingEnabled` (default on), `standingMaxItems` (1),
+  `standingMaxTokens` (350), `standingMinImportance` (0.8).
+
+### Notes
+
+- The slot needs no embedder: it does no similarity ranking, so it also works in a degraded
+  embedding environment.
+- Injection remains exposure, not use: standing rows only advance `last_injected_at`, never
+  `hit_count` or `last_used_at`.
 ## 0.3.2 — 2026-11-19
 
 ### Changed
