@@ -1197,3 +1197,39 @@ test('standingMaxItems zero disables the slot and its budget reserve', async () 
     db.close()
   }
 })
+
+test('the standing rotation keeps advancing after every candidate has been injected once', async () => {
+  const db = makeDb()
+  try {
+    // All three rows already have a last_injected_at, which is the state a
+    // boolean "is it null" ordering collapses on: it would repeat the single
+    // highest-importance row forever instead of rotating.
+    const ids = [0.99, 0.95, 0.9].map((importance, index) =>
+      saveMemory(db, {
+        scope: 'project',
+        kind: 'fact',
+        projectKey: 'e:/repo',
+        l0: `procedure ${index}`,
+        l1: 'detail',
+        importance,
+      }),
+    )
+    db.prepare('UPDATE memories SET last_injected_at = ? WHERE id = ?').run(100, ids[0])
+    db.prepare('UPDATE memories SET last_injected_at = ? WHERE id = ?').run(200, ids[1])
+    db.prepare('UPDATE memories SET last_injected_at = ? WHERE id = ?').run(300, ids[2])
+
+    const injector = createInjector({ db }, injectionConfig({ projectMaxItems: 0 }))
+    const agent = makeAgent({ cwd: 'E:/repo' })
+    const seen: string[] = []
+    for (let turn = 0; turn < 3; turn += 1) {
+      const sel = await injector.selectFor(agent, `turn ${turn}`)
+      assert.equal(sel.standingItems.length, 1)
+      seen.push(sel.standingItems[0]!.id)
+    }
+
+    assert.equal(new Set(seen).size, 3, 'the least-recently-injected row goes next each turn')
+    assert.deepEqual(seen, [ids[0], ids[1], ids[2]], 'smallest (oldest) last_injected_at goes first')
+  } finally {
+    db.close()
+  }
+})

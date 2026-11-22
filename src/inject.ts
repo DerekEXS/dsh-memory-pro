@@ -433,11 +433,13 @@ function roleCandidateIds(
  * rotates through the eligible pool, so every qualifying memory eventually
  * reaches the model.
  *
- * Order is deliberate:
+ * Order is deliberate and must be a *scalar*, not a boolean:
  *
- * 1. never-injected rows first — coverage is the point of the channel;
- * 2. then the most important;
- * 3. then the oldest, because an old memory has had fewer chances to be seen.
+ *   1. `COALESCE(last_injected_at, 0)` ascending — never-injected rows (0) come
+ *      first, then the longest-unseen. A boolean "is it null" test would collapse
+ *      to `importance DESC` as soon as every row had been injected once, and the
+ *      slot would then repeat the single highest-importance memory forever.
+ *   2. importance, then age, so ties are deterministic.
  *
  * Index rows and thread digests are excluded (their `pinned`/role meaning is
  * different), as is anything already selected for this turn.
@@ -467,7 +469,7 @@ function standingCandidateIds(
           AND kind NOT IN ('project_index', 'thread_digest')
           AND importance >= ?
           AND project_key IN (${placeholders})${exclusion}
-        ORDER BY (last_injected_at IS NOT NULL) ASC,
+        ORDER BY COALESCE(last_injected_at, 0) ASC,
                  importance DESC,
                  created_at ASC,
                  id ASC
