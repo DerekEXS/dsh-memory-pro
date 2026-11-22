@@ -20,6 +20,14 @@ The project follows [Semantic Versioning](https://semver.org/) and
 - Four configuration keys: `injection.standingEnabled` (default on), `standingMaxItems` (1),
   `standingMaxTokens` (350), `standingMinImportance` (0.8).
 
+### Fixed
+
+- The rotation ordered on `last_injected_at IS NOT NULL`, a boolean. Once every eligible memory had
+  been injected once, the ordering collapsed to `importance DESC` and the slot would have repeated the
+  single highest-importance memory forever. It now orders on `COALESCE(last_injected_at, 0)`, so the
+  least-recently-shown row goes next. Caught by an independent review on another machine before
+  release, and pinned by a regression test that seeds three rows all already injected.
+
 ### Notes
 
 - The slot needs no embedder: it does no similarity ranking, so it also works in a degraded
