@@ -1,10 +1,10 @@
-import type { DatabaseSync } from 'node:sqlite'
+﻿import type { DatabaseSync } from 'node:sqlite'
 import { normalizeProjectKey } from '../util/project-key.ts'
 import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 9
+export const SCHEMA_VERSION = 10
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -418,6 +418,146 @@ function upgradeProjectIndexRoleV8(db: DatabaseSync): void {
  * for the mirror reason: their role is `thread`, the lifecycle pass skips them,
  * so a digest promoted here would sit in core with no automatic way out.
  */
+/** Drops the invariant guards; used by migrations and by `migrate` itself. */
+const SQL_DROP_INVARIANT_GUARDS = `
+  DROP TRIGGER IF EXISTS memories_lifecycle_guard_insert;
+  DROP TRIGGER IF EXISTS memories_lifecycle_guard_update;
+  DROP TRIGGER IF EXISTS memories_scope_guard_insert;
+  DROP TRIGGER IF EXISTS memories_scope_guard_update;
+`
+
+/**
+ * Creates the invariant guards.
+ *
+ * I1: an active row lives in exactly one pool, and `pool` and `tier` must agree —
+ * two columns, one fact. Writing them separately produced rows in (cold,2) and
+ * (active,3), which no search predicate matches.
+ *
+ * I2: `scope='project'` requires a project key and every other scope forbids one.
+ */
+const SQL_CREATE_INVARIANT_GUARDS = `
+  CREATE TRIGGER IF NOT EXISTS memories_lifecycle_guard_insert
+  AFTER INSERT ON memories
+  WHEN NEW.status = 'active'
+   AND NOT ((NEW.pool = 'active' AND NEW.tier IN (1, 2))
+         OR (NEW.pool = 'cold' AND NEW.tier = 3))
+  BEGIN
+    SELECT RAISE(ABORT, 'lifecycle invariant: active rows must be (active,1|2) or (cold,3)');
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS memories_lifecycle_guard_update
+  AFTER UPDATE OF pool, tier, status ON memories
+  WHEN NEW.status = 'active'
+   AND NOT ((NEW.pool = 'active' AND NEW.tier IN (1, 2))
+         OR (NEW.pool = 'cold' AND NEW.tier = 3))
+  BEGIN
+    SELECT RAISE(ABORT, 'lifecycle invariant: active rows must be (active,1|2) or (cold,3)');
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS memories_scope_guard_insert
+  AFTER INSERT ON memories
+  WHEN NEW.scope = 'project' AND (NEW.project_key IS NULL OR NEW.project_key = '')
+  BEGIN
+    SELECT RAISE(ABORT, 'scope invariant: project scope requires a project key, other scopes forbid it');
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS memories_scope_guard_update
+  AFTER UPDATE OF scope, project_key ON memories
+  WHEN NEW.scope = 'project' AND (NEW.project_key IS NULL OR NEW.project_key = '')
+  BEGIN
+    SELECT RAISE(ABORT, 'scope invariant: project scope requires a project key, other scopes forbid it');
+  END;
+`
+
+/**
+ * v10: make the lifecycle invariants structural, and separate file pointers from
+ * knowledge in the full-text index.
+ *
+ * Two rows sets were unreachable through every tool because `pool` and `tier` were
+ * written one at a time: `(cold, 2)` from revive and `(active, 3)` from the cold
+ * pass. Every search predicate requires the pair in agreement, so those rows fell
+ * into a state neither pool could return. The repair below normalises them, and the
+ * triggers make the state impossible to re-create from any code path.
+ *
+ * `visibility` becomes the column that decides retrieval. `scope` records only the
+ * environment a memory was learned in (its origin) and stops acting as visibility —
+ * conflating the two is what pinned many rows of build-host knowledge to a single
+ * repository.
+ *
+ * The full-text index stops indexing `project_index` rows. They are file pointers
+ * whose `l2` holds a copy of the source text; they are a large share of the
+ * the indexed characters, which is why an unrelated query still matched many rows.
+ * Their archive copies are the only remaining copy of files already deleted from
+ * disk, so nothing here removes them.
+ *
+ * @param db Open database.
+ */
+function upgradeInvariantsV10(db: DatabaseSync): void {
+  const columns = new Set(tableColumns(db, 'memories'))
+  if (!columns.has('visibility')) {
+    db.exec("ALTER TABLE memories ADD COLUMN visibility TEXT NOT NULL DEFAULT 'project'")
+  }
+  db.exec(`
+    UPDATE memories SET visibility = CASE scope
+      WHEN 'global' THEN 'global'
+      WHEN 'user' THEN 'shared'
+      ELSE 'project'
+    END
+    WHERE visibility = 'project';
+  `)
+
+  // Repair both exclusive dead states before the guards exist.
+  db.exec(`UPDATE memories SET tier = 3
+              WHERE status = 'active' AND pool = 'cold' AND tier <> 3;`)
+  db.exec(`UPDATE memories SET pool = 'cold',
+                              cold_since = COALESCE(cold_since, updated_at)
+            WHERE status = 'active' AND pool = 'active' AND tier = 3;`)
+
+  // The guards are (re)created once by migrate, after every step has run, so a
+  // migration never has to reason about whether its own guards exist yet.
+  db.exec(SQL_DROP_INVARIANT_GUARDS)
+
+  // File pointers leave the full-text index. Whole-table `rebuild` cannot be used
+  // because it would re-read every row from the content table, pointers included.
+  db.exec(`
+    DROP TRIGGER IF EXISTS memories_ai;
+    DROP TRIGGER IF EXISTS memories_ad;
+    DROP TRIGGER IF EXISTS memories_au;
+
+    CREATE TRIGGER memories_ai AFTER INSERT ON memories
+    WHEN NEW.kind <> 'project_index' BEGIN
+      INSERT INTO memories_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+    END;
+
+    CREATE TRIGGER memories_ad AFTER DELETE ON memories
+    WHEN old.kind <> 'project_index' BEGIN
+      INSERT INTO memories_fts(memories_fts, rowid, search_text)
+        VALUES ('delete', old.rowid, old.search_text);
+    END;
+
+    CREATE TRIGGER memories_au AFTER UPDATE OF search_text ON memories
+    WHEN NEW.kind <> 'project_index' BEGIN
+      INSERT INTO memories_fts(memories_fts, rowid, search_text)
+        VALUES ('delete', old.rowid, old.search_text);
+      INSERT INTO memories_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+    END;
+  `)
+  db.exec("INSERT INTO memories_fts(memories_fts) VALUES('delete-all');")
+  db.exec(`
+    INSERT INTO memories_fts(rowid, search_text)
+    SELECT rowid, search_text FROM memories WHERE kind <> 'project_index';
+  `)
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS relevance_calibration (
+      embedding_signature TEXT PRIMARY KEY,
+      cosine_floor REAL NOT NULL,
+      sample_size INTEGER NOT NULL,
+      calibrated_at INTEGER NOT NULL
+    );
+  `)
+}
+
 function upgradeCoreSemanticsV9(db: DatabaseSync): void {
   const columns = new Set(tableColumns(db, 'memories'))
   for (const [name, sql] of [
@@ -448,6 +588,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   7: upgradePoolsAndRolesV7,
   8: upgradeProjectIndexRoleV8,
   9: upgradeCoreSemanticsV9,
+  10: upgradeInvariantsV10,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {
@@ -482,6 +623,13 @@ export function migrate(db: DatabaseSync, to: number = SCHEMA_VERSION): void {
       throw new Error(`database schema version ${current} is newer than supported version ${to}`)
     }
     if (current < to) {
+      // The guard triggers are dropped only while a migration actually runs, and
+      // rebuilt afterwards. A migration legitimately passes through states the guards
+      // forbid — a v4 rewrite renames a project key before every row agrees — and
+      // re-running an older step on an already-current database would otherwise
+      // deadlock against the guards it installed itself. The guards constrain the
+      // application, not the schema surgery that establishes them.
+      db.exec(SQL_DROP_INVARIANT_GUARDS)
       for (let version = current + 1; version <= to; version += 1) {
         const step = MIGRATIONS[version]
         if (step === undefined) throw new Error(`missing migration for schema version ${version}`)
@@ -492,6 +640,7 @@ export function migrate(db: DatabaseSync, to: number = SCHEMA_VERSION): void {
         `INSERT INTO meta (key, value) VALUES ('schema_version', ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       ).run(String(to))
+      if (to >= 10) db.exec(SQL_CREATE_INVARIANT_GUARDS)
     }
     db.exec('COMMIT')
   } catch (error) {

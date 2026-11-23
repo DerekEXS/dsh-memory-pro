@@ -1,4 +1,4 @@
-import { after, test } from 'node:test'
+﻿import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -44,7 +44,7 @@ function seed(
   },
 ): string {
   const id = saveMemory(db, {
-    scope: (input.scope ?? 'user') as 'user',
+    scope: (input.scope ?? (input.projectKey === undefined ? 'user' : 'project')) as 'user',
     kind: 'fact',
     l0: `row ${Math.random()}`,
     l1: 'd',

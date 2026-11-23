@@ -259,7 +259,7 @@ test('getSettings returns a public summary without any secret material', async (
   process.env.BAILIAN = 'sk-test-secret-do-not-leak'
   try {
     const settings = await fixture.remote.getSettings()
-    assert.equal(settings.version, '0.3.6')
+    assert.equal(settings.version, '0.4.0')
     assert.equal(settings.paths.dataDir, resolveDataDir(fixture.dir))
     assert.equal(settings.injection.enabled, true)
     assert.equal(typeof settings.retrieval.topK, 'number')
@@ -1904,7 +1904,7 @@ test('restore unarchives a project memory without pinning it', async () => {
     const ids = seed(fixture)
     // Project rows are the main session's own memories and the pin path refuses
     // them; restore is what brings an archived one back.
-    fixture.db.prepare('UPDATE memories SET tier = 3 WHERE id = ?').run(ids.projectId)
+    fixture.db.prepare("UPDATE memories SET tier = 3, pool = 'cold', cold_since = COALESCE(cold_since, 0) WHERE id = ?").run(ids.projectId)
     assert.equal(archiveMemory(fixture.db, ids.projectId, 1200), true)
 
     assert.deepEqual(await fixture.remote.restore({ id: ids.projectId }), {
@@ -1916,7 +1916,10 @@ test('restore unarchives a project memory without pinning it', async () => {
     assert.equal(row.role, 'project')
     assert.equal(row.pinned, false, 'restore 不是 pin')
     assert.equal(row.pinMode, null)
-    assert.equal(row.tier, 3, 'restore 保持 manual tier')
+    // v0.4.0: keeping tier 3 on an active row produced (active, 3), which no search
+    // predicate matches — the row came back from restore and was still unreachable.
+    // An L1/L2 tier is preserved; only the cold tier moves.
+    assert.equal(row.tier, 2, 'restore moves the cold tier back into the active pool')
     const audit = fixture.db
       .prepare("SELECT action, detail FROM audit_log WHERE memory_id = ?")
       .get(ids.projectId) as { action: string; detail: string }
@@ -1953,7 +1956,7 @@ test('an archived memory is listable and restorable through pin', async () => {
   const fixture = makeFixture()
   try {
     const ids = seed(fixture)
-    fixture.db.prepare('UPDATE memories SET tier = 3 WHERE id = ?').run(ids.archivedId)
+    fixture.db.prepare("UPDATE memories SET tier = 3, pool = 'cold', cold_since = COALESCE(cold_since, 0) WHERE id = ?").run(ids.archivedId)
     const archived = await fixture.remote.listMemories({ status: 'archived', limit: 50 })
     assert.ok(archived.items.some((item) => item.id === ids.archivedId))
 

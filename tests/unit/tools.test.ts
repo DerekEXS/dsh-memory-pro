@@ -1062,7 +1062,7 @@ test('persisted settings overrides are applied on the next plugin load', async (
         l1: `injectable detail ${index}`,
       })
     }
-    seedDb.prepare("UPDATE memories SET tier = 1, role = 'core' WHERE kind = 'decision'").run()
+    seedDb.prepare("UPDATE memories SET tier = 1, pool = 'active', cold_since = NULL, role = 'core' WHERE kind = 'decision'").run()
   } finally {
     seedDb.close()
   }

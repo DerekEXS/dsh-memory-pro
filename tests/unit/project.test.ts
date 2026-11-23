@@ -1,4 +1,4 @@
-import { after, test } from 'node:test'
+﻿import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -343,16 +343,16 @@ test('syncProjectIndex inserts one searchable project_index row per file', async
     assert.ok(app.l1.includes('startServer'), 'the summary lists exported symbols')
     assert.ok(app.l1.length <= 800)
 
+    // v0.4.0: file pointers are kept out of the full-text index. They were 60% of
+    // the table and indexed text characters, so an unrelated query matched
+    // them first. Reading them is `read`/`glob`/`grep` work, not recall work.
     const hits = searchFts(db, 'unique-install-token', {
       kind: 'project_index',
       scopes: ['project'],
       tiers: [2],
     })
-    assert.deepEqual(
-      hits.map((hit) => hit.id),
-      [readme.id],
-      'an inserted project index row is searchable through FTS',
-    )
+    assert.deepEqual(hits, [], 'a project index row is not in the full-text index')
+    assert.equal(readme.l2?.includes('unique-install-token'), true, 'its body is still stored')
   } finally {
     db.close()
   }
@@ -396,10 +396,12 @@ test('syncProjectIndex updates a changed file in place and keeps tier statistics
     assert.equal(untouched.l0, 'b.md — Second')
     assert.equal(untouched.updated_at, stableUpdatedAt, 'an unchanged file is not rewritten')
 
+    // Pointers are outside the index (v0.4.0), so neither the old nor the new text
+    // matches there; the refresh is verified on the stored body instead.
     const oldHits = searchFts(db, 'oldtoken', { kind: 'project_index' })
-    assert.deepEqual(oldHits, [], 'the old text stops matching through FTS')
-    const newHits = searchFts(db, 'newtoken', { kind: 'project_index' })
-    assert.deepEqual(newHits.map((hit) => hit.id), [changed.id])
+    assert.deepEqual(oldHits, [], 'pointers never enter the full-text index')
+    const refreshed = db.prepare('SELECT l2 FROM memories WHERE id = ?').get(changed.id) as { l2: string | null }
+    assert.equal(refreshed.l2?.includes('new'), true, 'the refreshed body is stored')
   } finally {
     db.close()
   }
@@ -667,7 +669,7 @@ test('project index rows redact credentials before storage and search', async ()
   }
 })
 
-test('project index FTS covers the body text, not only the title and headings', async () => {
+test('project index rows keep their body but never enter the full-text index', async () => {
   const root = makeProject({
     'notes.md': '# Notes\n\n## Overview\n\nThe body mentions zzquniquebodytoken once.\n',
   })
@@ -676,19 +678,28 @@ test('project index FTS covers the body text, not only the title and headings', 
     const { projectKey } = await sync(db, root)
     const row = projectRows(db, projectKey)[0]
 
+    // v0.4.0 deliberately keeps pointers out of the index: they were 60% of the
+    // rows and indexed text text, so unrelated queries matched them first.
     assert.deepEqual(
-      searchFts(db, 'zzquniquebodytoken', { kind: 'project_index' }).map((hit) => hit.id),
-      [row.id],
-      'a word that appears only in the body is searchable',
+      searchFts(db, 'zzquniquebodytoken', { kind: 'project_index' }),
+      [],
+      'a pointer is not searchable even when the word is only in its body',
+    )
+    const stored = db.prepare('SELECT l2 FROM memories WHERE id = ?').get(row.id) as {
+      l2: string | null
+    }
+    assert.equal(
+      stored.l2?.includes('zzquniquebodytoken'),
+      true,
+      'the body is still stored, because these rows are the only copy of deleted files',
     )
 
     writeFileSync(join(root, 'notes.md'), '# Notes\n\n## Overview\n\nThe body changed.\n')
     await sync(db, root, NOW + 1000)
-    assert.deepEqual(
-      searchFts(db, 'zzquniquebodytoken', { kind: 'project_index' }),
-      [],
-      'an update replaces the indexed body',
-    )
+    const refreshed = db.prepare('SELECT l2 FROM memories WHERE id = ?').get(row.id) as {
+      l2: string | null
+    }
+    assert.equal(refreshed.l2?.includes('zzquniquebodytoken'), false, 'an update replaces the body')
   } finally {
     db.close()
   }
@@ -789,7 +800,7 @@ test('the v4 migration makes a legacy raw-cwd project row visible to the injecto
       l0: 'Legacy project decision',
       l1: 'The project key predates the shared normalizer.',
     })
-    db.prepare('UPDATE memories SET tier = 1 WHERE id = ?').run(legacyId)
+    db.prepare("UPDATE memories SET tier = 1, pool = 'active', cold_since = NULL WHERE id = ?").run(legacyId)
     db.prepare("UPDATE meta SET value = '3' WHERE key = 'schema_version'").run()
 
     migrate(db)

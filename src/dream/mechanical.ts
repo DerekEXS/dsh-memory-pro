@@ -31,7 +31,7 @@
  */
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { runRoleLifecycle } from './lifecycle.ts'
-import { applyTierChanges, evaluateTiers, type TierConfig } from '../tiers.ts'
+import { applyTierChanges, evaluateTiers, lifecycleStateSet, type TierConfig } from '../tiers.ts'
 import { recordAudit } from '../store/audit.ts'
 import { nowMs } from '../util/time.ts'
 import {
@@ -343,11 +343,13 @@ export async function runMechanical(db: DatabaseSync, cfg: MechanicalConfig): Pr
       )
       .all(coldCutoff) as Array<{ id?: unknown }>
     const archive = db.prepare(
-      `UPDATE memories SET pool = 'cold', cold_since = ? WHERE id = ? AND pool = 'active'`,
+      // The pair moves together: writing only `pool` left rows in (cold, tier2),
+      // which neither search pool matches.
+      `UPDATE memories SET ${lifecycleStateSet('l3', now).sql} WHERE id = ? AND pool = 'active'`,
     )
     for (const row of stale) {
       if (typeof row.id !== 'string') continue
-      const changed = archive.run(now, row.id)
+      const changed = archive.run(...lifecycleStateSet('l3', now).params, row.id)
       if (Number(changed.changes) === 0) continue
       recordAudit(db, {
         actor: 'tiers',

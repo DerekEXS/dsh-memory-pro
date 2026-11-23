@@ -1,4 +1,4 @@
-import { after, test } from 'node:test'
+﻿import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -63,10 +63,15 @@ function place(
 ): void {
   db.prepare(
     `UPDATE memories
-        SET tier = ?, pinned = ?, updated_at = COALESCE(?, updated_at),
+        SET tier = ?,
+            pool = CASE WHEN ? = 3 THEN 'cold' ELSE 'active' END,
+            cold_since = CASE WHEN ? = 3 THEN COALESCE(cold_since, 0) ELSE NULL END,
+            pinned = ?, updated_at = COALESCE(?, updated_at),
             last_hit_at = ?
       WHERE id = ?`,
   ).run(
+    fields.tier,
+    fields.tier,
     fields.tier,
     fields.pinned ?? 0,
     fields.updatedAt ?? null,
@@ -536,7 +541,7 @@ test('pinning makes a cold memory injectable and unpinning restores its role', (
   const db = openDb(makeTempDir())
   try {
     const cold = saveMemory(db, { scope: 'user', kind: 'fact', l0: 'Cold fact', l1: 'd' })
-    db.prepare("UPDATE memories SET pool='cold', cold_since=1, role='broad' WHERE id=?").run(cold)
+    db.prepare("UPDATE memories SET tier=3, pool='cold', cold_since=1, role='broad' WHERE id=?").run(cold)
 
     assert.equal(pinMemory(db, cold, 1_700_000_000_000, { mode: 'decaying' }), true)
     const pinned = getMemory(db, cold)!
@@ -643,7 +648,9 @@ test('restoreMemory unarchives a project row without pinning it', () => {
     assert.equal(row.pool, 'active')
     assert.equal(row.coldSince, null)
     assert.equal(row.role, 'project', '项目行的角色按 project_key 恢复')
-    assert.equal(row.tier, 3, 'restore 不改 keep 的 tier')
+    // v0.4.0: a restored row must leave the cold tier, or it lands in (active,3), which
+    // no search predicate matches. Keeping an L1 tier is still honoured.
+    assert.equal(row.tier, 2, 'restore moves a cold tier back to 2')
     assert.equal(row.pinned, false, 'restore 不是 pin')
     assert.equal(row.pinMode, null)
     assert.equal(row.coreUntil, null)
@@ -696,4 +703,58 @@ test('restoreMemory gives a keyless row the broad role and refuses machine rows'
     db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(index)
     assert.equal(restoreMemory(db, index, NOW), false, '索引行由扫描器管理')
   })
+})
+
+test('the database refuses a lifecycle state that no search predicate can match', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, { scope: 'user', kind: 'fact', l0: 'Guarded row', l1: 'd' })
+    // (cold, 2) and (active, 3) are the two states revive and the cold pass produced
+    // when each wrote only half the pair. Both are unreachable by every query, so the
+    // database itself now refuses them.
+    assert.throws(
+      () => db.prepare("UPDATE memories SET pool = 'cold', tier = 2 WHERE id = ?").run(id),
+      /lifecycle invariant/,
+    )
+    assert.throws(
+      () => db.prepare("UPDATE memories SET pool = 'active', tier = 3 WHERE id = ?").run(id),
+      /lifecycle invariant/,
+    )
+    // Archived rows carry no pool/tier meaning, so they are exempt.
+    db.prepare("UPDATE memories SET status = 'archived', pool = 'active', tier = 3 WHERE id = ?").run(id)
+    assert.equal(getMemory(db, id)!.status, 'archived')
+  } finally {
+    db.close()
+  }
+})
+
+test('a revived memory is reachable by search again, not merely retiered', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, { scope: 'user', kind: 'fact', l0: 'Zurvival probe', l1: 'd' })
+    // Put it into the cold pool the way the dream pass does: both columns together.
+    db.prepare(
+      "UPDATE memories SET tier = 3, pool = 'cold', cold_since = 1 WHERE id = ?",
+    ).run(id)
+
+    const revived = applyRevivals(db, [id], NOW)
+    assert.equal(revived.length, 1)
+
+    const row = getMemory(db, id)!
+    assert.equal(row.tier, 2)
+    assert.equal(row.pool, 'active', 'revive must move the row back into the active pool')
+    assert.equal(row.coldSince, null)
+    // The point of the fix: the row is findable again. The old code left it cold, so
+    // it matched neither the active nor the cold predicate and vanished for good.
+    const hits = db
+      .prepare("SELECT id FROM memories WHERE pool = 'active' AND tier = 2 AND id = ?")
+      .all(id)
+    assert.deepEqual(
+      hits.map((hit) => hit.id),
+      [id],
+      'the revived row matches the active predicate',
+    )
+  } finally {
+    db.close()
+  }
 })

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Pin lifecycle at the integration layer (v0.3.1 closeout).
  *
  * `tests/unit/tiers.test.ts` covers the store functions and
@@ -333,10 +333,11 @@ test('memory_unpin on an unpinned broad row is a no-op that keeps the role', asy
   const fixture = makeFixture()
   try {
     const id = await save(fixture, {
+      // No project key needed here: the case is about role preservation on an
+      // unpinned row, and a project key would make the default role `project`.
       scope: 'global',
       kind: 'event',
       l0: 'never pinned row',
-      projectKey: 'E:/repo',
     })
     assert.equal(rowOf(fixture.db, id).role, 'broad')
 

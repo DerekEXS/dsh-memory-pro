@@ -130,6 +130,45 @@ function lastActivityOf(lastHitAt: SQLOutputValue, updatedAt: SQLOutputValue): n
 }
 
 /**
+ * The `SET` fragment that writes the pool/tier pair together.
+ *
+ * `pool` and `tier` are two columns describing one thing — where a memory lives —
+ * and every previous writer changed only one of them. That produced two exclusive
+ * dead states, observed in stored data: `pool='cold', tier=2` (from revive
+ * writing only the tier) and `pool='active', tier=3` (22 rows, from the cold pass
+ * writing only the pool). Both search predicates require the pair in agreement, so
+ * those rows were unreachable through any tool.
+ *
+ * Returning the fragment rather than performing the write keeps each caller's
+ * guards (`status`, `pinned`) intact while forcing the pair to move as one.
+ *
+ * @param state Target life state.
+ * @param now Event time, used only for `cold_since` on the cold state.
+ * @returns SQL fragment and its parameters, in placeholder order.
+ */
+/**
+ * Map a stored tier number to its life state.
+ *
+ * @param tier Stored tier, normally 1, 2 or 3.
+ * @returns The matching state; anything unrecognised is treated as `l2`.
+ */
+function stateOfTier(tier: number): 'l1' | 'l2' | 'l3' {
+  return tier === 1 ? 'l1' : tier === 3 ? 'l3' : 'l2'
+}
+export function lifecycleStateSet(
+  state: 'l1' | 'l2' | 'l3',
+  now: number,
+): { sql: string; params: (string | number | null)[] } {
+  if (state === 'l1') {
+    return { sql: "tier = 1, pool = 'active', cold_since = NULL", params: [] }
+  }
+  if (state === 'l2') {
+    return { sql: "tier = 2, pool = 'active', cold_since = NULL", params: [] }
+  }
+  return { sql: "tier = 3, pool = 'cold', cold_since = ?", params: [now] }
+}
+
+/**
  * Evaluate every active, unpinned memory against the tier thresholds.
  *
  * Hit windows are read in two grouped queries instead of one query per memory,
@@ -274,13 +313,14 @@ export function applyTierChanges(db: DatabaseSync, changes: readonly TierChange[
       continue
     }
 
+    const set = lifecycleStateSet(stateOfTier(change.to), now)
     const result = db
       .prepare(
         `UPDATE memories
-            SET tier = ?
+            SET ${set.sql}
           WHERE id = ? AND status = 'active' AND pinned = 0`,
       )
-      .run(change.to, change.id)
+      .run(...set.params, change.id)
     if (Number(result.changes) === 0) continue
     recordAudit(db, {
       actor: AUDIT_ACTOR_TIERS,
@@ -324,7 +364,7 @@ export function applyRevivals(db: DatabaseSync, ids: readonly string[], now: num
       const result = db
         .prepare(
           `UPDATE memories
-              SET tier = 2
+              SET ${lifecycleStateSet('l2', now).sql}
             WHERE id = ? AND tier = 3 AND status = 'active' AND pinned = 0`,
         )
         .run(id)
@@ -573,8 +613,13 @@ export function restoreMemory(db: DatabaseSync, id: string, now: number): boolea
   const nextRole = String(existing.project_key ?? '') !== '' ? 'project' : 'broad'
   const result = db
     .prepare(
+      // A restored row must land back in the active pool, so a cold tier becomes 2.
+      // A row that was already tier 1 keeps it: demoting L1 on restore would silently
+      // drop a promotion the user never asked to lose.
       `UPDATE memories
-          SET status = 'active', pool = 'active', cold_since = NULL, role = ?
+          SET status = 'active',
+              tier = CASE WHEN tier >= 3 THEN 2 ELSE tier END,
+              pool = 'active', cold_since = NULL, role = ?
         WHERE id = ? AND status <> 'active'`,
     )
     .run(nextRole, id)

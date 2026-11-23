@@ -1,4 +1,4 @@
-﻿import { after, test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -55,9 +55,14 @@ function place(
 ): void {
   db.prepare(
     `UPDATE memories
-        SET tier = ?, pinned = ?, updated_at = COALESCE(?, updated_at), last_hit_at = ?
+        SET tier = ?,
+            pool = CASE WHEN ? = 3 THEN 'cold' ELSE 'active' END,
+            cold_since = CASE WHEN ? = 3 THEN COALESCE(cold_since, 0) ELSE NULL END,
+            pinned = ?, updated_at = COALESCE(?, updated_at), last_hit_at = ?
       WHERE id = ?`,
   ).run(
+    fields.tier,
+    fields.tier,
     fields.tier,
     fields.pinned ?? 0,
     fields.updatedAt ?? null,

@@ -151,7 +151,7 @@ test('searchFts filters by scope, projectKey, tier and limit', () => {
       l1: 'Other note.',
       projectKey: 'E:/other',
     })
-    db.prepare('UPDATE memories SET tier = 1 WHERE id = ?').run(globalId)
+    db.prepare("UPDATE memories SET tier = 1, pool = 'active', cold_since = NULL WHERE id = ?").run(globalId)
 
     const ids = (hits: Array<{ id: string }>): string[] => hits.map((hit) => hit.id).sort()
 

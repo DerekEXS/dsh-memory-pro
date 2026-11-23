@@ -99,7 +99,7 @@ test('search and count apply the scope, project, tier and status filters', () =>
     const archived = makeMemory(db, { scope: 'project', projectKey: 'E:/repo' })
     const unvectorized = makeMemory(db, { scope: 'global' })
     for (const id of [global, user, repo, other, archived]) index.upsert(db, id, AXIS_X)
-    db.prepare('UPDATE memories SET tier = 1 WHERE id = ?').run(repo)
+    db.prepare("UPDATE memories SET tier = 1, pool = 'active', cold_since = NULL WHERE id = ?").run(repo)
     db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(archived)
 
     const ids = (filter?: VectorFilter, limit?: number): string[] =>

@@ -1,4 +1,4 @@
-import { after, test } from 'node:test'
+﻿import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -235,7 +235,7 @@ test('saveMemory maintains search_text and the FTS index', () => {
 test('migrate creates the full current schema and is idempotent on an empty database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 9)
+    assert.equal(SCHEMA_VERSION, 10)
     migrate(db)
     migrate(db)
     migrate(db)
@@ -505,7 +505,7 @@ test('migrate v4 rewrites legacy project keys to one canonical key', () => {
       l1: `Title: ${secret}`,
       l2: `token: ${secret} zzbodytoken`,
     })
-    db.prepare('UPDATE memories SET pinned = 0, tier = 3 WHERE id = ?').run(projectIndexId)
+    db.prepare("UPDATE memories SET pinned = 0, tier = 3, pool = 'cold', cold_since = 0 WHERE id = ?").run(projectIndexId)
 
     // Re-run the v4 step on a database labelled v3, as an older build would be.
     db.prepare("UPDATE meta SET value = '3' WHERE key = 'schema_version'").run()

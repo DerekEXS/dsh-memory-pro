@@ -131,7 +131,13 @@ function seed(
     id,
   )
   if (fields.tier !== undefined) {
-    db.prepare('UPDATE memories SET tier = ? WHERE id = ?').run(fields.tier, id)
+    db.prepare(
+      `UPDATE memories
+          SET tier = ?,
+              pool = CASE WHEN ? = 3 THEN 'cold' ELSE 'active' END,
+              cold_since = CASE WHEN ? = 3 THEN COALESCE(cold_since, 0) ELSE NULL END
+        WHERE id = ?`,
+    ).run(fields.tier, fields.tier, fields.tier, id)
   }
   if (fields.pinned === true) {
     db.prepare('UPDATE memories SET pinned = 1 WHERE id = ?').run(id)

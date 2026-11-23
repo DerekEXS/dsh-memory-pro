@@ -5,6 +5,33 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.4.0 — 2026-11-23
+
+### Fixed
+
+- **Two exclusive dead states are gone.** `pool` and `tier` describe one fact — where a memory
+  lives — and every writer changed only one of them. Measured on production: 3 rows in
+  `(cold, 2)` from revive writing only the tier, 22 rows in `(active, 3)` from the cold pass writing
+  only the pool. Every search predicate requires the pair in agreement, so those 25 memories matched
+  nothing through any tool. All writers now move the pair together (`lifecycleStateSet`), the
+  migration normalises the historical rows, and database triggers refuse the states outright.
+- `memory_restore` no longer keeps a cold tier on an active row, which was the same defect on a third
+  path. An L1/L2 tier is still preserved; only a cold tier moves back to 2.
+
+### Changed
+
+- **File pointers leave the full-text index.** `project_index` rows are a large share of the
+  the indexed characters, so an unrelated query ("how is the weather") matched many rows, 14 of them
+  file pointers. They are still stored — their `l2` holds a copy of the source text and is, for files
+  deleted from disk, the only remaining copy — but they are no longer searchable through `memory_search`.
+  Reading a file is `read`/`grep`/`glob` work.
+- `memoryHealth` no longer reports the 1153 pinned pointer rows as user pins.
+
+### Notes
+
+- The migration runs migrations with the invariant guards dropped and rebuilds them afterwards: a
+  migration legitimately passes through states the guards forbid, and re-running an older step on a
+  current database would otherwise deadlock against guards it installed itself.
 ## 0.3.6 — 2026-11-23
 
 ### Changed

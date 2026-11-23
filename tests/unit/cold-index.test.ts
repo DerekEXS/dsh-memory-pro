@@ -144,7 +144,7 @@ function seedL3(
     encodeVector(vector),
     options.signature ?? SIGNATURE,
   )
-  db.prepare('UPDATE memories SET tier = 3, status = ? WHERE id = ?').run(
+  db.prepare("UPDATE memories SET tier = 3, pool = 'cold', cold_since = COALESCE(cold_since, 0), status = ? WHERE id = ?").run(
     options.status ?? 'active',
     id,
   )
@@ -932,7 +932,7 @@ test('syncColdIndex prunes a row that left the L3 pool (archived becomes active 
     await syncColdIndex(db, index, { signature: SIGNATURE, now: 8000 })
     assert.equal((await index.health()).entries, 2, 'archived L3 rows are valid cold storage')
 
-    db.prepare("UPDATE memories SET tier = 2, status = 'active' WHERE id = ?").run(promoted)
+    db.prepare("UPDATE memories SET tier = 2, pool = 'active', cold_since = NULL, status = 'active' WHERE id = ?").run(promoted)
     await syncColdIndex(db, index, { signature: SIGNATURE, now: 9000 })
 
     assert.equal(
@@ -967,7 +967,7 @@ test('syncColdIndex prunes after a restart using the persisted count', async () 
     // The L3 pool shrinks while the process is down. A restarted adapter starts
     // with the persisted identity, so the first sync must still rebuild (prune)
     // instead of appending the surviving row to a mirror that holds a dead id.
-    db.prepare("UPDATE memories SET tier = 2, status = 'active' WHERE id = ?").run(leaves)
+    db.prepare("UPDATE memories SET tier = 2, pool = 'active', cold_since = NULL, status = 'active' WHERE id = ?").run(leaves)
     const after = fakeLanceModule(before.tables)
     const second = await createLanceColdIndex(join(dir, 'cold-index'), {
       table: 'memories',

@@ -59,7 +59,7 @@ function saveL1(db: DatabaseSync, options: MemoryOptions = {}): string {
     projectKey: options.projectKey,
     importance: options.importance,
   })
-  db.prepare('UPDATE memories SET tier = 1, role = ?, pinned = ?, promote_score = ?, updated_at = ? WHERE id = ?').run(
+  db.prepare("UPDATE memories SET tier = 1, pool = 'active', cold_since = NULL, role = ?, pinned = ?, promote_score = ?, updated_at = ? WHERE id = ?").run(
     options.role ?? 'core',
     options.pinned === false ? 0 : 1,
     options.promoteScore ?? 0,

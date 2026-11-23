@@ -236,6 +236,7 @@ function insertMemory(
   if (scope === 'project' && projectKey === null) {
     throw new Error('memory projectKey is required when scope is "project"')
   }
+
   const tags = input.tags ?? []
   const role: MemoryRole =
     input.role ??
