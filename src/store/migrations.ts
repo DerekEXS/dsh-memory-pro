@@ -1,10 +1,10 @@
-import type { DatabaseSync } from 'node:sqlite'
+﻿import type { DatabaseSync } from 'node:sqlite'
 import { normalizeProjectKey } from '../util/project-key.ts'
 import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -537,6 +537,27 @@ const SQL_CREATE_INVARIANT_GUARDS = `
  *
  * @param db Open database.
  */
+/**
+ * v12: drop the two half-built additions from v10.
+ *
+ * `visibility` was added to separate "where this was learned" from "who may see it",
+ * but nothing ever read it and the write path never set it, so every new row took the
+ * `'project'` default — the column was already drifting away from the meaning it was
+ * added for. `relevance_calibration` was created with no writer and no reader.
+ *
+ * A column that only the migration writes is worse than no column: it looks like the
+ * model has an isolation concept when retrieval is still keyed on `scope`. Both come
+ * back together with the retrieval change that would use them.
+ *
+ * @param db Open database.
+ */
+function upgradeDropHalfBuiltV12(db: DatabaseSync): void {
+  const columns = new Set(tableColumns(db, 'memories'))
+  if (columns.has('visibility')) {
+    db.exec('ALTER TABLE memories DROP COLUMN visibility')
+  }
+  db.exec('DROP TABLE IF EXISTS relevance_calibration')
+}
 function upgradeFtsKnowledgeOnlyV11(db: DatabaseSync): void {
   db.exec(SQL_DROP_FTS_TRIGGERS)
   db.exec(`
@@ -552,18 +573,6 @@ function upgradeFtsKnowledgeOnlyV11(db: DatabaseSync): void {
   `)
 }
 function upgradeInvariantsV10(db: DatabaseSync): void {
-  const columns = new Set(tableColumns(db, 'memories'))
-  if (!columns.has('visibility')) {
-    db.exec("ALTER TABLE memories ADD COLUMN visibility TEXT NOT NULL DEFAULT 'project'")
-  }
-  db.exec(`
-    UPDATE memories SET visibility = CASE scope
-      WHEN 'global' THEN 'global'
-      WHEN 'user' THEN 'shared'
-      ELSE 'project'
-    END
-    WHERE visibility = 'project';
-  `)
 
   // Repair both exclusive dead states before the guards exist.
   db.exec(`UPDATE memories SET tier = 3
@@ -596,14 +605,7 @@ function upgradeInvariantsV10(db: DatabaseSync): void {
   `)
   db.exec(SQL_CREATE_FTS_TRIGGERS)
 
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS relevance_calibration (
-      embedding_signature TEXT PRIMARY KEY,
-      cosine_floor REAL NOT NULL,
-      sample_size INTEGER NOT NULL,
-      calibrated_at INTEGER NOT NULL
-    );
-  `)
+
 }
 
 function upgradeCoreSemanticsV9(db: DatabaseSync): void {
@@ -638,6 +640,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   9: upgradeCoreSemanticsV9,
   10: upgradeInvariantsV10,
   11: upgradeFtsKnowledgeOnlyV11,
+  12: upgradeDropHalfBuiltV12,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {

@@ -235,7 +235,7 @@ test('saveMemory maintains search_text and the FTS index', () => {
 test('migrate creates the full current schema and is idempotent on an empty database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 11)
+    assert.equal(SCHEMA_VERSION, 12)
     migrate(db)
     migrate(db)
     migrate(db)
@@ -649,4 +649,37 @@ test('newId returns time-ordered uuid v7 identifiers', () => {
   const later = newId(1_700_000_000_001)
   assert.ok(earlier < later, 'uuid v7 identifiers sort by creation time')
   assert.equal(new Set(Array.from({ length: 100 }, () => newId())).size, 100)
+})
+
+test('the schema carries no half-built column that only the migration writes', () => {
+  // v10 added `visibility` (nothing read it, nothing wrote it but the backfill, so new
+  // rows took the default and drifted) and `relevance_calibration` (no writer, no
+  // reader). Both are worse than absent: they suggest a model that is not implemented.
+  const db = new DatabaseSync(':memory:')
+  try {
+    migrate(db)
+    const columns = (
+      db.prepare('PRAGMA table_info(memories)').all() as Array<{ name: string }>
+    ).map((column) => column.name)
+    assert.equal(columns.includes('visibility'), false, 'no dead visibility column')
+    const tables = (
+      db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>
+    ).map((row) => row.name)
+    assert.equal(tables.includes('relevance_calibration'), false, 'no dead calibration table')
+
+    // The invariants that replaced it must still be there.
+    for (const trigger of [
+      'memories_lifecycle_guard_insert',
+      'memories_lifecycle_guard_update',
+      'memories_scope_guard_insert',
+      'memories_scope_guard_update',
+    ]) {
+      const found = db
+        .prepare("SELECT 1 AS found FROM sqlite_master WHERE type='trigger' AND name = ?")
+        .get(trigger)
+      assert.ok(found, `${trigger} survives`)
+    }
+  } finally {
+    db.close()
+  }
 })

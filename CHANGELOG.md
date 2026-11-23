@@ -5,7 +5,7 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
-## 0.4.0 — 2026-11-23
+## 0.4.0 — 2026-11-24
 
 ### Fixed
 
@@ -34,6 +34,22 @@ The project follows [Semantic Versioning](https://semver.org/) and
   derived from the tier on both the insert and update paths, so older documents import unchanged.
 - `refreshThreadDigest` wrote `pool='active'` alone, so a digest row the tier pass had moved to
   `(cold, 3)` threw and that project's cross-session summary could never be regenerated.
+
+### Removed
+
+- `visibility` and `relevance_calibration`, both added earlier in this release and never wired
+  up. `visibility` had no reader and the write path never set it, so new rows took the `'project'`
+  default and the column was already drifting from the meaning it was added for; the calibration
+  table had no writer and no reader. A column that only the migration writes is worse than none —
+  it suggests an isolation model that does not exist. Both return with the retrieval change that
+  would use them.
+
+### Errata
+
+- The design document's claim that the 22 `(active, 3)` rows matched no search path was wrong: the
+  L3 predicate accepts `pool IN ('cold','active')`, so only the three `(cold, 2)` rows were truly
+  unreachable. Its rebuild SQL never matched the real schema, and the `delete-all` "defect" that
+  v11 was written against does not reproduce. All recorded in the document's 勘误 section.
 
 ### Notes
 
