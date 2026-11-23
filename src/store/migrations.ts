@@ -4,7 +4,7 @@ import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 12
+export const SCHEMA_VERSION = 13
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -551,6 +551,19 @@ const SQL_CREATE_INVARIANT_GUARDS = `
  *
  * @param db Open database.
  */
+/**
+ * v13: restore `visibility` and `relevance_calibration` on databases that ran the
+ * dropping build of v12.
+ *
+ * v12 itself is idempotent and restores, but a database where the dropping build
+ * already recorded version 12 will never re-run v12 — which is exactly the production
+ * case. This step performs the same idempotent restore for those databases.
+ *
+ * @param db Open database.
+ */
+function upgradeRestoreAfterDropV13(db: DatabaseSync): void {
+  upgradeRestoreHalfBuiltV12(db)
+}
 function upgradeRestoreHalfBuiltV12(db: DatabaseSync): void {
   const columns = new Set(tableColumns(db, 'memories'))
   if (!columns.has('visibility')) {
@@ -655,6 +668,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   10: upgradeInvariantsV10,
   11: upgradeFtsKnowledgeOnlyV11,
   12: upgradeRestoreHalfBuiltV12,
+  13: upgradeRestoreAfterDropV13,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {
