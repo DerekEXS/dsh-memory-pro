@@ -1,4 +1,4 @@
-/**
+﻿/**
  * The three-tier memory state machine (design §7).
  *
  * Every memory sits in one of three tiers:
@@ -153,7 +153,9 @@ function lastActivityOf(lastHitAt: SQLOutputValue, updatedAt: SQLOutputValue): n
  * @returns The matching state; anything unrecognised is treated as `l2`.
  */
 function stateOfTier(tier: number): 'l1' | 'l2' | 'l3' {
-  return tier === 1 ? 'l1' : tier === 3 ? 'l3' : 'l2'
+  if (tier === 1) return 'l1'
+  if (tier === 3) return 'l3'
+  return 'l2'
 }
 export function lifecycleStateSet(
   state: 'l1' | 'l2' | 'l3',

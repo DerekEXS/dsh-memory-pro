@@ -342,14 +342,16 @@ export async function runMechanical(db: DatabaseSync, cfg: MechanicalConfig): Pr
             AND COALESCE(last_used_at, updated_at) < ?`,
       )
       .all(coldCutoff) as Array<{ id?: unknown }>
+    // The pair moves together: writing only `pool` left rows in (cold, tier2), which
+    // neither search pool matches. Computed once so the SQL and its parameters cannot
+    // drift apart.
+    const coldSet = lifecycleStateSet('l3', now)
     const archive = db.prepare(
-      // The pair moves together: writing only `pool` left rows in (cold, tier2),
-      // which neither search pool matches.
-      `UPDATE memories SET ${lifecycleStateSet('l3', now).sql} WHERE id = ? AND pool = 'active'`,
+      `UPDATE memories SET ${coldSet.sql} WHERE id = ? AND pool = 'active'`,
     )
     for (const row of stale) {
       if (typeof row.id !== 'string') continue
-      const changed = archive.run(...lifecycleStateSet('l3', now).params, row.id)
+      const changed = archive.run(...coldSet.params, row.id)
       if (Number(changed.changes) === 0) continue
       recordAudit(db, {
         actor: 'tiers',
