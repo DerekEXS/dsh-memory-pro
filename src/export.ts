@@ -1460,11 +1460,14 @@ function searchTextOf(memory: ExportMemory): string {
 
 /** `INSERT` of one imported memory; prepared once per import. */
 const INSERT_MEMORY_SQL = `INSERT INTO memories (
-       id, scope, kind, project_key, tier, status, l0, l1, l2, category,
-       importance, confidence, tags, provenance, search_text, created_at, updated_at,
-       last_hit_at, last_injected_at, hit_count, promote_score, pinned, role, pin_mode,
-       core_until, summarized_at, embedding_signature, vector
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`
+       id, scope, kind, project_key, tier, pool, cold_since, status, l0, l1, l2,
+       category, importance, confidence, tags, provenance, search_text, created_at,
+       updated_at, last_hit_at, last_injected_at, hit_count, promote_score, pinned,
+       role, pin_mode, core_until, summarized_at, embedding_signature, vector
+     ) VALUES (
+       ?, ?, ?, ?, ?, CASE WHEN ? >= 3 THEN 'cold' ELSE 'active' END,
+       CASE WHEN ? >= 3 THEN ? ELSE NULL END, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+       ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`
 
 /**
  * `UPDATE` of one existing memory, keeping a still-valid local vector.
@@ -1474,7 +1477,10 @@ const INSERT_MEMORY_SQL = `INSERT INTO memories (
  * that names a role still wins.
  */
 const UPDATE_MEMORY_SQL = `UPDATE memories
-        SET scope = ?, kind = ?, project_key = ?, tier = ?, status = ?,
+        SET scope = ?, kind = ?, project_key = ?, tier = ?,
+            pool = CASE WHEN ? >= 3 THEN 'cold' ELSE 'active' END,
+            cold_since = CASE WHEN ? >= 3 THEN COALESCE(cold_since, updated_at) ELSE NULL END,
+            status = ?,
             l0 = ?, l1 = ?, l2 = ?, category = ?, importance = ?, confidence = ?,
             tags = ?, provenance = ?, search_text = ?, created_at = ?, updated_at = ?,
             last_hit_at = ?, last_injected_at = ?, hit_count = ?, promote_score = ?,
@@ -1545,6 +1551,11 @@ function insertMemory(
     memory.kind,
     memory.projectKey,
     memory.tier,
+    // `pool` and `cold_since` are derived from the tier: an older export carries no
+    // pool, and inventing one would recreate the (cold,2) / (active,3) dead states.
+    memory.tier,
+    memory.tier,
+    memory.updatedAt,
     memory.status,
     memory.l0,
     memory.l1,
@@ -1605,6 +1616,11 @@ function updateMemory(
     memory.scope,
     memory.kind,
     memory.projectKey,
+    memory.tier,
+    // `pool` and `cold_since` are derived from the tier rather than read from the
+    // document, so an older export (which never carried `pool`) still imports, and
+    // a `(cold, 2)` or `(active, 3)` row cannot be recreated through this path.
+    memory.tier,
     memory.tier,
     memory.status,
     memory.l0,

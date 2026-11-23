@@ -6,7 +6,9 @@ import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { openDb } from '../../src/store/db.ts'
 import { recordHit } from '../../src/store/hits.ts'
+import { exportJson, importJson } from '../../src/export.ts'
 import { getMemory, saveMemory } from '../../src/store/memories.ts'
+import { refreshThreadDigest } from '../../src/thread.ts'
 import {
   applyRevivals,
   applyTierChanges,
@@ -754,6 +756,80 @@ test('a revived memory is reachable by search again, not merely retiered', () =>
       [id],
       'the revived row matches the active predicate',
     )
+  } finally {
+    db.close()
+  }
+})
+
+test('an export containing a cold memory imports without tripping the lifecycle guard', async () => {
+  // Regression: the import path wrote `tier` but never `pool`, so a document holding any
+  // cold row produced (active, 3). The v10 guard then aborted the whole transaction, which
+  // silently broke backup restore for every database containing cold data.
+  const source = openDb(makeTempDir())
+  const target = openDb(makeTempDir())
+  try {
+    const cold = saveMemory(source, { scope: 'user', kind: 'fact', l0: 'Cold imported row', l1: 'd' })
+    source
+      .prepare("UPDATE memories SET tier = 3, pool = 'cold', cold_since = 1 WHERE id = ?")
+      .run(cold)
+    const hot = saveMemory(source, { scope: 'user', kind: 'fact', l0: 'Hot imported row', l1: 'd' })
+
+    const exported = await exportJson(source, { includeVault: false })
+    const result = await importJson(target, exported.text, { strategy: 'merge' })
+    assert.equal(result.imported, 2, 'both rows land')
+
+    const coldRow = target.prepare('SELECT tier, pool FROM memories WHERE id = ?').get(cold) as {
+      tier: number
+      pool: string
+    }
+    assert.equal(coldRow.tier, 3)
+    assert.equal(coldRow.pool, 'cold', 'the pool is derived from the tier, not invented')
+    const hotRow = target.prepare('SELECT pool FROM memories WHERE id = ?').get(hot) as {
+      pool: string
+    }
+    assert.equal(hotRow.pool, 'active')
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('refreshing a thread digest whose row reached the cold pool does not throw', () => {
+  // Regression: `refreshThreadDigest` wrote `pool='active'` alone. A digest row that the
+  // tier pass moved to (cold, 3) — `evaluateTiers` does not exclude role='thread' — then
+  // hit the lifecycle guard, so that project's cross-session summary could never be
+  // regenerated again.
+  const db = openDb(makeTempDir())
+  try {
+    // A digest needs at least two memories; one is not a thread.
+    saveMemory(db, {
+      scope: 'project',
+      kind: 'decision',
+      projectKey: 'e:/repo',
+      l0: 'a decision worth summarising',
+      l1: 'detail',
+    })
+    saveMemory(db, {
+      scope: 'project',
+      kind: 'lesson',
+      projectKey: 'e:/repo',
+      l0: 'a lesson worth summarising',
+      l1: 'detail',
+    })
+    const first = refreshThreadDigest({ db, projectKey: 'e:/repo', now: NOW })
+    assert.equal(typeof first, 'string', 'the digest row exists')
+    db.prepare("UPDATE memories SET tier = 3, pool = 'cold', cold_since = 1 WHERE id = ?").run(
+      first as string,
+    )
+
+    const again = refreshThreadDigest({ db, projectKey: 'e:/repo', now: NOW + 1000 })
+    assert.equal(again, first, 'the digest is updated in place')
+    const row = db
+      .prepare('SELECT tier, pool, cold_since FROM memories WHERE id = ?')
+      .get(first as string) as { tier: number; pool: string; cold_since: number | null }
+    assert.equal(row.tier, 2)
+    assert.equal(row.pool, 'active', 'a refreshed digest is live again')
+    assert.equal(row.cold_since, null)
   } finally {
     db.close()
   }

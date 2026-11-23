@@ -1,4 +1,4 @@
-﻿import type { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync } from 'node:sqlite'
 import { normalizeProjectKey } from '../util/project-key.ts'
 import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'

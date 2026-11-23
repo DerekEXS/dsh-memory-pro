@@ -25,13 +25,24 @@ The project follows [Semantic Versioning](https://semver.org/) and
   file pointers. They are still stored — their `l2` holds a copy of the source text and is, for files
   deleted from disk, the only remaining copy — but they are no longer searchable through `memory_search`.
   Reading a file is `read`/`grep`/`glob` work.
-- `memoryHealth` no longer reports the 1153 pinned pointer rows as user pins.
+
+### Fixed (same release)
+
+- **Import no longer aborts on any document containing a cold memory.** The import wrote `tier` but
+  never `pool`, so a cold row arrived as `(active, 3)` and the new guard rolled the whole transaction
+  back — backup restore was broken for every database with cold data. `pool` and `cold_since` are now
+  derived from the tier on both the insert and update paths, so older documents import unchanged.
+- `refreshThreadDigest` wrote `pool='active'` alone, so a digest row the tier pass had moved to
+  `(cold, 3)` threw and that project's cross-session summary could never be regenerated.
 
 ### Notes
 
-- The migration runs migrations with the invariant guards dropped and rebuilds them afterwards: a
-  migration legitimately passes through states the guards forbid, and re-running an older step on a
-  current database would otherwise deadlock against guards it installed itself.
+- The migration runs with the invariant guards dropped and rebuilds them afterwards: a migration
+  legitimately passes through states the guards forbid, and re-running an older step on a current
+  database would otherwise deadlock against guards it installed itself.
+- Between v10 and v11 a mid-release build cleared the index with
+  `INSERT INTO memories_fts(memories_fts) VALUES('delete-all')`, which does not clear an
+  external-content FTS5 table. v11 recreates the table instead, which is the only reliable reset.
 ## 0.3.6 — 2026-11-23
 
 ### Changed

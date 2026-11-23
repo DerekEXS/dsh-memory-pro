@@ -65,7 +65,7 @@ export function refreshThreadDigest(options: ThreadDigestOptions): string | unde
     db.prepare(
       `UPDATE memories
           SET l0 = ?, l1 = ?, search_text = ?, updated_at = ?, status = 'active',
-              pool = 'active', role = 'thread'
+              tier = 2, pool = 'active', cold_since = NULL, role = 'thread'
         WHERE id = ?`,
     ).run(l0, l1, searchText, now, existing.id)
     return existing.id
