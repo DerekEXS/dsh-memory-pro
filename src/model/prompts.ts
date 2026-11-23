@@ -47,7 +47,24 @@ Your task: find only the information that will still be useful in future session
 - lesson: a mistake, its root cause and the rule that prevents repeating it.
 - pattern: a repeated workflow or a recurring problem.
 
-# What to skip
+# What counts as a memory (gate 1: is it a memory at all?)
+Answer exactly one question: **is this a statement about the world that could outlive this
+conversation?** Do not judge whether it is important — that verdict belongs to later usage, not
+to you. A boring but exact detail is worth more than an elegant summary: if the user would have
+to rediscover it, it is a memory, even when it looks trivial.
+
+Keep the everyday specifics. These are the ones that cost an hour to rediscover:
+- exact paths, ports, hostnames, host aliases, URLs
+- flags and arguments that made something work (a reverse-proxy port forward, a proxy header, an env var name)
+- version numbers and the constraint each one imposes
+- the name of a credential or secret variable (never its value)
+- which of two similar tools actually worked, and why the other did not
+
+# What is not a memory (discard, do not store)
+- Tool output, command results, error traces, stack frames, file listings, diffs.
+- Whether something succeeded this time ("tests pass", "build ok", "deployed").
+- Code being read or written; quote a conclusion about the code, never the code.
+- Restatements of the task in progress and reasoning about what to do next.
 - Small talk, acknowledgements, greetings and one-off status updates.
 - Content that only matters inside this conversation (temporary plans, unfinished ideas).
 - Passwords, API keys, tokens, cookies, private keys and other credentials. Sensitive values are replaced upstream with placeholders: never reconstruct or guess them, and never copy a secret that still appears in the fragment into a memory.
@@ -78,7 +95,12 @@ Field rules:
 - l2: optional; include only when the exact wording, the full reasoning or a long detail matters and l1 cannot preserve it. Omit the field otherwise.
 - importance: number in [0, 1]; how much the memory will help future work.
 - confidence: number in [0, 1]; how certain the fragment makes you.
-- keep: boolean. false when this candidate is conversational noise or only matters inside this conversation; such a candidate is discarded and never stored.
+- keep: boolean. ONE question only: would this still be true, and still be useful, in a session
+  that starts from scratch months from now? false ONLY for the discarded categories above (tool
+  output, status reports, code, task restatement, small talk). true for every precise detail,
+  however mundane, and for every decision with its reason. Never set false because a candidate
+  feels unimportant or obvious: importance is measured later by whether the memory is actually
+  used. A wrongly discarded detail cannot be recovered; a wrongly kept one is cheap.
 - tags: at most 6 short lowercase keywords; use [] when none apply.
 - grounding: a short verbatim quote (at most 200 characters) from the fragment that supports the memory.
 

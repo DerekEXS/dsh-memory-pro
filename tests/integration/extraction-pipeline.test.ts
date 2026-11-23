@@ -1,4 +1,4 @@
-import { after, test } from 'node:test'
+﻿import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1121,9 +1121,10 @@ test('a superseded memory is archived and linked to its replacement', async () =
 
     const links = queryAll(dataDir, 'SELECT from_id, to_id, rel FROM memory_links')
     assert.equal(links.length, 1)
-    assert.equal(links[0]?.from_id, replacement?.id)
-    assert.equal(links[0]?.to_id, seededId)
-    assert.equal(links[0]?.rel, 'supersede')
+    // Direction convention: from = the row being replaced, to = its replacement.
+    assert.equal(links[0]?.from_id, seededId)
+    assert.equal(links[0]?.to_id, replacement?.id)
+    assert.equal(links[0]?.rel, 'superseded_by')
 
     const audit = queryAll(dataDir, 'SELECT * FROM audit_log')[0]
     assert.equal(audit?.action, 'supersede')

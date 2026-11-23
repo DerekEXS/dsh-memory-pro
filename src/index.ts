@@ -1125,7 +1125,7 @@ function applyPreparedWrite(
   // the timeline can show what replaced what.
   archiveMemory(db, target.id, now)
   const createdId = createMemoryRow(db, write, payload, scope, projectKey, signature)
-  addMemoryLink(db, createdId, target.id, 'supersede', now)
+  addMemoryLink(db, target.id, createdId, 'superseded_by', now)
   recordAudit(db, {
     actor: AUDIT_ACTOR,
     action: 'supersede',

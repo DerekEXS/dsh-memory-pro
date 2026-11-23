@@ -219,8 +219,13 @@ export const Config = z.object({
           minImportance: z.percent().default(0),
           /** Minimum certainty score in [0, 1]. Defaults to 0 as above. */
           minConfidence: z.percent().default(0),
-          /** Minimum trimmed `l0` length; short fragments are noise. */
-          minTextLength: z.natural().default(8),
+          /**
+           * Minimum trimmed `l0` length. A readability floor, not a value
+           * judgement: a short operating detail (a flag, a port, a host alias) is
+           * exactly what the extractor is told to keep, so this only drops
+           * fragments too short to be a statement at all.
+           */
+          minTextLength: z.natural().default(4),
         })
         .description('Admission thresholds applied to extracted candidates.')
         .default({}),

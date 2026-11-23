@@ -5,6 +5,34 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.3.6 — 2026-11-23
+
+### Changed
+
+- **`keep` now answers one question: is this a memory at all?** The prompt previously asked the extractor to
+  judge what would "still be useful", which quietly made it a value judgement — and value is measured later
+  by whether a memory is actually used. Mundane but exact details (paths, ports, host aliases, flags,
+  credential variable names) are now explicitly kept, while tool output, status reports, code and task
+  restatement are explicitly discarded. A wrongly discarded detail cannot be recovered; a wrongly kept one
+  is cheap.
+- `extraction.admission.minTextLength` default 8 → 4. It was documented as a noise gate on the assumption
+  that short means noise, which contradicts the rule above: a flag or a port is short and worth keeping.
+  It is now a readability floor only.
+
+### Fixed
+
+- **`memory_links` used two opposite direction conventions.** `supersede` stored `from = new, to = old`
+  (active voice) while `merged_into` stored `from = old, to = new` (passive). Both were internally
+  consistent, so nothing failed — but any reader that trusted the naming would have resolved a superseded
+  memory to the stale row and injected it. Supersede links are now named `superseded_by` and every relation
+  points `from = replaced, to = replacement`, so a reader asks one question in one direction
+  (`WHERE from_id = ?` → has this been replaced, and by what). The nine existing production rows were
+  migrated and verified to point archived → active.
+
+### Notes
+
+- No retrieval code reads `memory_links` yet. The direction fix lands first so the reader that gets written
+  cannot silently invert.
 ## 0.3.5 — 2026-11-23
 
 ### Fixed

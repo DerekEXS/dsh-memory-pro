@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+﻿import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Config } from '../../src/config.ts'
 
@@ -35,7 +35,7 @@ test('Config resolves the design defaults for every group', () => {
   assert.equal(config.extraction.dedupTopK, 3)
   assert.equal(config.extraction.admission.minImportance, 0)
   assert.equal(config.extraction.admission.minConfidence, 0)
-  assert.equal(config.extraction.admission.minTextLength, 8)
+  assert.equal(config.extraction.admission.minTextLength, 4)
   assert.equal(config.extraction.debounceMs, 3000)
   assert.equal(config.extraction.maxCandidates, 5)
   assert.equal(config.vault.enabled, true)
@@ -129,7 +129,7 @@ test('Config resolves admission defaults below a partial extraction override', (
   assert.equal(config.extraction.dedupTopK, 5)
   assert.equal(config.extraction.admission.minImportance, 0.5)
   assert.equal(config.extraction.admission.minConfidence, 0)
-  assert.equal(config.extraction.admission.minTextLength, 8)
+  assert.equal(config.extraction.admission.minTextLength, 4)
   assert.equal(config.extraction.maxCandidates, 5)
 })
 

@@ -1161,7 +1161,17 @@ export async function runSemantic(
           warn(`semantic supersede target ${plan.target.id} was already archived; skipped`)
           continue
         }
-        addMemoryLink(deps.db, plan.candidate.id, plan.target.id, 'supersede', now)
+        // Direction is `from = replaced (old), to = replacing (new)`, the same as
+        // `merged_into`, so a reader can look up "has this row been replaced?" by
+        // `from_id` alone. The previous order stored the new id in `from_id`, which
+        // made the two relations point opposite ways and would have made any
+        // reader that trusted the naming skip the new memory and inject the old one.
+        // Every link points from the replaced row to its replacement, so a reader
+        // asks one question in one direction: `WHERE from_id = ?` -> has this been
+        // replaced, and by what. `supersede` used to store the opposite way
+        // (new -> old) while `merged_into` stored old -> new, so a reader that
+        // trusted the naming would have injected the stale row.
+        addMemoryLink(deps.db, plan.target.id, plan.candidate.id, 'superseded_by', now)
         committed.superseded += 1
       }
       deps.db.exec('COMMIT')

@@ -1,4 +1,4 @@
-import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+﻿import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { newId } from '../util/ids.ts'
 import { nowMs } from '../util/time.ts'
 import { cjkBigram } from '../util/token.ts'
@@ -623,9 +623,11 @@ export function archiveMemory(db: DatabaseSync, id: string, at: number): boolean
 /**
  * Record one typed edge between two memories.
  *
- * Links are append-only: `SUPERSEDE` writes `from_id = new memory`,
- * `to_id = archived memory`, `rel = 'supersede'`, which is what the timeline
- * view reads. The caller owns the surrounding transaction.
+ * Direction convention: `from_id` is the row being replaced and `to_id` is its
+ * replacement, for every relation (`superseded_by`, `merged_into`). That makes
+ * `WHERE from_id = ?` the single question a reader asks - has this been replaced,
+ * and by what - instead of depending on whether the relation name happens to read
+ * actively or passively. Links are append-only and the caller owns the transaction.
  *
  * @param db Open database.
  * @param fromId Source memory id.

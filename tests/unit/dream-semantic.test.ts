@@ -455,7 +455,7 @@ test('runSemantic archives the old memory and links the replacement on SUPERSEDE
     const links = db.prepare('SELECT from_id, to_id, rel FROM memory_links').all()
     assert.deepEqual(
       links.map((row) => ({ from: row.from_id, to: row.to_id, rel: row.rel })),
-      [{ from: newer, to: older, rel: 'supersede' }],
+      [{ from: older, to: newer, rel: 'superseded_by' }],
     )
   })
 })
