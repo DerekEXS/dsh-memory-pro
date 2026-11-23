@@ -538,25 +538,39 @@ const SQL_CREATE_INVARIANT_GUARDS = `
  * @param db Open database.
  */
 /**
- * v12: drop the two half-built additions from v10.
+ * v12: restore the two columns a mistaken edit removed.
  *
- * `visibility` was added to separate "where this was learned" from "who may see it",
- * but nothing ever read it and the write path never set it, so every new row took the
- * `'project'` default — the column was already drifting away from the meaning it was
- * added for. `relevance_calibration` was created with no writer and no reader.
+ * An earlier build of this version dropped `visibility` and `relevance_calibration` on
+ * the strength of a memory the extractor had incorrect from a question, not from an
+ * owner decision. They are back. Whether they should exist at all is an open question
+ * for the retrieval change that would read them — but that is the owner's call, not a
+ * migration's.
  *
- * A column that only the migration writes is worse than no column: it looks like the
- * model has an isolation concept when retrieval is still keyed on `scope`. Both come
- * back together with the retrieval change that would use them.
+ * Idempotent: the columns are added only when absent, so a database that never ran the
+ * dropping build passes through unchanged.
  *
  * @param db Open database.
  */
-function upgradeDropHalfBuiltV12(db: DatabaseSync): void {
+function upgradeRestoreHalfBuiltV12(db: DatabaseSync): void {
   const columns = new Set(tableColumns(db, 'memories'))
-  if (columns.has('visibility')) {
-    db.exec('ALTER TABLE memories DROP COLUMN visibility')
+  if (!columns.has('visibility')) {
+    db.exec("ALTER TABLE memories ADD COLUMN visibility TEXT NOT NULL DEFAULT 'project'")
+    db.exec(`
+      UPDATE memories SET visibility = CASE scope
+        WHEN 'global' THEN 'global'
+        WHEN 'user' THEN 'shared'
+        ELSE 'project'
+      END;
+    `)
   }
-  db.exec('DROP TABLE IF EXISTS relevance_calibration')
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS relevance_calibration (
+      embedding_signature TEXT PRIMARY KEY,
+      cosine_floor REAL NOT NULL,
+      sample_size INTEGER NOT NULL,
+      calibrated_at INTEGER NOT NULL
+    );
+  `)
 }
 function upgradeFtsKnowledgeOnlyV11(db: DatabaseSync): void {
   db.exec(SQL_DROP_FTS_TRIGGERS)
@@ -640,7 +654,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   9: upgradeCoreSemanticsV9,
   10: upgradeInvariantsV10,
   11: upgradeFtsKnowledgeOnlyV11,
-  12: upgradeDropHalfBuiltV12,
+  12: upgradeRestoreHalfBuiltV12,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {

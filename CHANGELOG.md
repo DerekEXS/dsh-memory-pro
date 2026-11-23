@@ -35,13 +35,12 @@ The project follows [Semantic Versioning](https://semver.org/) and
 - `refreshThreadDigest` wrote `pool='active'` alone, so a digest row the tier pass had moved to
   `(cold, 3)` threw and that project's cross-session summary could never be regenerated.
 
-### Removed
 
-- `visibility` and `relevance_calibration`, both added earlier in this release and never wired
-  up. `visibility` had no reader and the write path never set it, so new rows took the `'project'`
-  default and the column was already drifting from the meaning it was added for; the calibration
-  table had no writer and no reader. A column that only the migration writes is worse than none —
-  it suggests an isolation model that does not exist. Both return with the retrieval change that
+### Notes on the unfinished parts
+
+- `visibility` and `relevance_calibration` exist but nothing reads them yet, and `insertMemory` does
+  not set `visibility`, so new rows take the `'project'` default. That is a known half-built state,
+  not a finished feature. Whether to finish or remove them belongs with the retrieval change that
   would use them.
 
 ### Errata
