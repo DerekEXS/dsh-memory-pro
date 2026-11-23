@@ -4,7 +4,7 @@ import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 10
+export const SCHEMA_VERSION = 11
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -435,6 +435,40 @@ const SQL_DROP_INVARIANT_GUARDS = `
  *
  * I2: `scope='project'` requires a project key and every other scope forbids one.
  */
+/**
+ * Recreates the full-text index only over knowledge rows.
+ *
+ * `project_index` rows are file pointers: a large share of the indexed
+ * characters, which is why an unrelated query matched them. They stay in
+ * `memories` (their `l2` is the only copy of files already deleted from disk) but
+ * they must not be searchable.
+ */
+const SQL_CREATE_FTS_TRIGGERS = `
+  CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories
+  WHEN NEW.kind <> 'project_index' BEGIN
+    INSERT INTO memories_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories
+  WHEN old.kind <> 'project_index' BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, search_text)
+      VALUES ('delete', old.rowid, old.search_text);
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF search_text ON memories
+  WHEN NEW.kind <> 'project_index' BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, search_text)
+      VALUES ('delete', old.rowid, old.search_text);
+    INSERT INTO memories_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+  END;
+`
+
+/** Drops the full-text triggers, needed before the index table is replaced. */
+const SQL_DROP_FTS_TRIGGERS = `
+  DROP TRIGGER IF EXISTS memories_ai;
+  DROP TRIGGER IF EXISTS memories_ad;
+  DROP TRIGGER IF EXISTS memories_au;
+`
 const SQL_CREATE_INVARIANT_GUARDS = `
   CREATE TRIGGER IF NOT EXISTS memories_lifecycle_guard_insert
   AFTER INSERT ON memories
@@ -492,6 +526,31 @@ const SQL_CREATE_INVARIANT_GUARDS = `
  *
  * @param db Open database.
  */
+/**
+ * v11: rebuild the full-text index so it holds knowledge rows only.
+ *
+ * v10 attempted `INSERT INTO memories_fts(memories_fts) VALUES('delete-all')`, which does
+ * not clear an external-content FTS5 table — that command is interpreted against the
+ * content table, so the index kept every row and many file pointers stayed searchable.
+ * Recreating the table is the only reliable reset, and this step exists because a v10
+ * database may already be deployed.
+ *
+ * @param db Open database.
+ */
+function upgradeFtsKnowledgeOnlyV11(db: DatabaseSync): void {
+  db.exec(SQL_DROP_FTS_TRIGGERS)
+  db.exec(`
+    DROP TABLE IF EXISTS memories_fts;
+    CREATE VIRTUAL TABLE memories_fts USING fts5(
+      search_text,
+      content='memories',
+      content_rowid='rowid',
+      tokenize='unicode61'
+    );
+    INSERT INTO memories_fts(rowid, search_text)
+    SELECT rowid, search_text FROM memories WHERE kind <> 'project_index';
+  `)
+}
 function upgradeInvariantsV10(db: DatabaseSync): void {
   const columns = new Set(tableColumns(db, 'memories'))
   if (!columns.has('visibility')) {
@@ -517,36 +576,25 @@ function upgradeInvariantsV10(db: DatabaseSync): void {
   // migration never has to reason about whether its own guards exist yet.
   db.exec(SQL_DROP_INVARIANT_GUARDS)
 
-  // File pointers leave the full-text index. Whole-table `rebuild` cannot be used
-  // because it would re-read every row from the content table, pointers included.
+
+  // `delete-all` does not clear an external-content FTS5 table (it is interpreted
+  // against the content table), so the index is recreated instead. The FTS triggers
+  // are dropped first because they reference the table being replaced.
   db.exec(`
     DROP TRIGGER IF EXISTS memories_ai;
     DROP TRIGGER IF EXISTS memories_ad;
     DROP TRIGGER IF EXISTS memories_au;
-
-    CREATE TRIGGER memories_ai AFTER INSERT ON memories
-    WHEN NEW.kind <> 'project_index' BEGIN
-      INSERT INTO memories_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
-    END;
-
-    CREATE TRIGGER memories_ad AFTER DELETE ON memories
-    WHEN old.kind <> 'project_index' BEGIN
-      INSERT INTO memories_fts(memories_fts, rowid, search_text)
-        VALUES ('delete', old.rowid, old.search_text);
-    END;
-
-    CREATE TRIGGER memories_au AFTER UPDATE OF search_text ON memories
-    WHEN NEW.kind <> 'project_index' BEGIN
-      INSERT INTO memories_fts(memories_fts, rowid, search_text)
-        VALUES ('delete', old.rowid, old.search_text);
-      INSERT INTO memories_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
-    END;
-  `)
-  db.exec("INSERT INTO memories_fts(memories_fts) VALUES('delete-all');")
-  db.exec(`
+    DROP TABLE IF EXISTS memories_fts;
+    CREATE VIRTUAL TABLE memories_fts USING fts5(
+      search_text,
+      content='memories',
+      content_rowid='rowid',
+      tokenize='unicode61'
+    );
     INSERT INTO memories_fts(rowid, search_text)
     SELECT rowid, search_text FROM memories WHERE kind <> 'project_index';
   `)
+  db.exec(SQL_CREATE_FTS_TRIGGERS)
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS relevance_calibration (
@@ -589,6 +637,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   8: upgradeProjectIndexRoleV8,
   9: upgradeCoreSemanticsV9,
   10: upgradeInvariantsV10,
+  11: upgradeFtsKnowledgeOnlyV11,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {
@@ -630,6 +679,7 @@ export function migrate(db: DatabaseSync, to: number = SCHEMA_VERSION): void {
       // deadlock against the guards it installed itself. The guards constrain the
       // application, not the schema surgery that establishes them.
       db.exec(SQL_DROP_INVARIANT_GUARDS)
+      db.exec(SQL_DROP_FTS_TRIGGERS)
       for (let version = current + 1; version <= to; version += 1) {
         const step = MIGRATIONS[version]
         if (step === undefined) throw new Error(`missing migration for schema version ${version}`)
@@ -640,7 +690,10 @@ export function migrate(db: DatabaseSync, to: number = SCHEMA_VERSION): void {
         `INSERT INTO meta (key, value) VALUES ('schema_version', ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       ).run(String(to))
-      if (to >= 10) db.exec(SQL_CREATE_INVARIANT_GUARDS)
+      if (to >= 10) {
+        db.exec(SQL_CREATE_INVARIANT_GUARDS)
+        db.exec(SQL_CREATE_FTS_TRIGGERS)
+      }
     }
     db.exec('COMMIT')
   } catch (error) {
