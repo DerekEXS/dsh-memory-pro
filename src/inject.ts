@@ -120,6 +120,13 @@ const L1_POOL_LIMIT = 50
  */
 const L1_CANDIDATE_LIMIT = 200
 
+/**
+ * Upper bound on cross-scope candidates. Larger than the L1 limit because this
+ * channel exists precisely to reach old, high-value operating knowledge that a
+ * recency-bounded slice would drop; see {@link crossScopeCandidateIds}.
+ */
+const CROSS_SCOPE_CANDIDATE_LIMIT = 800
+
 /** Longest user text used as a retrieval query; keeps FTS expressions bounded. */
 const QUERY_MAX_CHARS = 1000
 
@@ -426,64 +433,55 @@ function roleCandidateIds(
 }
 
 /**
- * Candidate pool of the cross-scope channel (v0.3.4).
+ * Candidate pool of the cross-scope channel (v0.3.5).
  *
- * Two kinds of memory qualify, and neither is reachable through the project
- * channel alone:
+ * Scope is a *directory* attribution, not a knowledge attribution: a memory is
+ * stamped with the cwd that was active when it was written, so "how to deploy to
+ * the build host" ends up scoped to whatever repository the discussion happened
+ * in. Measured: 94 of the build-host memories were `scope='project'`, all keyed
+ * to one repository, and therefore invisible from every other project — even
+ * after v0.3.4 added a channel, because that channel filtered on `scope IN
+ * ('global','user')` and these rows are `project`.
  *
- * - `role='broad'` rows with a `global`/`user` scope: operating knowledge that
- *   applies in every project ("this tool needs that environment variable").
- *   The broad role has no automatic channel at all, so without this union those
- *   rows are only ever seen by an explicit search — measured at 151 qualifying
- *   rows, none of which had ever been injected.
- * - `role='project'` rows of the current project, so the same strict retrieval
- *   can promote a strong project hit that the looser project channel ranked
- *   fifth.
+ * So this channel deliberately does **not** filter by scope ownership. It reads
+ * every active semantic memory the caller's scopes permit and lets the stricter
+ * relevance threshold decide. The current project's own rows are still preferred
+ * by the project channel, which runs first at a looser threshold and whose picks
+ * are excluded here.
  *
- * Relevance is applied by {@link rankByQuery} afterwards; this function only
- * bounds the pool. Order is newest-first so a bounded limit keeps recent
- * knowledge rather than an arbitrary slice.
+ * `scopes` is still honoured, because it carries the subagent isolation rule
+ * (`subagentIncludeUser`): a subagent that may not read user-scope memory must
+ * not receive it through this channel either.
+ *
+ * The pool is bounded by memory count rather than recency on purpose. Ordering by
+ * `updated_at DESC` would silently drop older high-value operating knowledge,
+ * which is exactly the knowledge this channel exists to surface.
+ *
+ * ponytail: one id scan over every active row, no ANN index. Fine to a few
+ * thousand rows (the vector search is a brute-force cosine in-process anyway);
+ * add a candidate cap keyed on `importance` if the store grows past that.
  *
  * @param db Open database.
- * @param scopes Scopes the agent may read.
- * @param projectKeys Canonical project keys of the current session.
+ * @param scopes Scopes the caller may read.
  * @param exclude Ids already selected for this turn.
  * @param limit Maximum ids to return.
- * @returns Candidate ids, newest first.
+ * @returns Candidate ids, most important and most recent first.
  */
 function crossScopeCandidateIds(
   db: DatabaseSync,
   scopes: string[],
-  projectKeys: string[],
   exclude: ReadonlySet<string>,
   limit: number,
 ): string[] {
-  if (limit <= 0) return []
+  if (scopes.length === 0 || limit <= 0) return []
   const conditions = [
     "pool = 'active'",
     "status = 'active'",
     "kind NOT IN ('project_index', 'thread_digest')",
+    "role <> 'thread'",
+    `scope IN (${scopes.map(() => '?').join(', ')})`,
   ]
-  const parameters: (string | number)[] = []
-  // `global`/`user` are readable from any project; `project` rows are readable
-  // only for the current keys. The two are OR-ed because a session may match
-  // both (a user-scope decision and a project-scope fact).
-  const sharedScopes = scopes.filter((scope) => scope === 'global' || scope === 'user')
-  const arms: string[] = []
-  if (sharedScopes.length > 0) {
-    arms.push(
-      `(role = 'broad' AND scope IN (${sharedScopes.map(() => '?').join(', ')}))`,
-    )
-    parameters.push(...sharedScopes)
-  }
-  if (projectKeys.length > 0) {
-    arms.push(
-      `(role = 'project' AND project_key IN (${projectKeys.map(() => '?').join(', ')}))`,
-    )
-    parameters.push(...projectKeys)
-  }
-  if (arms.length === 0) return []
-  conditions.push(`(${arms.join(' OR ')})`)
+  const parameters: (string | number)[] = [...scopes]
   const excluded = [...exclude]
   if (excluded.length > 0) {
     conditions.push(`id NOT IN (${excluded.map(() => '?').join(', ')})`)
@@ -494,7 +492,7 @@ function crossScopeCandidateIds(
     .prepare(
       `SELECT id FROM memories
         WHERE ${conditions.join(' AND ')}
-        ORDER BY updated_at DESC, importance DESC, id ASC
+        ORDER BY importance DESC, updated_at DESC, id ASC
         LIMIT ?`,
     )
     .all(...parameters)
@@ -1158,7 +1156,7 @@ export function createInjector(
         Number.isFinite(config.crossScopeMinScore)
           ? Math.min(1, Math.max(0, config.crossScopeMinScore))
           : 0.55
-      const cids = crossScopeCandidateIds(deps.db, scopes, projectKeys, selected, L1_CANDIDATE_LIMIT)
+      const cids = crossScopeCandidateIds(deps.db, scopes, selected, CROSS_SCOPE_CANDIDATE_LIMIT)
       if (cids.length > 0) {
         const cRows = loadMemoriesByIds(deps.db, cids)
         const cMap = new Map(cRows.map((row) => [row.id, row]))

@@ -5,6 +5,27 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.3.5 — 2026-11-23
+
+### Fixed
+
+- **Cross-scope recall no longer filters by scope ownership.** Scope records the working directory that
+  was active when a memory was written, not who the knowledge belongs to, so operating knowledge
+  accumulates under whichever repository happened to be open. Measured: 94 of the build-host and
+  deployment memories were `scope='project'`, every one keyed to a single repository, and therefore
+  unreachable from any other project. v0.3.4's channel filtered on `scope IN ('global','user')` and so
+  missed exactly those rows — the `broad` role was a real gap, but the scope was the binding
+  constraint. The channel now reads every active semantic memory the caller may read and lets the
+  stricter relevance threshold (0.55) decide. The project channel still runs first at the looser
+  threshold, so a repository's own context keeps priority, and its picks are excluded here.
+- The candidate pool is bounded by count (800) rather than by recency. Ordering by `updated_at` would
+  have silently dropped the older high-value operating knowledge this channel exists to surface.
+
+### Notes
+
+- Subagent scope isolation is unchanged: a subagent that may not read user-scope memory still cannot
+  receive it through this channel, because the channel honours the caller's scopes even though it
+  ignores scope *ownership*.
 ## 0.3.4 — 2026-11-23
 
 ### Added

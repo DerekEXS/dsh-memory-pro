@@ -1077,13 +1077,15 @@ test('cross-scope recall reaches global knowledge a project channel cannot see',
       scope: 'project',
       kind: 'fact',
       projectKey: 'e:/elsewhere',
+      // Orthogonal to the question: since v0.3.5 another repository's memory is
+      // no longer excluded by scope, so what must keep it out is relevance.
       l0: 'A fact that belongs to a different project entirely',
       l1: 'Must not leak.',
       importance: 0.95,
     })
     const index = createBruteForceIndex()
     index.upsert(db, shared, [1, 0])
-    index.upsert(db, other, [1, 0])
+    index.upsert(db, other, [0, 1])
 
     const injector = createInjector(
       { db, vectorRuntime: () => ({ embedder: makeEmbedder([1, 0]), vectorIndex: index }) },
@@ -1100,7 +1102,7 @@ test('cross-scope recall reaches global knowledge a project channel cannot see',
       'global knowledge is reachable from a project with no memories of its own',
     )
     const all = [...selection.items, ...selection.projectItems, ...selection.sharedItems]
-    assert.equal(all.some((row) => row.id === other), false, 'another project never leaks')
+    assert.equal(all.some((row) => row.id === other), false, 'an off-topic row never leaks')
   } finally {
     db.close()
   }
@@ -1260,6 +1262,96 @@ test('adaptive gating skips turns with no question but never a memory keyword', 
     assert.ok(
       question.projectItems.length + question.sharedItems.length > 0,
       'a short question still receives memory',
+    )
+  } finally {
+    db.close()
+  }
+})
+test('cross-scope recall reaches a project scoped memory of another repository', async () => {
+  const db = makeDb()
+  try {
+    // The measured failure: operating knowledge stamped with the cwd that was
+    // active when it was written, so it is `scope='project'` and keyed to a
+    // different repository. v0.3.4 filtered on `scope IN ('global','user')` and
+    // therefore still missed exactly these rows.
+    const elsewhere = saveMemory(db, {
+      scope: 'project',
+      kind: 'fact',
+      projectKey: 'e:/other-workspace',
+      l0: 'Deploy to the build host by copying packages/sub and installing the profile',
+      l1: 'Operating procedure recorded while working in another repository.',
+      importance: 0.9,
+    })
+    const unrelated = saveMemory(db, {
+      scope: 'project',
+      kind: 'event',
+      projectKey: 'e:/other-workspace',
+      l0: 'a billing incident with no relevance here',
+      l1: 'detail',
+      importance: 0.95,
+    })
+    const index = createBruteForceIndex()
+    index.upsert(db, elsewhere, [1, 0])
+    index.upsert(db, unrelated, [0, 1])
+
+    const injector = createInjector(
+      { db, vectorRuntime: () => ({ embedder: makeEmbedder([1, 0]), vectorIndex: index }) },
+      injectionConfig({ crossScopeMinScore: 0.5, projectMinScore: 1 }),
+    )
+    const selection = await injector.selectFor(
+      makeAgent({ cwd: 'E:/some-third-project' }),
+      'how do I deploy to the build host',
+    )
+
+    assert.deepEqual(
+      selection.sharedItems.map((row) => row.id),
+      [elsewhere],
+      'another repository project memory is reachable, and only when relevant',
+    )
+    assert.equal(
+      selection.sharedItems.some((row) => row.id === unrelated),
+      false,
+      'the strict threshold still keeps off-topic knowledge out',
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('cross-scope recall honours subagent scope isolation', async () => {
+  const db = makeDb()
+  try {
+    const userRow = saveMemory(db, {
+      scope: 'user',
+      kind: 'lesson',
+      l0: 'a user scoped operating lesson about deployment',
+      l1: 'detail',
+      importance: 0.95,
+    })
+    const index = createBruteForceIndex()
+    index.upsert(db, userRow, [1, 0])
+    const injector = createInjector(
+      { db, vectorRuntime: () => ({ embedder: makeEmbedder([1, 0]), vectorIndex: index }) },
+      injectionConfig({ crossScopeMinScore: 0.05, projectMinScore: 1, subagentIncludeUser: false }),
+    )
+
+    const root = await injector.selectFor(makeAgent({ cwd: 'E:/repo' }), 'deployment lesson')
+    assert.equal(
+      root.sharedItems.some((row) => row.id === userRow),
+      true,
+      'the root agent reads user scope',
+    )
+
+    // A subagent without `subagentIncludeUser` must not gain user memory through
+    // the new channel either: the isolation rule is about the reader, not the path.
+    const sub = await injector.selectFor(
+      makeAgent({ cwd: 'E:/repo', delegationDepth: 1 }),
+      'deployment lesson',
+    )
+    assert.equal(
+      sub.sharedItems.some((row) => row.id === userRow),
+      false,
+      'subagent isolation is preserved by the new channel',
     )
   } finally {
     db.close()
