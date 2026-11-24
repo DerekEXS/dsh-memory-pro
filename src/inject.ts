@@ -1,4 +1,4 @@
-﻿/**
+/**
  * L1 memory injection (design §13, §17.5, R11): one curated memory block per
  * user turn, delivered as an injected user message at `agent/pre-step`.
  *
@@ -1071,7 +1071,7 @@ export function createInjector(
       pool?: string[]
       projectKey?: string | null
     } = { tiers: [1] },
-  ): Promise<{ row: MemoryRow; score: number }[] | null> {
+  ): Promise<{ row: MemoryRow; score: number; rawVector: number | null }[] | null> {
     const runtime = vectorRuntime()
     const embedder = runtime?.embedder ?? null
     if (runtime === null || embedder === null) return null
@@ -1120,10 +1120,16 @@ export function createInjector(
       vectorHits.filter((hit) => allowed.has(hit.id)),
     ])
     const ranked = normalizeScores(fused.map((row) => ({ id: row.id, score: row.score })))
-    const rows: { row: MemoryRow; score: number }[] = []
+    // The raw cosine is carried out unchanged: the fused score is min-max normalised
+    // across the batch, so it cannot tell a strong semantic match from the best of a
+    // bad set. The absolute gate needs the unnormalised value.
+    const rawById = new Map(vectorHits.map((hit) => [hit.id, hit.score]))
+    const rows: { row: MemoryRow; score: number; rawVector: number | null }[] = []
     for (const row of ranked) {
       const meta = rowsById.get(row.id)
-      if (meta !== undefined) rows.push({ row: meta, score: row.score })
+      if (meta !== undefined) {
+        rows.push({ row: meta, score: row.score, rawVector: rawById.get(row.id) ?? null })
+      }
     }
     return rows
   }
@@ -1300,7 +1306,7 @@ export function createInjector(
         // matches), which is a question the batch cannot distort. `crossScopeMinScore`
         // still orders what survives.
         const terms = queryTerms(userMessage)
-        const scoreById = new Map(cRanked?.map((entry) => [entry.row.id, entry.score]) ?? [])
+        const entryById = new Map(cRanked?.map((entry) => [entry.row.id, entry]) ?? [])
         const picked =
           cRanked === null
             ? []
@@ -1308,12 +1314,12 @@ export function createInjector(
                 .map((entry) => entry.row)
                 .filter((row) => {
                   if (selected.has(row.id)) return false
-                  const score = scoreById.get(row.id) ?? 0
-                  if (score < crossScopeMinScore) return false
+                  const entry = entryById.get(row.id)
+                  if ((entry?.score ?? 0) < crossScopeMinScore) return false
                   return isAbsolutelyRelevant(
                     terms,
                     `${row.l0} ${row.l1}`,
-                    null,
+                    entry?.rawVector ?? null,
                     { minCoverage: 0.2, minCosine: 0.45 },
                   )
                 })

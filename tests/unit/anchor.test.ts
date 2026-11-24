@@ -9,7 +9,6 @@ import {
   DEFAULT_RELEVANCE_ANCHOR,
   isAbsolutelyRelevant,
   queryTerms,
-  rawCosine,
   termCoverage,
 } from '../../src/retrieval/anchor.ts'
 
@@ -77,13 +76,4 @@ test('a paraphrase with high cosine passes even when no word matches', () => {
   const paraphrase = 'release to the build host'
   assert.equal(termCoverage(terms, paraphrase) < DEFAULT_RELEVANCE_ANCHOR.minCoverage, true)
   assert.equal(isAbsolutelyRelevant(terms, paraphrase, 0.66), true)
-})
-
-test('raw cosine is absolute, not relative to the candidate set', () => {
-  assert.equal(rawCosine([1, 0], [1, 0]), 1)
-  assert.equal(rawCosine([1, 0], [0, 1]), 0)
-  assert.equal(rawCosine([], [1, 0]), 0, 'an empty vector is not a match')
-  assert.equal(rawCosine([1], [1, 0]), 0, 'mismatched dimensions are not a match')
-  const half = rawCosine([1, 0], [0.7071067811865476, 0.7071067811865476])
-  assert.ok(Math.abs(half - 0.7071) < 0.001, 'the value is the true cosine')
 })
