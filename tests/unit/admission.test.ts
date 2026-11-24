@@ -1,0 +1,133 @@
+﻿/**
+ * Admission is the structural half of the fix. These tests pin the two mechanisms that carry
+ * it — the quote check and the decision veto — and the two ways each was found to leak.
+ */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  admitByGrounding,
+  admissionRefusal,
+  hasNegatedPrefix,
+  isNonConsentClause,
+  sentencesSpanning,
+  splitClauses,
+} from '../../src/model/admission.ts'
+import type { Candidate } from '../../src/model/extractor.ts'
+import type { ExtractionTurn } from '../../src/model/prompts.ts'
+
+function candidate(overrides: Partial<Candidate> = {}): Candidate {
+  return {
+    kind: 'fact',
+    l0: 'summary',
+    l1: 'body',
+    importance: 0.6,
+    confidence: 0.6,
+    tags: [],
+    keep: true,
+    ...overrides,
+  }
+}
+
+const userTurn = (text: string): ExtractionTurn => ({ role: 'user', text })
+
+test('a candidate whose quote is nowhere in the input is dropped', () => {
+  const messages = [userTurn('先保留这个字段')]
+  const kept = admitByGrounding(
+    [candidate({ kind: 'decision', grounding: '决定删除该字段' })],
+    messages,
+  )
+  assert.deepEqual(kept, [])
+})
+
+test('an empty quote is dropped rather than matching everything', () => {
+  // `String.includes('')` is true for every message, so this branch is the one way the
+  // check could be defeated trivially.
+  const messages = [userTurn('随便什么')]
+  assert.deepEqual(admitByGrounding([candidate({ grounding: '' })], messages), [])
+  assert.deepEqual(admitByGrounding([candidate()], messages), [], 'absent grounding too')
+})
+
+test('a user-grounded candidate is kept', () => {
+  const messages = [userTurn('就按 B 来，用 journald')]
+  const kept = admitByGrounding(
+    [candidate({ kind: 'decision', grounding: '就按 B 来' })],
+    messages,
+  )
+  assert.equal(kept.length, 1)
+})
+
+test('the failure: a question never becomes a decision', () => {
+  const messages = [userTurn('要我现在回滚吗')]
+  const refusal = admissionRefusal(
+    candidate({ kind: 'decision', grounding: '要我现在回滚吗' }),
+    messages,
+  )
+  assert.match(String(refusal), /not a decision/)
+})
+
+test('a refusal is not consent, even when the quote is a fragment of it', () => {
+  // The partial quote "删除 visibility" sits inside "不要删除 visibility 字段"; judging the
+  // fragment alone would miss the refusal.
+  const messages = [userTurn('不要删除 visibility 字段')]
+  const refusal = admissionRefusal(
+    candidate({ kind: 'decision', grounding: '删除 visibility' }),
+    messages,
+  )
+  assert.match(String(refusal), /not a decision/)
+})
+
+test('quoting the assistant in order to reject it is not consent', () => {
+  const messages = [userTurn('你说的「决定删除该列」我不要，先留着')]
+  const refusal = admissionRefusal(
+    candidate({ kind: 'decision', grounding: '决定删除该列' }),
+    messages,
+  )
+  assert.match(String(refusal), /not a decision/)
+})
+
+test('a statement of consent survives the veto', () => {
+  const messages = [userTurn('就这么办，按 B 来')]
+  assert.equal(
+    admissionRefusal(candidate({ kind: 'decision', grounding: '就这么办，按 B 来' }), messages),
+    null,
+  )
+})
+
+test('a question that carries a constraint is still a fact', () => {
+  // The veto only applies to `decision`; the fact survives and keeps the constraint.
+  const messages = [userTurn('能不能改用 journald？')]
+  const kept = admitByGrounding([candidate({ kind: 'fact', grounding: 'journald' })], messages)
+  assert.equal(kept.length, 1)
+})
+
+test('an affirmative imperative is not read as a refusal', () => {
+  // "别忘了" and "don't forget" are the shipped remember-trigger defaults; suppressing them
+  // would disable the feature the guard protects.
+  assert.equal(isNonConsentClause('别忘了删除该列'), false)
+  assert.equal(isNonConsentClause("don't forget to delete it"), false)
+  assert.equal(isNonConsentClause('不要删除该列'), true)
+})
+
+test('the force-keep negation check looks at what precedes the trigger, not the clause start', () => {
+  // "密码不要记住" begins with "密码", so a clause-start check reads it as consent. The
+  // force-keep question is different: what comes immediately before the trigger phrase.
+  const clause = '密码不要记住'
+  const at = clause.indexOf('记住')
+  assert.equal(isNonConsentClause(clause), false, 'clause-start check misses it')
+  assert.equal(hasNegatedPrefix(clause, at), true, 'prefix check catches it')
+
+  const affirmative = '这个可以记住'
+  assert.equal(hasNegatedPrefix(affirmative, affirmative.indexOf('记住')), false)
+})
+
+test('a long quote is judged by every sentence it spans', () => {
+  // Many stored quotes run past 100 characters, so spanning is normal.
+  const text = '先说结论：这版不改。要我现在回滚吗？还是留到下一版？'
+  const sentences = sentencesSpanning(text, '这版不改。要我现在回滚吗')
+  assert.equal(sentences.length >= 2, true, 'the verdict covers more than one sentence')
+  assert.equal(
+    sentences.some((sentence) => isNonConsentClause(sentence)),
+    true,
+    'the question inside the span is caught',
+  )
+})

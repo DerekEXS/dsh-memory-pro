@@ -184,6 +184,7 @@ const TWO_MEMORIES = JSON.stringify({
       importance: 0.7,
       confidence: 0.9,
       tags: ['typescript'],
+      grounding: 'the repo is typescript',
     },
   ],
 })
@@ -202,7 +203,7 @@ test('a finished turn is extracted and stored with provenance', async () => {
       fakeAgent({
         sessionId: 'session-1',
         messages: [
-          message('m1', 'user', 'We use pnpm here.'),
+          message('m1', 'user', 'We use pnpm here. The repo is TypeScript.'),
           message('m2', 'assistant', 'Understood, pnpm it is.'),
         ],
       }),
@@ -230,10 +231,12 @@ test('a finished turn is extracted and stored with provenance', async () => {
         messageIds: ['m1', 'm2'],
         grounding: 'we use pnpm here',
       })
-      // A candidate without grounding keeps the original provenance shape.
+      // v0.5.1: a candidate without grounding is not stored at all, so every stored row
+      // carries one. Provenance keeps the quote so a later reader can check it.
       assert.deepEqual(JSON.parse(String(rows[1].provenance)), {
         sessionId: 'session-1',
         messageIds: ['m1', 'm2'],
+        grounding: 'the repo is typescript',
       })
     } finally {
       db.close()
@@ -248,7 +251,9 @@ test('a finished turn is extracted and stored with provenance', async () => {
     assert.match(request.system ?? '', /at most 5 memories/i)
     assert.equal(request.messages[0].role, 'user')
     assert.match(request.messages[0].content[0].text ?? '', /\[user\] We use pnpm here\./)
-    assert.match(request.messages[0].content[0].text ?? '', /\[assistant\] Understood/)
+    // v0.5.1: the assistant's own reply is not fed to the extractor. It is context, not a
+    // knowledge source — an assistant turn cannot become a memory.
+    assert.doesNotMatch(request.messages[0].content[0].text ?? '', /\[assistant\]/)
     assert.deepEqual(harness.warnings, [], 'a healthy extraction logs nothing')
   } finally {
     harness.dispose()
@@ -365,7 +370,7 @@ test('a malformed model response logs a short, safe error', async () => {
       fakeAgent({
         sessionId: 'session-1',
         messages: [
-          message('m1', 'user', 'We use pnpm here.'),
+          message('m1', 'user', 'We use pnpm here. The repo is TypeScript.'),
           message('m2', 'assistant', 'Understood.'),
         ],
       }),
@@ -397,7 +402,7 @@ test('an unavailable extraction model degrades without breaking the turn', async
       fakeAgent({
         sessionId: 'session-1',
         messages: [
-          message('m1', 'user', 'We use pnpm here.'),
+          message('m1', 'user', 'We use pnpm here. The repo is TypeScript.'),
           message('m2', 'assistant', 'Understood.'),
         ],
       }),

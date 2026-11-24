@@ -281,25 +281,50 @@ test('buildExtractionSystemPrompt falls back to the default cap for non-finite v
   assert.match(buildExtractionSystemPrompt(Number.POSITIVE_INFINITY), /at most 5 memories/i)
 })
 
-test('buildExtractionUserText labels turns and truncates to maxChars', () => {
+test('buildExtractionUserText labels turns and reports which ones it kept', () => {
   const turns = [
     { role: 'user' as const, text: 'hello' },
     { role: 'assistant' as const, text: 'hi' },
   ]
 
-  assert.equal(buildExtractionUserText({ turns, maxChars: 1000 }), '[user] hello\n\n[assistant] hi')
+  assert.equal(buildExtractionUserText({ turns, maxChars: 1000 }).text, '[user] hello\n\n[assistant] hi')
   assert.equal(
     buildExtractionUserText({
       turns: [{ role: 'user' as const, text: '   ' }, ...turns],
       maxChars: 1000,
-    }),
+    }).text,
     '[user] hello\n\n[assistant] hi',
     'blank turns are dropped',
   )
 
   const truncated = buildExtractionUserText({ turns, maxChars: 20 })
-  assert.ok(truncated.length <= 20)
-  assert.equal(truncated, '[assistant] hi', 'the newest turn is kept')
+  assert.ok(truncated.text.length <= 20)
+  assert.equal(truncated.text, '[assistant] hi', 'the newest turn is kept')
+
+  // The reported set is what admission compares a quote against: a turn the budget dropped
+  // was never shown to the model, so a quote from it cannot have been copied.
+  const budgeted = buildExtractionUserText({ turns, maxChars: 14 })
+  assert.deepEqual(
+    budgeted.turns.map((turn) => turn.role),
+    ['assistant'],
+    'the dropped user turn is not reported',
+  )
+  assert.equal(budgeted.text, '[assistant] hi')
+
+  // When not even one turn fits, the tail is kept and the reported turn carries the
+  // truncated text — comparing against the full text would accept quotes from the cut part.
+  const tail = buildExtractionUserText({ turns, maxChars: 10 })
+  assert.equal(tail.turns.length, 1)
+  assert.equal(tail.turns[0]?.text, tail.text, 'the reported text is the truncated one')
+})
+
+test('buildExtractionUserText keeps message ids for provenance', () => {
+  const built = buildExtractionUserText({
+    turns: [{ role: 'user', text: '就按 B 来', id: 'm-42' }],
+    maxChars: 1000,
+  })
+  assert.equal(built.turns[0]?.id, 'm-42')
+  assert.equal(built.turns[0]?.role, 'user')
 })
 
 test('extract returns no candidates when extraction is disabled', async () => {

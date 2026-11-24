@@ -18,7 +18,8 @@ import { runSemantic, type SemanticConfig, type SemanticStats } from './dream/se
 import { createTurnCollector, createTurnQueue, readAgentMessages, type TurnPayload } from './events.ts'
 import { MEMORY_USAGE_TEXT, createInjector, type PreStepDecision } from './inject.ts'
 import { createEmbedder, type Embedder } from './model/embedding.ts'
-import { attributeDecisions } from './model/attribution.ts'
+import { admitByGrounding } from './model/admission.ts'
+import { buildExtractionUserText, type ExtractionTurn } from './model/prompts.ts'
 import { decideAdmission, decideDedup, type CandidateRef, type DedupDecision } from './model/dedupe.ts'
 import {
   createExtractor,
@@ -748,6 +749,14 @@ interface PersistDeps {
   payload: TurnPayload
   /** Candidates returned by the extractor. */
   candidates: readonly Candidate[]
+  /**
+   * The messages the model actually saw, after redaction.
+   *
+   * Admission compares a candidate's quote against these, not against the unredacted
+   * originals: a quote containing a secret would otherwise be rejected even though the model
+   * was shown the placeholder.
+   */
+  admittedMessages: readonly ExtractionTurn[]
   /** Resolved extraction tuning. */
   extraction: PluginConfig['extraction']
   /** Similarity search, or `null` when embedding is unavailable. */
@@ -1192,25 +1201,30 @@ function applyPreparedWrites(
  * @throws {Error} when a batch write fails; the transaction is rolled back first.
  */
 async function persistCandidates(deps: PersistDeps): Promise<void> {
-  const { db, ctx, payload, candidates, extraction, similarity, generate } = deps
+  const { db, ctx, payload, candidates, admittedMessages, extraction, similarity, generate } = deps
+  void admittedMessages
   // A trigger word outranks the extractor's own noise verdict for the whole
   // turn and raises the importance floor. The mapped copy is only used for
   // admission: `memoryInputOf` builds the stored input field by field, so
   // `keep` never leaks into the store.
-  // A decision that cannot be attributed to the user is demoted before admission.
-  // Prompt wording alone was not enough: one working session produced 60 `decision`
-  // rows, most of them the assistant's own choices, and one of them was later read as
-  // the owner's approval. This is the same principle as the pool/tier trigger — the
-  // invariant is enforced where the write happens, not where the intent is described.
-  const attributed = attributeDecisions(candidates, payload.text)
+  // Every candidate must quote something the model was actually given. The collector already
+  // filtered by `role`, so this is not a speaker question any more — it is "did you copy this
+  // from the input", and a quote invented or carried over from another turn fails here.
+  //
+  // Demotion is gone on purpose. v0.5.0 turned an unattributable `decision` into a `fact`
+  // and the same sentence was injected verbatim, which changed the label and nothing else.
+  const grounded = admitByGrounding(candidates, deps.admittedMessages)
+  // forceKeep raises the importance floor and overrides the extractor's own keep verdict. It
+  // does not bypass grounding: "记住这个" is an instruction to remember, not permission to
+  // remember things the user never said.
   const considered =
     payload.forceKeep === true
-      ? attributed.map((candidate) => ({
+      ? grounded.map((candidate) => ({
           ...candidate,
           keep: true,
           importance: Math.max(candidate.importance, 0.7),
         }))
-      : attributed
+      : grounded
   const admitted = considered.filter((candidate) =>
     decideAdmission(candidate, extraction.admission),
   )
@@ -2117,12 +2131,39 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       try {
         // Order is a hard constraint (design §8.1/§11.5): the extractor must
         // only ever receive the sanitized text.
-        const sanitized = await replaceSecrets(
-          payload.text,
-          scanSecrets(payload.text),
-          autoCaptureHook,
-          JSON.stringify({ sessionId: payload.sessionId, messageIds: payload.messageIds }),
+        // Redact per message, not per blob: admission compares a candidate's quote against
+        // the messages the model saw, and the model saw redacted text. Comparing against the
+        // unredacted originals would reject every quote that happened to contain a secret —
+        // or, worse, accept one the model could not have produced.
+        const sanitizedMessages = await Promise.all(
+          (payload.messages ?? []).map(async (message) => ({
+            ...message,
+            ...(await (async () => {
+              const result = await replaceSecrets(
+                message.text,
+                scanSecrets(message.text),
+                autoCaptureHook,
+                JSON.stringify({ sessionId: payload.sessionId, messageId: message.id }),
+              )
+              return { text: result.text, degraded: result.degraded }
+            })()),
+          })),
         )
+        const degradedTotal = sanitizedMessages.reduce(
+          (sum, message) => sum + (typeof message.degraded === 'number' ? message.degraded : 0),
+          0,
+        )
+        // No budget here: `payload.text` was already trimmed by the collector, so the
+        // message set arriving here is the already-kept set.
+        const rebuilt = buildExtractionUserText({
+          turns: sanitizedMessages,
+          maxChars: Number.POSITIVE_INFINITY,
+        })
+        // The message texts are already redacted, so the assembled fragment needs no second
+        // pass — running one would find nothing and report `degraded: 0`, hiding a vault
+        // fallback that actually happened.
+        const sanitized = { text: rebuilt.text, degraded: degradedTotal }
+        const admittedMessages = rebuilt.turns
         // A capture the caller asked for but did not get (no hook yet, or a
         // vault failure) is reported once per turn. Only the count travels: the
         // hook's error may quote the value it was handed.
@@ -2152,6 +2193,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           ctx,
           payload,
           candidates,
+          admittedMessages,
           extraction,
           similarity: similarityFor(),
           generate,

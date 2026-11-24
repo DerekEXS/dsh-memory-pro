@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Turn assembly and the debounced extraction queue (design §8.1, M3).
  *
  * `agent/turn-stopping` fires once per finished turn, but a session produces
@@ -25,6 +25,7 @@
 // program so `src/index.ts` can register the handler against the real payload.
 import type {} from '@deepseek-ai/dsh-agent'
 import { MEMORY_CONTEXT_KIND } from './constants.ts'
+import { hasAffirmativeTrigger } from './model/admission.ts'
 import { buildExtractionUserText, type ExtractionTurn } from './model/prompts.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 
@@ -32,8 +33,16 @@ import { normalizeProjectKey } from './util/project-key.ts'
 export interface TurnPayload {
   /** Session the turn belongs to; also the debounce key. */
   sessionId: string
-  /** Labelled user/assistant text of the turn. */
+  /** Labelled text of the turn, as handed to the extractor. */
   text: string
+  /**
+   * The messages that actually reached the extractor, after the role filter and the length
+   * budget.
+   *
+   * Admission compares a candidate's quote against this. A quote from a message the budget
+   * dropped cannot have been copied from what the model saw, so it must not pass.
+   */
+  messages: ExtractionTurn[]
   /** Ids of the messages the text came from, in conversation order. */
   messageIds: string[]
   /** DSH agent id, carried into provenance when known. */
@@ -115,6 +124,56 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * @param payload Caller payload.
  * @returns A detached, normalized payload, or `undefined` when unusable.
  */
+/** Deduplication key of one extracted message. */
+function messageKey(message: ExtractionTurn): string {
+  return message.id === undefined || message.id === ''
+    ? `${message.role}\u0000${message.text}`
+    : `id\u0000${message.id}`
+}
+
+/**
+ * Copy the messages of a queued payload.
+ *
+ * @param messages Payload messages, possibly absent on an older entry.
+ * @returns A fresh array; empty when there is nothing to copy.
+ */
+function detachMessages(messages: ExtractionTurn[] | undefined): ExtractionTurn[] {
+  const out: ExtractionTurn[] = []
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message === null || typeof message !== 'object') continue
+    const text = typeof message.text === 'string' ? message.text.trim() : ''
+    if (text === '') continue
+    const role = message.role === 'assistant' ? 'assistant' : 'user'
+    const id = nonEmptyString(message.id)
+    out.push({ role, text, ...(id === undefined ? {} : { id }) })
+  }
+  return out
+}
+
+/**
+ * Merge two message lists, first occurrence winning and order preserved.
+ *
+ * Anonymous messages deduplicate on role and text; messages with an id deduplicate on the id
+ * alone, so a re-collected message replaces nothing and a genuinely new one is appended.
+ *
+ * @param into Earlier list.
+ * @param next Later list.
+ * @returns Merged list.
+ */
+function mergeMessages(
+  into: ExtractionTurn[] | undefined,
+  next: ExtractionTurn[] | undefined,
+): ExtractionTurn[] {
+  const out = detachMessages(into)
+  const seen = new Set(out.map(messageKey))
+  for (const message of detachMessages(next)) {
+    const key = messageKey(message)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(message)
+  }
+  return out
+}
 function detachPayload(payload: TurnPayload): TurnPayload | undefined {
   if (!isRecord(payload)) return undefined
   const sessionId = nonEmptyString(payload.sessionId)
@@ -127,6 +186,7 @@ function detachPayload(payload: TurnPayload): TurnPayload | undefined {
   const detached: TurnPayload = {
     sessionId,
     text: typeof payload.text === 'string' ? payload.text.trim() : '',
+    messages: detachMessages(payload.messages),
     messageIds,
   }
   if (payload.scopeHint === 'user' || payload.scopeHint === 'project') {
@@ -455,26 +515,30 @@ export function createTurnCollector(deps: TurnCollectorDeps): {
         if (role !== 'user' && role !== 'assistant') continue
         const text = typeof message.text === 'string' ? message.text.trim() : ''
         if (text === '') continue
-        turns.push({ role, text })
         const id = nonEmptyString(message.id)
+        turns.push({ role, text, ...(id === undefined ? {} : { id }) })
         if (id !== undefined && !messageIds.includes(id)) messageIds.push(id)
       }
       if (turns.length < threshold) return
 
-      const text = buildExtractionUserText({ turns, maxChars }).trim()
-      if (text === '') return
-
-      // Only the user's own words may force a write: an assistant's "已记住" or
-      // a sentence starting with "Note that" is not an explicit instruction to
-      // remember. The extraction text itself still carries every role.
-      const userText = turns
+      // What the extractor is fed, and what admission compares against, is the same set:
+      // the user's own messages, plus this turn's assistant messages only when the user
+      // asked to remember them. The assistant's reasoning is context, not a knowledge
+      // source — that is the whole fix, and it is decided here rather than reconstructed
+      // later from labels inside a single blob of text.
+      const turnUserText = turns
         .filter((turn) => turn.role === 'user')
         .map((turn) => turn.text)
         .join('\n')
-        .toLowerCase()
-      const forceKeep = (deps.triggerWords ?? []).some(
-        (word) => word.trim() !== '' && userText.includes(word.toLowerCase()),
-      )
+      // Decided per turn, not per queue entry: a payload may merge several turns during the
+      // debounce window, and "记住这个" in an earlier turn must not open the assistant's
+      // input for a later one.
+      const keepOpen = hasAffirmativeTrigger(turnUserText, deps.triggerWords)
+      const included = keepOpen ? turns : turns.filter((turn) => turn.role === 'user')
+      const built = buildExtractionUserText({ turns: included, maxChars })
+      const text = built.text.trim()
+      if (text === '') return
+      const forceKeep = keepOpen
 
       const header = session?.header
       const agentId = nonEmptyString(agent.id)
@@ -493,6 +557,7 @@ export function createTurnCollector(deps: TurnCollectorDeps): {
       deps.queue.push({
         sessionId,
         text,
+        messages: built.turns,
         messageIds,
         scopeHint: projectKey === undefined ? 'user' : 'project',
         ...(agentId === undefined ? {} : { agentId }),

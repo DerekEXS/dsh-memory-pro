@@ -1,0 +1,271 @@
+/**
+ * Admission for extracted candidates: is the quote something the model was actually given?
+ *
+ * This replaces the speaker-attribution guard that shipped in v0.5.0. That guard tried to
+ * recover who spoke from a text regex over a concatenated fragment, and every hole it had
+ * came from that: a label quoted inside a turn, a label cut off by the length budget, an
+ * unlabelled turn assumed to be the user. The caller now filters by `role` before building
+ * the fragment, so the question here is narrower and answerable: **does the quote appear in
+ * the text that was sent?**
+ *
+ * Two things this deliberately does not do:
+ *
+ * - It does not try to prove consent. It cannot. A user turn can ask a question, quote the
+ *   assistant in order to reject it, or state the opposite of what the candidate claims.
+ *   {@link isNonConsentClause} catches the two shapes that actual failures produced, and is
+ *   labelled a heuristic wherever it is used.
+ * - It does not demote. A candidate that fails admission is dropped. Demotion was tried in
+ *   v0.5.0: the row became `kind='fact'` but the sentence still entered the store and was
+ *   injected verbatim, which changed the label and nothing else.
+ */
+import type { Candidate } from './extractor.ts'
+import type { ExtractionTurn } from './prompts.ts'
+
+/**
+ * Clause boundaries used to locate the sentence a quote sits in.
+ *
+ * Commas are included: "这个可以记住，密码不要记住" is one sentence by full-stop rules and
+ * two clauses by meaning, and the force-keep negation check needs the second one.
+ */
+export const CLAUSE_BOUNDARIES: readonly string[] = [
+  '。', '！', '？', '!', '?', '.', '；', ';', '\n', '，', ',', '、',
+]
+
+/** Sentence-final punctuation only; a question is a sentence, not a clause. */
+const SENTENCE_FINAL: readonly string[] = ['。', '！', '？', '!', '?', '；', ';', '\n']
+
+/**
+ * Markers that turn a clause into a question, matched anywhere in the clause.
+ *
+ * A closed set means this is a filter, not a consent detector. Anything outside it passes:
+ * rhetorical questions, indirect speech acts, negation mid-clause, languages not listed.
+ * That limit is stated in the design (§6) rather than papered over.
+ */
+export const QUESTION_MARKERS: readonly string[] = [
+  '吗', '呢', '要不要', '是不是', '能不能', '好不好', '可不可以', '是否', '怎么', '如何',
+  'shall i', 'should i', 'could you', 'would you', 'do you want', 'should we', 'what about',
+]
+
+/**
+ * Markers that make a clause a refusal, matched only at its start.
+ *
+ * Only at the start because "我同意删，但不接受这个顺序" opens with agreement — scanning the
+ * whole clause for a negation word would reject the consent it actually contains.
+ */
+export const REFUSAL_MARKERS: readonly string[] = [
+  '不要', '别', '不想', '拒绝', '不能', '不可', '不必', '勿', '不用', '不需要', '没必要',
+  'never', "don't", 'do not', 'no need', 'not going to', 'no,',
+]
+
+/**
+ * Imperative memory phrases that begin with a negation word but mean the opposite.
+ *
+ * "别忘了" and "don't forget" are the shipped defaults for the remember trigger, and a naive
+ * clause-start check would suppress them — the guard would disable the feature it protects.
+ */
+export const AFFIRMATIVE_IMPERATIVES: readonly string[] = [
+  '别忘了', '别忘记', '不要忘记', '不要忘了',
+  "don't forget", 'do not forget', 'never forget',
+]
+
+/**
+ * Split text on a boundary set, keeping the boundary character attached to its piece.
+ *
+ * @param text Any text.
+ * @param boundaries Characters that end a piece.
+ * @returns Pieces in order, trimmed, empties removed.
+ */
+function splitOn(text: string, boundaries: ReadonlySet<string>): string[] {
+  const pieces: string[] = []
+  let current = ''
+  for (const char of text) {
+    current += char
+    if (boundaries.has(char)) {
+      pieces.push(current.trim())
+      current = ''
+    }
+  }
+  const tail = current.trim()
+  if (tail !== '') pieces.push(tail)
+  return pieces.filter((piece) => piece !== '')
+}
+
+/**
+ * Split text into clauses, keeping the boundary characters attached to their clause.
+ *
+ * @param text Any text.
+ * @returns Clauses in order, trimmed, empties removed.
+ */
+export function splitClauses(text: string): string[] {
+  return splitOn(text, new Set(CLAUSE_BOUNDARIES))
+}
+
+/**
+ * Split text into sentences, keeping the boundary characters attached.
+ *
+ * @param text Any text.
+ * @returns Sentences in order, trimmed, empties removed.
+ */
+export function splitSentences(text: string): string[] {
+  return splitOn(text, new Set(SENTENCE_FINAL))
+}
+
+/**
+ * Whether one clause reads as a question or a prohibition.
+ *
+ * @param clause Clause text.
+ * @returns `true` when the clause matches a non-consent shape.
+ */
+export function isNonConsentClause(clause: string): boolean {
+  const lower = clause.toLowerCase().trim()
+  if (lower === '') return false
+  // "别忘了删除该列" starts with a negation word and asks the reader to do something;
+  // treating it as a refusal would suppress the shipped remember-trigger defaults.
+  if (AFFIRMATIVE_IMPERATIVES.some((phrase) => lower.startsWith(phrase.toLowerCase()))) {
+    return false
+  }
+  if (QUESTION_MARKERS.some((marker) => lower.includes(marker))) return true
+  return REFUSAL_MARKERS.some((marker) => lower.startsWith(marker))
+}
+
+/**
+ * Whether the text immediately before a match is a negation.
+ *
+ * This is the force-keep question, and it is a different question from
+ * {@link isNonConsentClause}: "密码不要记住" is a refusal whose negation sits in the middle,
+ * not at the start, so a clause-start check would read it as consent. The test is what
+ * precedes the trigger phrase, not how the clause begins.
+ *
+ * @param text Full clause text.
+ * @param matchIndex Index where the trigger phrase starts.
+ * @returns `true` when the prefix ends with a negation word.
+ */
+export function hasNegatedPrefix(text: string, matchIndex: number): boolean {
+  const prefix = text.slice(0, Math.max(0, matchIndex)).toLowerCase().trimEnd()
+  if (prefix === '') return false
+  return REFUSAL_MARKERS.some((marker) => prefix.endsWith(marker))
+}
+
+/**
+ * Whether a quote is immediately followed by a negation inside its clause.
+ *
+ * Covers "你说的「决定删除该列」我不要" — the consent word is quoted and then rejected, so a
+ * clause-start check sees only "你说的" and reads it as agreement.
+ *
+ * @param clause Clause containing the quote.
+ * @param quote The quote, already known to appear in `clause`.
+ * @returns `true` when a negation follows the quote within the same clause.
+ */
+export function isNegatedAfter(clause: string, quote: string): boolean {
+  const lower = clause.toLowerCase()
+  const at = lower.indexOf(quote.toLowerCase())
+  if (at < 0) return false
+  const tail = lower.slice(at + quote.length)
+  return REFUSAL_MARKERS.some((marker) => {
+    const nearest = tail.indexOf(marker)
+    return nearest >= 0 && nearest <= 6
+  })
+}
+
+/**
+ * Whether any trigger word appears in a non-negated position.
+ *
+ * This is the force-keep question: "记住这个" asks to remember, "不要记住" does not. The
+ * check is on what precedes each match (`hasNegatedPrefix`), so a negation later in the
+ * sentence cannot cancel an earlier instruction and vice versa.
+ *
+ * @param text User text for one turn.
+ * @param words Configured trigger words.
+ * @returns `true` when at least one trigger appears un-negated.
+ */
+export function hasAffirmativeTrigger(
+  text: string,
+  words: readonly string[] | undefined,
+): boolean {
+  const lower = text.toLowerCase()
+  for (const word of words ?? []) {
+    const needle = word.trim().toLowerCase()
+    if (needle === '') continue
+    let from = 0
+    for (;;) {
+      const at = lower.indexOf(needle, from)
+      if (at < 0) break
+      if (!hasNegatedPrefix(lower, at)) return true
+      from = at + needle.length
+    }
+  }
+  return false
+}
+
+/**
+ * Every sentence the quoted range of `text` touches.
+ *
+ * A quote may be a fragment of one sentence, and it may span several — measured on the
+ * stored data, many quotes run past 100 characters with a hard cap of 200, so
+ * spanning is the normal case rather than the exception. Judging only "the sentence that
+ * contains it" is undefined for those, which is why this returns all of them.
+ *
+ * @param text Full message text.
+ * @param quote Quote to locate; must already be known to appear in `text`.
+ * @returns Sentences overlapping the quote, or every sentence when the quote is not found.
+ */
+export function sentencesSpanning(text: string, quote: string): string[] {
+  const lowerText = text.toLowerCase()
+  const start = lowerText.indexOf(quote.toLowerCase())
+  if (start < 0) return splitSentences(text)
+  const end = start + quote.length
+  const sentences = splitSentences(text)
+  const hits: string[] = []
+  let offset = 0
+  for (const sentence of sentences) {
+    const from = offset
+    const to = from + sentence.length
+    offset = to
+    if (to > start && from < end) hits.push(sentence)
+  }
+  return hits.length > 0 ? hits : sentences
+}
+
+/**
+ * Why one candidate was rejected, for tests and logs.
+ *
+ * @param candidate Extracted candidate.
+ * @param messages Messages actually sent to the extractor.
+ * @returns A rejection reason, or `null` when the candidate is admitted.
+ */
+export function admissionRefusal(
+  candidate: Candidate,
+  messages: readonly ExtractionTurn[],
+): string | null {
+  const quote = (candidate.grounding ?? '').trim()
+  // An empty quote satisfies `String.includes('')` for every message — the one way this
+  // check could be trivially defeated, and a branch the parser genuinely produces.
+  if (quote === '') return 'no grounding'
+  const lower = quote.toLowerCase()
+  const hit = messages.find(
+    (message) => typeof message.text === 'string' && message.text.toLowerCase().includes(lower),
+  )
+  if (hit === undefined) return 'grounding not in the input'
+  // Only `decision` carries an authorization meaning; a question that states a constraint
+  // becomes a `fact`, where it is harmless.
+  if (candidate.kind !== 'decision') return null
+  const offending = sentencesSpanning(hit.text, quote).find(
+    (sentence) => isNonConsentClause(sentence) || isNegatedAfter(sentence, quote),
+  )
+  if (offending !== undefined) return `not a decision: "${offending.slice(0, 40)}"`
+  return null
+}
+
+/**
+ * Drop every candidate whose quote cannot be found in the text the model was given.
+ *
+ * @param candidates Candidates from the extractor.
+ * @param messages The exact messages sent to the extractor, after redaction.
+ * @returns Candidates that survive admission.
+ */
+export function admitByGrounding(
+  candidates: readonly Candidate[],
+  messages: readonly ExtractionTurn[],
+): Candidate[] {
+  return candidates.filter((candidate) => admissionRefusal(candidate, messages) === null)
+}

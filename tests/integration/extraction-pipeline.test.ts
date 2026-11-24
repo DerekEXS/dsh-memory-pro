@@ -384,6 +384,7 @@ test('a secret in the conversation never reaches the model or the store', async 
           importance: 0.8,
           confidence: 0.9,
           tags: [],
+          grounding: "My API key is",
         },
       ])
     },
@@ -443,6 +444,7 @@ test('a vault hook captures the secret before the model call', async () => {
           importance: 0.8,
           confidence: 0.9,
           tags: [],
+          grounding: "The key is",
         },
       ])
     },
@@ -509,6 +511,7 @@ test('a real automatic capture vaults the secret before the model sees it', asyn
           importance: 0.8,
           confidence: 0.9,
           tags: [],
+          grounding: "The key is",
         },
       ])
     },
@@ -1147,6 +1150,7 @@ test('a low-utility candidate is rejected by admission', async () => {
         importance: 0.1,
         confidence: 0.9,
         tags: [],
+        grounding: 'We use pnpm.',
       },
       {
         kind: 'fact',
@@ -1155,6 +1159,7 @@ test('a low-utility candidate is rejected by admission', async () => {
         importance: 0.8,
         confidence: 0.8,
         tags: ['pnpm'],
+        grounding: 'We use pnpm.',
       },
     ]),
   ])
@@ -1235,6 +1240,7 @@ test('a trigger word forces a keep:false candidate and marks the audit', async (
         importance: 0.1,
         confidence: 0.1,
         tags: [],
+        grounding: '请记住：部署密钥在 vault 里。',
       },
     ]),
   ])
@@ -1274,6 +1280,7 @@ test('an assistant reply alone does not trigger the force-keep bypass', async ()
         importance: 0.9,
         confidence: 0.9,
         tags: [],
+        grounding: '把部署密钥放到 vault 里。',
       },
       {
         keep: true,
@@ -1283,6 +1290,7 @@ test('an assistant reply alone does not trigger the force-keep bypass', async ()
         importance: 0.2,
         confidence: 0.9,
         tags: [],
+        grounding: '把部署密钥放到 vault 里。',
       },
     ]),
   ])
@@ -1336,6 +1344,7 @@ test('a failure mid-batch rolls every write back', async () => {
         importance: 0.8,
         confidence: 0.8,
         tags: [],
+        grounding: 'Remember these two thin',
       },
       {
         kind: 'fact',
@@ -1344,6 +1353,7 @@ test('a failure mid-batch rolls every write back', async () => {
         importance: 0.8,
         confidence: 0.8,
         tags: [],
+        grounding: 'Remember these two thin',
       },
     ]),
   ])

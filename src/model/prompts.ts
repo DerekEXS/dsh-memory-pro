@@ -148,6 +148,27 @@ export interface ExtractionTurn {
   role: 'user' | 'assistant'
   /** Exact turn text, already stripped of injected blocks and tool output. */
   text: string
+  /**
+   * Platform message id, when the message carried one.
+   *
+   * Optional because the collector accepts anonymous payloads (older hosts, test doubles).
+   * Used for provenance and for deterministic merging, never for identity decisions.
+   */
+  id?: string
+}
+
+/** What {@link buildExtractionUserText} actually produced. */
+export interface BuildExtractionUserTextResult {
+  /** The labelled fragment handed to the model. */
+  text: string
+  /**
+   * The turns that actually appear in `text`.
+   *
+   * Admission compares a candidate's quote against this, not against the full input: a turn
+   * dropped by the length budget was never shown to the model, so a quote from it cannot
+   * have been copied from what the model saw.
+   */
+  turns: ExtractionTurn[]
 }
 
 /** Input accepted by {@link buildExtractionUserText}. */
@@ -171,32 +192,43 @@ export interface BuildExtractionUserTextInput {
  * @param input Turns and the character budget.
  * @returns The labelled fragment, or `''` when nothing fits.
  */
-export function buildExtractionUserText(input: BuildExtractionUserTextInput): string {
-  const blocks: string[] = []
+export function buildExtractionUserText(
+  input: BuildExtractionUserTextInput,
+): BuildExtractionUserTextResult {
+  const entries: { turn: ExtractionTurn; block: string }[] = []
   for (const turn of input.turns ?? []) {
-    const text = typeof turn?.text === 'string' ? turn.text.trim() : ''
-    if (text === '') continue
+    const turnText = typeof turn?.text === 'string' ? turn.text.trim() : ''
+    if (turnText === '') continue
     const role = turn.role === 'assistant' ? 'assistant' : 'user'
-    blocks.push(`[${role}] ${text}`)
+    entries.push({
+      turn: { role, text: turnText, ...(typeof turn?.id === 'string' && turn.id !== '' ? { id: turn.id } : {}) },
+      block: `[${role}] ${turnText}`,
+    })
   }
-  if (blocks.length === 0) return ''
+  if (entries.length === 0) return { text: '', turns: [] }
 
   const maxChars = Number.isFinite(input.maxChars)
-    ? Math.max(0, Math.floor(input.maxChars))
+    ? Math.max(0, Math.floor(input.maxChars as number))
     : Number.POSITIVE_INFINITY
-  if (maxChars === 0) return ''
+  if (maxChars === 0) return { text: '', turns: [] }
 
-  let kept: string[] = []
+  let kept: typeof entries = []
   let length = 0
-  for (let index = blocks.length - 1; index >= 0; index -= 1) {
-    const block = blocks[index]
-    const nextLength = kept.length === 0 ? block.length : length + 2 + block.length
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index] as (typeof entries)[number]
+    const nextLength = kept.length === 0 ? entry.block.length : length + 2 + entry.block.length
     if (nextLength > maxChars) break
-    kept = [block, ...kept]
+    kept = [entry, ...kept]
     length = nextLength
   }
-  if (kept.length > 0) return kept.join('\n\n')
+  if (kept.length > 0) {
+    return { text: kept.map((entry) => entry.block).join('\n\n'), turns: kept.map((entry) => entry.turn) }
+  }
 
-  // Not even the newest turn fits: keep the tail of that turn.
-  return blocks[blocks.length - 1].slice(-maxChars)
+  // Not even the newest turn fits: keep the tail of that turn. The reported turn carries the
+  // truncated text, because that is what the model was shown — comparing against the full
+  // text would accept quotes from the part that was cut off.
+  const newest = entries[entries.length - 1] as (typeof entries)[number]
+  const tail = newest.block.slice(-maxChars)
+  return { text: tail, turns: [{ ...newest.turn, text: tail }] }
 }

@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+﻿import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   createTurnCollector,
@@ -104,11 +104,12 @@ function recordingQueue(): TurnQueue & { readonly pushes: TurnPayload[] } {
 test('queue merges repeated pushes of one session into one flush', () => {
   const { queue, scheduler, flushes } = setupQueue()
 
-  queue.push({ sessionId: 's1', text: 'first', messageIds: ['m1'], scopeHint: 'user' })
+  queue.push({ sessionId: 's1', text: 'first', messages: [], messageIds: ['m1'], scopeHint: 'user' })
   assert.equal(scheduler.pendingCount, 1)
   queue.push({
     sessionId: 's1',
     text: 'second',
+    messages: [],
     messageIds: ['m2', 'm1'],
     scopeHint: 'project',
     projectKey: 'E:/repo',
@@ -130,8 +131,8 @@ test('queue merges repeated pushes of one session into one flush', () => {
 test('a debounce merge keeps the trigger-word bypass of a later turn', () => {
   const { queue, scheduler, flushes } = setupQueue()
 
-  queue.push({ sessionId: 's1', text: 'first', messageIds: ['m1'] })
-  queue.push({ sessionId: 's1', text: 'second', messageIds: ['m2'], forceKeep: true })
+  queue.push({ sessionId: 's1', text: 'first', messages: [], messageIds: ['m1'] })
+  queue.push({ sessionId: 's1', text: 'second', messages: [], messageIds: ['m2'], forceKeep: true })
 
   scheduler.runAll()
 
@@ -147,8 +148,8 @@ test('a debounce merge keeps the trigger-word bypass of a later turn', () => {
 test('queue flushes each session separately', () => {
   const { queue, scheduler, flushes } = setupQueue()
 
-  queue.push({ sessionId: 's1', text: 'one', messageIds: ['m1'] })
-  queue.push({ sessionId: 's2', text: 'two', messageIds: ['m2'] })
+  queue.push({ sessionId: 's1', text: 'one', messages: [], messageIds: ['m1'] })
+  queue.push({ sessionId: 's2', text: 'two', messages: [], messageIds: ['m2'] })
   assert.equal(scheduler.pendingCount, 2)
 
   scheduler.runAll()
@@ -166,7 +167,7 @@ test('queue flushes each session separately', () => {
 test('flush(sessionId) fires immediately and cancels its timer', () => {
   const { queue, scheduler, flushes } = setupQueue()
 
-  queue.push({ sessionId: 's1', text: 'one', messageIds: [] })
+  queue.push({ sessionId: 's1', text: 'one', messages: [], messageIds: [] })
   queue.flush('s1')
 
   assert.equal(flushes.length, 1, 'the flush is synchronous')
@@ -180,15 +181,15 @@ test('flush(sessionId) fires immediately and cancels its timer', () => {
 
 test('flush() and flushAll() drain every pending session', () => {
   const first = setupQueue()
-  first.queue.push({ sessionId: 's1', text: 'one', messageIds: [] })
-  first.queue.push({ sessionId: 's2', text: 'two', messageIds: [] })
+  first.queue.push({ sessionId: 's1', text: 'one', messages: [], messageIds: [] })
+  first.queue.push({ sessionId: 's2', text: 'two', messages: [], messageIds: [] })
   first.queue.flush()
   assert.equal(first.flushes.length, 2)
   assert.equal(first.scheduler.pendingCount, 0)
 
   const second = setupQueue()
-  second.queue.push({ sessionId: 's1', text: 'one', messageIds: [] })
-  second.queue.push({ sessionId: 's2', text: 'two', messageIds: [] })
+  second.queue.push({ sessionId: 's1', text: 'one', messages: [], messageIds: [] })
+  second.queue.push({ sessionId: 's2', text: 'two', messages: [], messageIds: [] })
   second.queue.flushAll()
   assert.equal(second.flushes.length, 2)
   assert.equal(second.scheduler.pendingCount, 0)
@@ -204,8 +205,8 @@ test('flush of an unknown session is a no-op', () => {
 test('stop() clears every timer and drops pending work', () => {
   const { queue, scheduler, flushes } = setupQueue()
 
-  queue.push({ sessionId: 's1', text: 'one', messageIds: [] })
-  queue.push({ sessionId: 's2', text: 'two', messageIds: [] })
+  queue.push({ sessionId: 's1', text: 'one', messages: [], messageIds: [] })
+  queue.push({ sessionId: 's2', text: 'two', messages: [], messageIds: [] })
   queue.stop()
 
   assert.equal(scheduler.pendingCount, 0)
@@ -228,8 +229,8 @@ test('a throwing onFlush is reported and does not break later flushes', () => {
     },
   })
 
-  queue.push({ sessionId: 's1', text: 'one', messageIds: [] })
-  queue.push({ sessionId: 's2', text: 'two', messageIds: [] })
+  queue.push({ sessionId: 's1', text: 'one', messages: [], messageIds: [] })
+  queue.push({ sessionId: 's2', text: 'two', messages: [], messageIds: [] })
   scheduler.runAll()
 
   assert.equal(call, 2, 'both flushes were attempted')
@@ -237,7 +238,7 @@ test('a throwing onFlush is reported and does not break later flushes', () => {
   assert.equal(flushes.length, 1, 'the healthy flush still ran')
   assert.equal(queue.size(), 0)
 
-  queue.push({ sessionId: 's3', text: 'three', messageIds: [] })
+  queue.push({ sessionId: 's3', text: 'three', messages: [], messageIds: [] })
   scheduler.runAll()
   assert.equal(call, 3)
   assert.equal(flushes.length, 2)
@@ -257,8 +258,8 @@ test('a rejecting async onFlush is contained', async () => {
     },
   })
   try {
-    queue.push({ sessionId: 's1', text: 'one', messageIds: [] })
-    queue.push({ sessionId: 's2', text: 'two', messageIds: [] })
+    queue.push({ sessionId: 's1', text: 'one', messages: [], messageIds: [] })
+    queue.push({ sessionId: 's2', text: 'two', messages: [], messageIds: [] })
     await new Promise((resolve) => setTimeout(resolve, 30))
   } finally {
     queue.stop()
@@ -331,7 +332,7 @@ test('collector builds this turn from the last user message onward', () => {
   assert.equal(queue.pushes.length, 1)
   const payload = queue.pushes[0]
   assert.equal(payload.sessionId, 'session-1')
-  assert.equal(payload.text, '[user] second\n\n[assistant] answer two')
+  // v0.5.1: the extractor is fed the user's own turn only. The assistant's answer is\n    // context, not a knowledge source — that is the whole fix.\n    assert.equal(payload.text, '[user] second')\n    assert.deepEqual(payload.messages.map((m) => m.role), ['user'])
   assert.deepEqual(payload.messageIds, ['m3', 'm4'])
   assert.equal(payload.scopeHint, 'user')
   assert.equal(payload.agentId, 'agent-1')
@@ -519,7 +520,7 @@ test('a text-less user turn is skipped and the next turn starts after it', () =>
   collector.handleTurnStopping({ agent, turn: 3 })
 
   assert.equal(queue.pushes.length, 1)
-  assert.equal(queue.pushes[0].text, '[user] next prompt\n\n[assistant] next answer')
+  // v0.5.1: only the user's message reaches the extractor by default.\n    assert.equal(queue.pushes[0].text, '[user] next prompt')\n    assert.deepEqual(queue.pushes[0].messages.map((m) => m.role), ['user'])
   assert.deepEqual(
     queue.pushes[0].messageIds,
     ['u3', 'a3'],
