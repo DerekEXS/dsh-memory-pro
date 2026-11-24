@@ -4,7 +4,7 @@ import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 13
+export const SCHEMA_VERSION = 14
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -561,6 +561,29 @@ const SQL_CREATE_INVARIANT_GUARDS = `
  *
  * @param db Open database.
  */
+/**
+ * v14: make `visibility` mean what retrieval will use, and retire the calibration table.
+ *
+ * `role='broad'` was defined as "cross-project, no automatic channel", so a broad row
+ * whose visibility stayed `project` would lose even the cross-scope channel it has had
+ * since v0.3.4 — measured at 534 rows. The role is what says "this is meant to travel",
+ * and nothing ever set those 534 deliberately: they are v7 backfill products, so mapping
+ * them to `shared` overrides no one's decision.
+ *
+ * `relevance_calibration` is dropped for the reason recorded in the v0.5.0 design: the
+ * relevance floor is now a coverage anchor OR a deliberately conservative constant
+ * cosine floor, so a per-signature calibrated table is unnecessary — and its absence
+ * removes the "signature changed but nobody recalibrated" failure mode.
+ *
+ * @param db Open database.
+ */
+function upgradeVisibilityV14(db: DatabaseSync): void {
+  db.exec(`
+    UPDATE memories SET visibility = 'shared'
+     WHERE role = 'broad' AND visibility = 'project';
+  `)
+  db.exec('DROP TABLE IF EXISTS relevance_calibration')
+}
 function upgradeRestoreAfterDropV13(db: DatabaseSync): void {
   upgradeRestoreHalfBuiltV12(db)
 }
@@ -669,6 +692,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   11: upgradeFtsKnowledgeOnlyV11,
   12: upgradeRestoreHalfBuiltV12,
   13: upgradeRestoreAfterDropV13,
+  14: upgradeVisibilityV14,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {

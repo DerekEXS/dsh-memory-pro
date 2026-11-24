@@ -1,4 +1,4 @@
-﻿import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { newId } from '../util/ids.ts'
 import { nowMs } from '../util/time.ts'
 import { cjkBigram } from '../util/token.ts'
@@ -49,6 +49,13 @@ export interface SaveMemoryInput {
   role?: MemoryRole
   /** v0.2 stable cross-session thread key. */
   threadKey?: string | null
+  /**
+   * Who may see this memory: `project` / `shared` / `global`.
+   *
+   * Omitted means derive it: a project key implies `project`, otherwise `shared`.
+   * `global` is never inferred — that is a decision a human makes.
+   */
+  visibility?: 'project' | 'shared' | 'global'
   /** v0.2 writer source: desktop/acp/wechat/... */
   source?: string | null
   /**
@@ -329,6 +336,15 @@ function insertMemory(
     threadKey,
     source,
   )
+
+  // Retrieval keys on `visibility`, so it must be decided at write time rather than
+  // left to the column default — a default of `project` silently excluded user-scope
+  // knowledge from the shared channel it belongs in. Only non-default values need a
+  // second statement, and only from v10 onward, where the column exists.
+  const visibility = input.visibility ?? (projectKey !== null ? 'project' : 'shared')
+  if (visibility !== 'project' && hasColumn(db, 'memories', 'visibility')) {
+    db.prepare('UPDATE memories SET visibility = ? WHERE id = ?').run(visibility, id)
+  }
 
   return id
 }

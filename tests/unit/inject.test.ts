@@ -1276,32 +1276,32 @@ test('adaptive gating skips turns with no question but never a memory keyword', 
     db.close()
   }
 })
-test('cross-scope recall reaches a project scoped memory of another repository', async () => {
+test('cross-scope recall reaches shared knowledge but not another repository\'s project rows', async () => {
   const db = makeDb()
   try {
-    // The measured failure: operating knowledge stamped with the cwd that was
-    // active when it was written, so it is `scope='project'` and keyed to a
-    // different repository. v0.3.4 filtered on `scope IN ('global','user')` and
-    // therefore still missed exactly these rows.
-    const elsewhere = saveMemory(db, {
+    // v0.3.5 solved the visibility problem by making every repository's project rows
+    // reachable everywhere, which removed the isolation. v0.5.0 keeps isolation and
+    // makes visibility explicit: shared/global travel, project stays home.
+    const shared = saveMemory(db, {
       scope: 'project',
       kind: 'fact',
       projectKey: 'e:/other-workspace',
       l0: 'Deploy to the build host by copying packages/sub and installing the profile',
       l1: 'Operating procedure recorded while working in another repository.',
       importance: 0.9,
+      visibility: 'shared',
     })
-    const unrelated = saveMemory(db, {
+    const privateRow = saveMemory(db, {
       scope: 'project',
-      kind: 'event',
+      kind: 'decision',
       projectKey: 'e:/other-workspace',
-      l0: 'a billing incident with no relevance here',
+      l0: 'This repository keeps its own billing runbook private',
       l1: 'detail',
       importance: 0.95,
     })
     const index = createBruteForceIndex()
-    index.upsert(db, elsewhere, [1, 0])
-    index.upsert(db, unrelated, [0, 1])
+    index.upsert(db, shared, [1, 0])
+    index.upsert(db, privateRow, [1, 0])
 
     const injector = createInjector(
       { db, vectorRuntime: () => ({ embedder: makeEmbedder([1, 0]), vectorIndex: index }) },
@@ -1312,21 +1312,17 @@ test('cross-scope recall reaches a project scoped memory of another repository',
       'how do I deploy to the build host',
     )
 
-    assert.deepEqual(
-      selection.sharedItems.map((row) => row.id),
-      [elsewhere],
-      'another repository project memory is reachable, and only when relevant',
-    )
+    const ids = selection.sharedItems.map((row) => row.id)
+    assert.deepEqual(ids, [shared], 'the shared row travels, and only when relevant')
     assert.equal(
-      selection.sharedItems.some((row) => row.id === unrelated),
+      ids.includes(privateRow),
       false,
-      'the strict threshold still keeps off-topic knowledge out',
+      "another repository's project row does not travel",
     )
   } finally {
     db.close()
   }
 })
-
 test('cross-scope recall honours subagent scope isolation', async () => {
   const db = makeDb()
   try {

@@ -5,6 +5,55 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.5.0 — 2026-11-24
+
+### Added
+
+- **A contract header on every injected block.** `pre-step` can only inject `user`-role messages and the
+  adapter projects only `{role, content}`, so the block's own text is the only thing that can tell the
+  model it is not the user speaking. It now says so, and warns that a memory written during the same
+  session may restate the assistant's own earlier proposal. Rows also carry `origin=` (with
+  `current-session` as a signal to distrust, not an authority) and `age=`.
+- **`memory_update`**, to correct a memory's classification without rewriting it: kind, scope/projectKey,
+  importance, role, visibility. `decision` cannot be set (only extraction creates one, and only after the
+  user has actually decided) and `core` cannot be set (that is what pinning is). Content is out of scope:
+  it is re-derived from extraction, so editing it would make "when did this change" unanswerable.
+- `memory_search` accepts `status: active | archived | all`. The tool previously claimed `pool:"cold"`
+  searched the archive; archived rows are 619 `pool='active'` and 44 `pool='cold'`, so the claim never
+  held. Pool and status are now two separate questions.
+
+### Fixed
+
+- **A `decision` the user never made can no longer be stored as one.** Extraction is told that a decision
+  may only be grounded in a user turn, and a structural guard demotes any decision whose `grounding`
+  comes from an assistant turn or is empty, prefixing `l1` with `[unconfirmed]`. Prompt wording alone had
+  already failed once: one session produced 60 `decision` rows, most of them the assistant's own
+  technical choices, and one of them — "decided to delete the half-built visibility column", extracted
+  from a question — was later read as the owner's approval and acted on.
+- `visibility` is decided at write time instead of defaulting to `project`, which had silently excluded
+  user-scope knowledge from the shared channel it belongs in.
+- The relevance gate is now absolute. The retrieval score is min-max normalised, so its top candidate is
+  always exactly 1.0 and no threshold on it can express "nothing here is relevant". A coverage anchor
+  (query terms present in the candidate, model independent) OR a conservative raw-cosine floor now
+  decides, which also keeps a Chinese question able to reach the ~many stored rows whose text is pure
+  Latin.
+
+### Changed
+
+- **Cross-project recall no longer leaks.** `visibility` — not `scope` — decides who sees a memory:
+  `shared`/`global` rows travel, `project` rows reach only their own repository. v0.3.5 made every
+  repository's project rows reachable everywhere, which solved visibility by removing isolation.
+  `scope` keeps its other job (subagent isolation) and is no longer a visibility predicate.
+- `role='broad'` rows with `visibility='project'` (534 of them) become `shared`: the role's meaning is
+  "meant to travel", and those rows are v7 backfill products rather than anyone's decision.
+- The injected block is declared `form: 'recall'` rather than `'instructions'` — DSH's own category for
+  material lifted out of another session's log.
+
+### Removed
+
+- `relevance_calibration`. Its stated purpose was per-embedding-signature cosine thresholds, but the
+  retrieval change it belonged to was never implemented, and with a coverage anchor the per-signature
+  table adds a "signature changed but nobody recalibrated" failure mode for no benefit.
 ## 0.4.0 — 2026-11-24
 
 ### Fixed

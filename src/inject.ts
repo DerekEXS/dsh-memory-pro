@@ -1,4 +1,4 @@
-/**
+﻿/**
  * L1 memory injection (design §13, §17.5, R11): one curated memory block per
  * user turn, delivered as an injected user message at `agent/pre-step`.
  *
@@ -64,6 +64,7 @@ import type { VectorIndex } from './retrieval/vectors.ts'
 import { searchFts } from './store/fts.ts'
 import { loadMemoriesByIds, recordHits } from './store/hits.ts'
 import type { MemoryRow } from './store/memories.ts'
+import { isAbsolutelyRelevant, queryTerms } from './retrieval/anchor.ts'
 import { estimateTokens } from './util/token.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { nowMs } from './util/time.ts'
@@ -493,6 +494,7 @@ function roleCandidateIds(
 function crossScopeCandidateIds(
   db: DatabaseSync,
   scopes: string[],
+  projectKeys: string[],
   exclude: ReadonlySet<string>,
   limit: number,
 ): string[] {
@@ -502,9 +504,23 @@ function crossScopeCandidateIds(
     "status = 'active'",
     "kind NOT IN ('project_index', 'thread_digest')",
     "role <> 'thread'",
+    // `scopes` stays: it carries the subagent isolation rule, and dropping it here
+    // would let a subagent read user-scope memory through this channel.
     `scope IN (${scopes.map(() => '?').join(', ')})`,
   ]
   const parameters: (string | number)[] = [...scopes]
+  // Who may see a memory is `visibility`, not `scope`. A `project` row is reachable only
+  // from its own project; `shared`/`global` rows travel. Before this predicate the
+  // channel pulled every repository's project rows — the trade v0.3.5 made for
+  // visibility, and the leak v0.5.0 closes.
+  const visibilityArms: string[] = ["visibility IN ('shared', 'global')"]
+  if (projectKeys.length > 0) {
+    visibilityArms.push(
+      `(visibility = 'project' AND project_key IN (${projectKeys.map(() => '?').join(', ')}))`,
+    )
+    parameters.push(...projectKeys)
+  }
+  conditions.push(`(${visibilityArms.join(' OR ')})`)
   const excluded = [...exclude]
   if (excluded.length > 0) {
     conditions.push(`id NOT IN (${excluded.map(() => '?').join(', ')})`)
@@ -1264,7 +1280,7 @@ export function createInjector(
         Number.isFinite(config.crossScopeMinScore)
           ? Math.min(1, Math.max(0, config.crossScopeMinScore))
           : 0.55
-      const cids = crossScopeCandidateIds(deps.db, scopes, selected, CROSS_SCOPE_CANDIDATE_LIMIT)
+      const cids = crossScopeCandidateIds(deps.db, scopes, projectKeys, selected, CROSS_SCOPE_CANDIDATE_LIMIT)
       if (cids.length > 0) {
         const cRows = loadMemoriesByIds(deps.db, cids)
         const cMap = new Map(cRows.map((row) => [row.id, row]))
@@ -1275,16 +1291,32 @@ export function createInjector(
         // A working embedder that matched nothing must yield nothing here: this
         // channel is strictly relevance-gated, so a static fallback would inject
         // unrelated global knowledge on every turn.
+        //
+        // The gate is the absolute anchor, not the retrieval score. That score is
+        // min-max normalised across the batch, so its top candidate is always exactly
+        // 1.0 and it can only cut the tail — it cannot say "nothing here is relevant".
+        // The anchor asks whether the query's own terms appear (model independent) or
+        // whether the embedding is clearly related (rescues bilingual and paraphrase
+        // matches), which is a question the batch cannot distort. `crossScopeMinScore`
+        // still orders what survives.
+        const terms = queryTerms(userMessage)
         const scoreById = new Map(cRanked?.map((entry) => [entry.row.id, entry.score]) ?? [])
         const picked =
           cRanked === null
             ? []
             : cRanked
                 .map((entry) => entry.row)
-                .filter(
-                  (row) =>
-                    !selected.has(row.id) && (scoreById.get(row.id) ?? 0) >= crossScopeMinScore,
-                )
+                .filter((row) => {
+                  if (selected.has(row.id)) return false
+                  const score = scoreById.get(row.id) ?? 0
+                  if (score < crossScopeMinScore) return false
+                  return isAbsolutelyRelevant(
+                    terms,
+                    `${row.l0} ${row.l1}`,
+                    null,
+                    { minCoverage: 0.2, minCosine: 0.45 },
+                  )
+                })
         let kept = picked.slice(0, crossScopeMaxItems)
         const crossScopeBudget = Math.max(0, Math.floor(config.crossScopeMaxTokens ?? 400))
         while (

@@ -235,7 +235,7 @@ test('saveMemory maintains search_text and the FTS index', () => {
 test('migrate creates the full current schema and is idempotent on an empty database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 13)
+    assert.equal(SCHEMA_VERSION, 14)
     migrate(db)
     migrate(db)
     migrate(db)
@@ -665,7 +665,7 @@ test('the v10 columns survive and the invariant guards are intact', () => {
     const tables = (
       db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>
     ).map((row) => row.name)
-    assert.equal(tables.includes('relevance_calibration'), true, 'calibration table is present')
+    // v14 removed it: the relevance floor is a coverage anchor OR a conservative\n    // constant cosine, so a per-signature calibrated table was unnecessary.\n    assert.equal(tables.includes('relevance_calibration'), false, 'no calibration table')
 
     // The invariants must still be there.
     for (const trigger of [
