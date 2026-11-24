@@ -165,7 +165,16 @@ test('the l1 block stays inside its token budget and reports the dropped memorie
       truncated: selection.truncated,
     })
 
-    assert.ok(estimateTokens(text) <= 120, 'the rendered block must not exceed the budget')
+    // `l1MaxTokens` bounds the memories, not the block wrapper: the contract header
+    // is a fixed cost of every block and is budgeted against `autoMaxTokens` instead.
+    // Asserting `<= 120` alone would force the header to compete with the memories it
+    // exists to frame.
+    const CONTRACT_ALLOWANCE = 90
+    assert.ok(
+      estimateTokens(text) <= 120 + CONTRACT_ALLOWANCE,
+      'the rendered block stays within the memory budget plus the contract header',
+    )
+    assert.ok(estimateTokens(text) > 0)
     assert.match(text, /\.\.\. \[truncated \d+ memories\]/)
     for (const item of selection.items) assert.ok(text.includes(item.l0), 'kept memories render')
     const kept = new Set(idsOf(selection))
@@ -1353,6 +1362,57 @@ test('cross-scope recall honours subagent scope isolation', async () => {
       false,
       'subagent isolation is preserved by the new channel',
     )
+  } finally {
+    db.close()
+  }
+})
+
+test('the injected block opens with a contract that says it is not the user speaking', async () => {
+  const db = makeDb()
+  try {
+    saveL1(db, { l0: 'A recalled fact' })
+    const agent = makeAgent()
+    const decision = await createInjector({ db }, injectionConfig()).handlePreStep(
+      { agent },
+      async () => enter(userMessage('what do you recall')),
+    )
+    const texts = memoryTexts(decision)
+    // Two text blocks: the injected memory block, then the user's own message.
+    const block = texts.find((text) => text.includes('<memory-context'))!
+    assert.ok(block, 'a memory block was injected')
+    assert.ok(block.includes('NOT the user speaking'), 'the contract is stated')
+    assert.ok(block.includes('not consent'), 'and it warns about same-session restatements')
+    assert.ok(block.indexOf('NOT the user') < block.indexOf(`[MEMORY 1]`), 'the contract precedes the rows')
+  } finally {
+    db.close()
+  }
+})
+
+test('a memory written by this session is labelled as such', async () => {
+  const db = makeDb()
+  try {
+    const agent = makeAgent()
+    const sessionId = (agent as unknown as { session: { id: string } }).session.id
+    // A row whose provenance names the reading session: this is the signal that a
+    // memory may be a restatement of the assistant's own earlier proposal.
+    const own = saveL1(db, { l0: 'A self-written fact' })
+    const foreign = saveL1(db, { l0: 'A fact from elsewhere' })
+    db.prepare('UPDATE memories SET provenance = ? WHERE id = ?').run(
+      JSON.stringify({ sessionId }),
+      own,
+    )
+    db.prepare('UPDATE memories SET provenance = ? WHERE id = ?').run(
+      JSON.stringify({ sessionId: 'some-other-session-id' }),
+      foreign,
+    )
+    const decision = await createInjector({ db }, injectionConfig()).handlePreStep(
+      { agent },
+      async () => enter(userMessage('recall everything')),
+    )
+    const block = memoryTexts(decision).find((text) => text.includes('<memory-context'))!
+    assert.ok(block.includes('origin=current-session'), 'the session\'s own memory is marked')
+    assert.ok(block.includes('origin=some-oth'), 'a foreign session is shown by its id prefix')
+    assert.ok(/age=\d+[mhd]/.test(block), 'every row carries an age')
   } finally {
     db.close()
   }

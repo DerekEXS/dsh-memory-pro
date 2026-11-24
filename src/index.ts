@@ -18,6 +18,7 @@ import { runSemantic, type SemanticConfig, type SemanticStats } from './dream/se
 import { createTurnCollector, createTurnQueue, readAgentMessages, type TurnPayload } from './events.ts'
 import { MEMORY_USAGE_TEXT, createInjector, type PreStepDecision } from './inject.ts'
 import { createEmbedder, type Embedder } from './model/embedding.ts'
+import { attributeDecisions } from './model/attribution.ts'
 import { decideAdmission, decideDedup, type CandidateRef, type DedupDecision } from './model/dedupe.ts'
 import {
   createExtractor,
@@ -1196,14 +1197,20 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
   // turn and raises the importance floor. The mapped copy is only used for
   // admission: `memoryInputOf` builds the stored input field by field, so
   // `keep` never leaks into the store.
+  // A decision that cannot be attributed to the user is demoted before admission.
+  // Prompt wording alone was not enough: one working session produced 60 `decision`
+  // rows, most of them the assistant's own choices, and one of them was later read as
+  // the owner's approval. This is the same principle as the pool/tier trigger — the
+  // invariant is enforced where the write happens, not where the intent is described.
+  const attributed = attributeDecisions(candidates, payload.text)
   const considered =
     payload.forceKeep === true
-      ? candidates.map((candidate) => ({
+      ? attributed.map((candidate) => ({
           ...candidate,
           keep: true,
           importance: Math.max(candidate.importance, 0.7),
         }))
-      : candidates
+      : attributed
   const admitted = considered.filter((candidate) =>
     decideAdmission(candidate, extraction.admission),
   )

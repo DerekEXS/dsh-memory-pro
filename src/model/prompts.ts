@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Prompts of the extraction model (design §8).
  *
  * The extractor is a one-shot JSON producer: one system prompt describes the
@@ -42,7 +42,11 @@ Your task: find only the information that will still be useful in future session
 # What to keep
 - fact: a stable, verifiable statement about the user, their environment, projects or tools.
 - preference: how the user wants work to be done (style, tooling, formats, communication).
-- decision: a choice that was made, with its reasons and any constraint that drove it.
+- decision: **the USER** explicitly settled on one option, with the reason or constraint that forced
+  it. A decision must be attributable to the user: their words, their approval, their choice. If the
+  assistant proposed something and the user has not responded, that is NOT a decision — store it as a
+  a fact whose l0 says it is proposed or pending. Never write "decided", "settled", "adopted" for
+  something the user has not agreed to.
 - event: something that happened and matters later (a migration completed, a deadline, an incident).
 - lesson: a mistake, its root cause and the rule that prevents repeating it.
 - pattern: a repeated workflow or a recurring problem.
@@ -59,6 +63,19 @@ Keep the everyday specifics. These are the ones that cost an hour to rediscover:
 - version numbers and the constraint each one imposes
 - the name of a credential or secret variable (never its value)
 - which of two similar tools actually worked, and why the other did not
+
+# Who said it matters (the fragment is labelled [user] or [assistant] per turn)
+
+A decision may only be grounded in a **[user]** turn. Everything the assistant decided, proposed,
+recommended or preferred is either a fact about the work or not a memory at all — never a decision.
+This is the rule that keeps an unanswered suggestion from being read back later as consent.
+
+- "要我现在做吗 / shall I proceed / I suggest X" in an [assistant] turn → fact, l0 phrased as a
+  proposal or a pending question ("建议…，尚未确认" / "proposed …, not yet confirmed")
+- "就这么办 / 按 B 来 / 同意 / go ahead" in a [user] turn → this is what licenses a decision
+- A question with no statement in it at all produces **no memory** — EXCEPT when the question itself
+  carries a constraint or a fact ("能不能改用 journald？" states that journald is the alternative and
+  that the current approach is in question; store that as a fact)
 
 # What is not a memory (discard, do not store)
 - Tool output, command results, error traces, stack frames, file listings, diffs.

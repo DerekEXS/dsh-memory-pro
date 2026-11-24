@@ -1,4 +1,4 @@
-import { after, test } from 'node:test'
+﻿import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -267,6 +267,10 @@ test('a delegated turn stores project-scope memories keyed by cwd', async () => 
           importance: 0.6,
           confidence: 0.7,
           tags: [],
+          // A decision must be attributable to the user turn, or the write path
+          // demotes it to `fact` (v0.5.0). This test is about scope attribution, so
+          // the grounding points at what the user actually said.
+          grounding: 'Deploy with Docker please.',
         },
       ],
     }),
