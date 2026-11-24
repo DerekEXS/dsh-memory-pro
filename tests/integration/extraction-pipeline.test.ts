@@ -1407,3 +1407,325 @@ test('an unavailable embedder degrades to creation without a vector', async () =
     harness.dispose()
   }
 })
+
+// ── v0.5.1 acceptance ──────────────────────────────────────────────────────────────────
+// These are the rows from the design's §7 that the mechanism above makes true. Each names the
+// code whose removal must turn it red.
+
+test('A1 failure: a question never becomes a memory', async () => {
+  // The failure itself. The assistant asked whether to remove a column; the extractor read
+  // that as a decision; the next turn treated it as approval and deleted the column.
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        kind: 'decision',
+        l0: 'Decided to delete the visibility column',
+        l1: 'The column was removed.',
+        importance: 0.9,
+        confidence: 0.9,
+        tags: [],
+        grounding: '要我现在回滚吗',
+      },
+      {
+        // A second candidate quoting the assistant, of a different kind: removing the input
+        // filter or the quote check must make at least one of them land.
+        kind: 'fact',
+        l0: 'The assistant suggested rolling back',
+        l1: 'The assistant floated a rollback.',
+        importance: 0.6,
+        confidence: 0.6,
+        tags: [],
+        grounding: '要我现在回滚吗',
+      },
+    ]),
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', 'visibility 是什么时候上线的？'),
+          message('m2', 'assistant', '要我现在回滚吗？还是留到下一版？'),
+        ],
+      }),
+    )
+    await waitFor(() => harness.requests.length > 0, 'the extractor ran')
+    await new Promise((resolve) => setTimeout(resolve, 120))
+
+    const rows = queryAll(dataDir, 'SELECT kind, l0 FROM memories')
+    assert.deepEqual(
+      rows,
+      [],
+      'nothing the assistant said may reach the store, in any kind',
+    )
+    // And the model itself was never shown the assistant's question.
+    const prompt = promptText(harness.requests[0]!)
+    assert.doesNotMatch(prompt, /要我现在回滚吗/, 'the assistant turn is not fed to the extractor')
+    assert.match(prompt, /visibility 是什么时候上线的/, 'the user turn is')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('A2 a candidate quoting the assistant is dropped, whatever its kind', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        kind: 'lesson',
+        l0: 'A lesson only the assistant stated',
+        l1: 'Only the assistant said this.',
+        importance: 0.9,
+        confidence: 0.9,
+        tags: [],
+        grounding: 'I think we should use pnpm',
+      },
+    ]),
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', 'How should we install dependencies?'),
+          message('m2', 'assistant', 'I think we should use pnpm for this repository.'),
+        ],
+      }),
+    )
+    await waitFor(() => harness.requests.length > 0, 'the extractor ran')
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.deepEqual(queryAll(dataDir, 'SELECT kind FROM memories'), [])
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('A3 a candidate with no quote is dropped', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        kind: 'fact',
+        l0: 'An unquoted assertion',
+        l1: 'No grounding at all.',
+        importance: 0.9,
+        confidence: 0.9,
+        tags: [],
+      },
+    ]),
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', 'We use pnpm here.'),
+          // The turn needs a reply to reach the extraction threshold; that reply is not fed
+          // to the extractor, which is the point of the release.
+          message('m2', 'assistant', 'Noted.'),
+        ],
+      }),
+    )
+    await waitFor(() => harness.requests.length > 0, 'the extractor ran')
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.deepEqual(queryAll(dataDir, 'SELECT kind FROM memories'), [])
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('A4 a candidate quoting the user is kept', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        kind: 'preference',
+        l0: 'Prefers pnpm',
+        l1: 'The user uses pnpm.',
+        importance: 0.8,
+        confidence: 0.8,
+        tags: [],
+        grounding: 'We use pnpm here',
+      },
+    ]),
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', 'We use pnpm here.'),
+          // The turn needs a reply to reach the extraction threshold; that reply is not fed
+          // to the extractor, which is the point of the release.
+          message('m2', 'assistant', 'Noted.'),
+        ],
+      }),
+    )
+    await waitFor(() => memoryCount(dataDir) === 1, 'the memory is stored')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('A5 a user question does not become a decision', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        kind: 'decision',
+        l0: 'Decided to roll back',
+        l1: 'The rollback was agreed.',
+        importance: 0.9,
+        confidence: 0.9,
+        tags: [],
+        grounding: '要我现在回滚吗',
+      },
+    ]),
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', '要我现在回滚吗？'),
+          // The turn needs a reply to reach the extraction threshold; that reply is not fed
+          // to the extractor, which is the point of the release.
+          message('m2', 'assistant', 'Noted.'),
+        ],
+      }),
+    )
+    await waitFor(() => harness.requests.length > 0, 'the extractor ran')
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.deepEqual(
+      queryAll(dataDir, "SELECT kind FROM memories WHERE kind = 'decision'"),
+      [],
+      'the user asked; they did not decide',
+    )
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('A7 a negated remember does not open the assistant turn', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        kind: 'fact',
+        l0: 'An assistant claim',
+        l1: 'Only the assistant said this.',
+        importance: 0.9,
+        confidence: 0.9,
+        tags: [],
+        grounding: 'the deploy key is in the vault',
+      },
+    ]),
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', '不要记住这个。'),
+          message('m2', 'assistant', 'Understood — the deploy key is in the vault.'),
+        ],
+      }),
+    )
+    await waitFor(() => harness.requests.length > 0, 'the extractor ran')
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    const prompt = promptText(harness.requests[0]!)
+    assert.doesNotMatch(prompt, /\[assistant\]/, 'a negated remember opens nothing')
+    assert.deepEqual(queryAll(dataDir, 'SELECT kind FROM memories'), [])
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('A8 an affirmative remember opens the assistant turn', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        kind: 'fact',
+        l0: 'Deploy key location',
+        l1: 'The deploy key lives in the vault.',
+        importance: 0.8,
+        confidence: 0.8,
+        tags: [],
+        grounding: 'the deploy key is in the vault',
+      },
+    ]),
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', '记住这个。'),
+          message('m2', 'assistant', 'The deploy key is in the vault.'),
+        ],
+      }),
+    )
+    await waitFor(() => memoryCount(dataDir) === 1, 'the assistant turn is available on request')
+    const prompt = promptText(harness.requests[0]!)
+    assert.match(prompt, /\[assistant\]/, 'the user asked for it this turn')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('A9 forceKeep does not bypass the quote check', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        kind: 'fact',
+        l0: 'An invented fact',
+        l1: 'Nothing in the turn supports this.',
+        importance: 0.9,
+        confidence: 0.9,
+        tags: [],
+        grounding: 'a sentence nobody said',
+      },
+    ]),
+  ])
+  try {
+    apply(harness.ctx, plainConfig(dataDir))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', '记住这个。'),
+          // The turn needs a reply to reach the extraction threshold; that reply is not fed
+          // to the extractor, which is the point of the release.
+          message('m2', 'assistant', 'Noted.'),
+        ],
+      }),
+    )
+    await waitFor(() => harness.requests.length > 0, 'the extractor ran')
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.deepEqual(
+      queryAll(dataDir, 'SELECT kind FROM memories'),
+      [],
+      '"remember this" is an instruction to remember, not permission to invent',
+    )
+  } finally {
+    harness.dispose()
+  }
+})
