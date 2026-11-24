@@ -6,7 +6,11 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { Config } from '../../src/config.ts'
 import { apply } from '../../src/index.ts'
+import { exportJson, importJson } from '../../src/export.ts'
 import { openDb } from '../../src/store/db.ts'
+import { saveMemory } from '../../src/store/memories.ts'
+
+
 
 interface RegisteredTool {
   name: string
@@ -286,5 +290,107 @@ test('memory_search can restrict to one kind or one project', async () => {
     assert.deepEqual(projectOnly.items.map((item) => item.id), [project.id])
   } finally {
     harness.dispose()
+  }
+})
+
+test('A11 export and import keep visibility', async () => {
+  // v0.5.0 added the column and v0.5.1 made retrieval depend on it, but the export document
+  // never carried it: a round trip downgraded every shared/global row to `project` and
+  // cross-project recall stopped working with no error anywhere.
+  const sourceDir = makeDataDir()
+  const source = openDb(sourceDir)
+  let document: Record<string, unknown>
+  try {
+    saveMemory(source, {
+      scope: 'user',
+      kind: 'lesson',
+      l0: 'A shared lesson',
+      l1: 'detail',
+      visibility: 'shared',
+    })
+    saveMemory(source, {
+      scope: 'global',
+      kind: 'fact',
+      l0: 'A global fact',
+      l1: 'detail',
+      visibility: 'global',
+    })
+    const result = await exportJson(source)
+    document = JSON.parse(result.text) as Record<string, unknown>
+  } finally {
+    source.close()
+  }
+
+  const stored = (document.memories as Array<Record<string, unknown>>).map((m) => m.visibility)
+  assert.deepEqual(stored.sort(), ['global', 'shared'], 'the document carries both values')
+
+  const targetDir = makeDataDir()
+  const target = openDb(targetDir)
+  try {
+    await importJson(target, JSON.stringify(document), { strategy: 'merge' })
+    const rows = target
+      .prepare('SELECT visibility FROM memories ORDER BY visibility')
+      .all() as Array<{ visibility: string }>
+    assert.deepEqual(
+      rows.map((row) => row.visibility),
+      ['global', 'shared'],
+      'the round trip preserves visibility',
+    )
+  } finally {
+    target.close()
+  }
+})
+
+test('A11 a pre-v0.5.1 document leaves the stored visibility alone', async () => {
+  const dir = makeDataDir()
+  const db = openDb(dir)
+  try {
+    const id = saveMemory(db, {
+      scope: 'user',
+      kind: 'fact',
+      l0: 'x',
+      l1: 'y',
+      visibility: 'shared',
+    })
+    const document = {
+      plugin: 'dsh-memory-pro',
+      version: 1,
+      exportedAt: Date.now(),
+      memories: [
+        {
+          id,
+          scope: 'user',
+          kind: 'fact',
+          tier: 2,
+          status: 'active',
+          l0: 'x',
+          l1: 'y',
+          l2: null,
+          tags: [],
+          importance: 0.5,
+          confidence: 0.5,
+          category: null,
+          projectKey: null,
+          pinned: false,
+          role: 'broad',
+          promoteScore: 0,
+          hitCount: 0,
+          provenance: null,
+          createdAt: 1,
+          updatedAt: 2,
+          lastHitAt: null,
+          lastInjectedAt: null,
+          summarizedAt: null,
+        },
+      ],
+      links: [],
+    }
+    await importJson(db, JSON.stringify(document), { strategy: 'merge' })
+    const row = db.prepare('SELECT visibility FROM memories WHERE id = ?').get(id) as {
+      visibility: string
+    }
+    assert.equal(row.visibility, 'shared', 'an old document does not reset it to the default')
+  } finally {
+    db.close()
   }
 })

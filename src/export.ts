@@ -180,6 +180,13 @@ export interface ExportMemory {
   pinned: boolean
   /** Retrieval role; `null` when a legacy document predates the field. */
   role: MemoryRole | null
+  /**
+   * Who may see this memory: project / shared / global.
+   *
+   * `null` when a document predates the field; the importer then leaves the stored value
+   * alone instead of resetting it to the column default.
+   */
+  visibility: 'project' | 'shared' | 'global' | null
   /** Pin lifetime; `null` when the row carries no pin mode. */
   pinMode: 'permanent' | 'decaying' | null
   /** Explicit pin expiry in epoch milliseconds; `null` when there is none. */
@@ -544,6 +551,18 @@ function memoryOf(value: unknown, at: number, notes: ValidationNotes | null): Ex
   // A document written before these fields existed omits them; absence is not
   // an error, it means the import has to derive or default the pin state.
   const role = value.role === undefined ? null : memoryRoleOf(value.role)
+  // Absent in a document written before the field existed; `null` then means "leave the
+  // stored value alone", not "reset to the default".
+  const visibilityValue = value.visibility
+  if (
+    visibilityValue !== undefined &&
+    visibilityValue !== 'project' &&
+    visibilityValue !== 'shared' &&
+    visibilityValue !== 'global'
+  ) {
+    throw invalid('"visibility" must be project, shared or global')
+  }
+  const visibility = visibilityValue === undefined ? null : visibilityValue
   const pinMode = value.pinMode === undefined ? null : pinModeOf(value.pinMode)
   const coreUntil = coreUntilOf(value.coreUntil)
   return {
@@ -562,6 +581,7 @@ function memoryOf(value: unknown, at: number, notes: ValidationNotes | null): Ex
     projectKey,
     pinned,
     role,
+    visibility,
     pinMode,
     coreUntil,
     promoteScore: numberField(value.promoteScore, 'promoteScore', { fallback: 0 }),
@@ -769,7 +789,7 @@ function validationWarnings(notes: ValidationNotes): string[] {
 }
 
 /** SQL column list of one exported memory, in document field order. */
-const MEMORY_COLUMNS = `id, scope, kind, tier, status, l0, l1, l2, tags, importance, confidence,
+const MEMORY_COLUMNS = `id, scope, kind, visibility, tier, status, l0, l1, l2, tags, importance, confidence,
   category, project_key, pinned, role, pin_mode, core_until, promote_score, hit_count, provenance,
   created_at, updated_at, last_hit_at, last_injected_at, summarized_at`
 
@@ -791,6 +811,10 @@ function memoryFromRow(row: Record<string, SQLOutputValue>): ExportMemory {
     projectKey: asNullableText(row.project_key),
     pinned: asNumber(row.pinned, 0) === 1,
     role: roleFromRow(row.role),
+    visibility:
+      row.visibility === 'project' || row.visibility === 'shared' || row.visibility === 'global'
+        ? row.visibility
+        : null,
     pinMode: row.pin_mode === 'permanent' || row.pin_mode === 'decaying' ? row.pin_mode : null,
     coreUntil: asNullableNumber(row.core_until),
     promoteScore: asNumber(row.promote_score, 0),
@@ -1539,6 +1563,21 @@ function importPinState(memory: ExportMemory, warnings: string[]): ImportPinStat
 }
 
 /** Bind parameters of one import insert. */
+/**
+ * Keep the visibility the document carried.
+ *
+ * `visibility` decides retrieval, so an import that dropped it would downgrade every
+ * shared and global row to the column default and silently stop cross-project recall. A
+ * document written before the field existed carries `null`, which means "leave it alone".
+ *
+ * @param db Open database.
+ * @param memory Imported memory.
+ */
+function writeVisibility(db: DatabaseSync, memory: ExportMemory): void {
+  if (memory.visibility === null) return
+  db.prepare('UPDATE memories SET visibility = ? WHERE id = ?').run(memory.visibility, memory.id)
+}
+
 function insertMemory(
   statement: StatementSync,
   memory: ExportMemory,
@@ -1773,6 +1812,7 @@ export async function importJson(
       const existing = existingMemoryOf(selectMemoryStatement, memory.id)
       if (existing === null) {
         insertMemory(insertStatement, memory, pin, searchText)
+        writeVisibility(db, memory)
         imported += 1
         continue
       }
@@ -1790,6 +1830,7 @@ export async function importJson(
       }
       const statement = searchText === existing.searchText ? keepVectorStatement : clearVectorStatement
       updateMemory(statement, memory, pin, searchText, existing)
+      writeVisibility(db, memory)
       updated += 1
     }
 
