@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Admission for extracted candidates: is the quote something the model was actually given?
  *
  * This replaces the speaker-attribution guard that shipped in v0.5.0. That guard tried to
@@ -124,7 +124,12 @@ export function isNonConsentClause(clause: string): boolean {
   if (AFFIRMATIVE_IMPERATIVES.some((phrase) => lower.startsWith(phrase.toLowerCase()))) {
     return false
   }
+  // A bare question mark is the most common way to ask something, and the marker list alone
+  // would let "现在删除该列？" through — the failure class exactly. The terminal punctuation is
+  // checked separately because it is a property of the sentence, not a word in it.
   if (QUESTION_MARKERS.some((marker) => lower.includes(marker))) return true
+  const trimmed = lower.replace(/["'」』\s]+$/u, '')
+  if (trimmed.endsWith('？') || trimmed.endsWith('?')) return true
   return REFUSAL_MARKERS.some((marker) => lower.startsWith(marker))
 }
 

@@ -220,6 +220,11 @@ function mergeInto(into: TurnPayload, next: TurnPayload): void {
   if (next.scopeHint !== undefined) into.scopeHint = next.scopeHint
   if (next.projectKey !== undefined) into.projectKey = next.projectKey
   if (next.agentId !== undefined) into.agentId = next.agentId
+  // Merge the per-message set as well as the assembled text: the flush path rebuilds the
+  // extractor input from `messages`, so a merge that only concatenated `text` would silently
+  // drop the later turn's user message. Admission would then compare quotes against a set that
+  // no longer contains what the user just said.
+  into.messages = mergeMessages(into.messages, next.messages)
   if (next.forceKeep === true) into.forceKeep = true
 }
 

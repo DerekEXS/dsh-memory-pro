@@ -10,7 +10,6 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { Config } from '../../src/config.ts'
 import { apply, inject, name } from '../../src/index.ts'
 import type { PreStepDecision } from '../../src/inject.ts'
-import { attributeDecisions, UNCONFIRMED_PREFIX } from '../../src/model/attribution.ts'
 import { createInjector, estimateTokens, userMessageHash } from '../../src/inject.ts'
 import type { Embedder } from '../../src/model/embedding.ts'
 import { createBruteForceIndex } from '../../src/retrieval/vectors.ts'
@@ -1415,57 +1414,30 @@ test('a memory written by this session is labelled as such', async () => {
   }
 })
 
-test('the failure replays end to end: a incorrect decision never becomes consent', async () => {
-  // The failure this suite exists for: the assistant asked "shall I remove it?", the
-  // extractor recorded a decision, and the next turn read it back as approval. Each
-  // layer is asserted here on the real path rather than in its own sandbox.
-  const turn =
-    '[user] visibility 什么时候上线的？\n[assistant] 要我现在回滚吗？还是留到下一版？'
-  const [demoted] = attributeDecisions(
-    [
-      {
-        kind: 'decision',
-        l0: '决定删除半成品的 visibility 字段',
-        l1: '已删除',
-        importance: 0.9,
-        confidence: 0.9,
-        tags: [],
-        keep: true,
-        grounding: '要我现在回滚吗',
-      },
-    ],
-    turn,
-  )
-  assert.equal(demoted?.kind, 'fact', 'layer 1: extraction demotes an unattributable decision')
-  assert.equal(
-    demoted?.l0.startsWith(UNCONFIRMED_PREFIX),
-    true,
-    'layer 2: the marker lands on l0, which is what the block renders',
-  )
-
-  // Layer 3: the block itself states that this is not the user, and carries the origin
-  // label that makes a same-session memory suspicious rather than authoritative.
+test('the failure replay: the block disclaims authorship and marks the origin', async () => {
+  // v0.5.1 drops the sentence before it reaches the store, so there is no demoted row to render.
+  // What remains to verify at this layer is the reading contract: a memory the current session
+  // wrote says so, and the block says it is not the user speaking.
   const db = makeDb()
   try {
     const id = saveMemory(db, {
       scope: 'user',
       kind: 'fact',
-      l0: demoted!.l0,
-      l1: demoted!.l1,
-      provenance: { sessionId: 'session-agent-root' },
+      l0: 'A fact this session wrote',
+      l1: 'detail',
+      provenance: { sessionId: (makeAgent() as unknown as { session: { id: string } }).session.id },
     })
     db.prepare(
       "UPDATE memories SET tier = 1, pool = 'active', cold_since = NULL, role = 'core', pinned = 1, visibility = 'shared' WHERE id = ?",
     ).run(id)
     const decision = await createInjector({ db }, injectionConfig()).handlePreStep(
       { agent: makeAgent() },
-      async () => enter(userMessage('visibility 什么时候上线的？')),
+      async () => enter(userMessage('what do you recall')),
     )
     const block = memoryTexts(decision).find((text) => text.includes('<memory-context'))!
-    assert.ok(block.includes('NOT the user speaking'), 'layer 3: the block disclaims authorship')
-    assert.ok(block.includes('not consent'), 'and warns that same-session restatement is not consent')
-    assert.ok(block.includes(UNCONFIRMED_PREFIX), 'the demotion is visible in the block')
-    assert.ok(block.includes('origin=current-session'), 'and the origin marks it as this session')
+    assert.ok(block.includes('NOT the user speaking'), 'the block disclaims authorship')
+    assert.ok(block.includes('not consent'), 'and warns that a same-session restatement is not consent')
+    assert.ok(block.includes('origin=current-session'), 'the origin marks it as this session')
   } finally {
     db.close()
   }

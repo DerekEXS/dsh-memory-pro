@@ -131,3 +131,27 @@ test('a long quote is judged by every sentence it spans', () => {
     'the question inside the span is caught',
   )
 })
+
+test('a bare question mark is a question, not consent', () => {
+  // The marker list alone misses this: "现在删除该列？" contains none of the words in it, and
+  // it is the most common shape of the failure — a user asking, read back as a decision.
+  const messages = [userTurn('现在删除该列？')]
+  const refusal = admissionRefusal(
+    candidate({ kind: 'decision', grounding: '删除该列' }),
+    messages,
+  )
+  assert.match(String(refusal), /not a decision/)
+  // A statement with no question mark still passes.
+  assert.equal(
+    admissionRefusal(candidate({ kind: 'decision', grounding: '就按 B 来' }), [userTurn('就按 B 来')]),
+    null,
+  )
+})
+
+test('a trailing quote does not hide the question mark', () => {
+  const messages = [userTurn('你说「删除该列」？')]
+  assert.match(
+    String(admissionRefusal(candidate({ kind: 'decision', grounding: '删除该列' }), messages)),
+    /not a decision/,
+  )
+})

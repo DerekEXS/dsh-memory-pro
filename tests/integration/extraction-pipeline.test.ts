@@ -1729,3 +1729,48 @@ test('A9 forceKeep does not bypass the quote check', async () => {
     harness.dispose()
   }
 })
+
+test('A14 merging two turns keeps both user messages', async () => {
+  // The flush path rebuilds the extractor input from `messages`. A merge that concatenated only
+  // `text` dropped the later turn's user message, so knowledge the user had just stated was
+  // silently never sent to the extractor.
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([
+      {
+        kind: 'preference',
+        l0: 'Uses journald for logs',
+        l1: 'The user switched logging to journald.',
+        importance: 0.8,
+        confidence: 0.8,
+        tags: [],
+        grounding: 'we switched to journald',
+      },
+    ]),
+  ])
+  try {
+    apply(
+      harness.ctx,
+      Config({ dataDir, embedding: { enabled: false }, rerank: { enabled: false }, extraction: { debounceMs: 3000 } }),
+    )
+    // Two turns inside the debounce window: the queue merges them into one payload.
+    stopTurn(harness, fakeAgent({ sessionId: 'session-1', messages: [message('m1', 'user', 'hello there')] }))
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', 'hello there'),
+          message('m2', 'assistant', 'hi'),
+          message('m3', 'user', 'we switched to journald'),
+          message('m4', 'assistant', 'noted'),
+        ],
+      }),
+    )
+    await waitFor(() => memoryCount(dataDir) === 1, 'the later turn is extracted')
+    const prompt = promptText(harness.requests[0]!)
+    assert.match(prompt, /we switched to journald/, 'the later turn reached the extractor')
+  } finally {
+    harness.dispose()
+  }
+})
