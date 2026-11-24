@@ -564,11 +564,15 @@ const SQL_CREATE_INVARIANT_GUARDS = `
 /**
  * v14: make `visibility` mean what retrieval will use, and retire the calibration table.
  *
- * `role='broad'` was defined as "cross-project, no automatic channel", so a broad row
- * whose visibility stayed `project` would lose even the cross-scope channel it has had
- * since v0.3.4 — measured at 534 rows. The role is what says "this is meant to travel",
- * and nothing ever set those 534 deliberately: they are v7 backfill products, so mapping
- * them to `shared` overrides no one's decision.
+ * `role='broad'` means "cross-project", so a broad row whose visibility stayed `project`
+ * lost even the cross-scope channel. Semantic rows had been lost.
+ *
+ * File pointers are excluded. They are also `role='broad'`, but that role is written by
+ * the project scanner (deliberately, per v0.2.1), not derived by the v7 backfill — and
+ * they never travelled on the crossScope channel anyway, since the injection path filters
+ * the kind out. Sweeping them  gave inert rows a cross-project meaning the
+ * scanner then contradicted on its next run, because it recreates them as
+ * `role='broad'` + `visibility='project'`.
  *
  * `relevance_calibration` is dropped for the reason recorded in the v0.5.0 design: the
  * relevance floor is now a coverage anchor OR a deliberately conservative constant

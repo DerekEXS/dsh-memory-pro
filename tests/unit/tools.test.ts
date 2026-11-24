@@ -1193,3 +1193,34 @@ test('a failing Remote registration or /memory command does not abort the plugin
     commandHarness.dispose()
   }
 })
+
+test('memory_save refuses to store a decision', async () => {
+  // The schema no longer offers the kind, but a tool call can still name it: without
+  // this refusal the attribution guard is bypassed by the simplest route available.
+  const harness = makeHarness()
+  const dataDir = makeDataDir()
+  try {
+    apply(harness.ctx, Config({ dataDir, embedding: { enabled: false }, rerank: { enabled: false } }))
+    const save = harness.registered.get('memory_save')!
+    await assert.rejects(
+      () =>
+        save.execute(
+          { scope: 'global', kind: 'decision', l0: 'decided to delete it', l1: 'detail' },
+          {},
+        ),
+      /a decision cannot be stored directly/,
+    )
+    const db = openDb(dataDir)
+    try {
+      assert.equal(
+        (db.prepare("SELECT count(*) AS n FROM memories WHERE kind = 'decision'").get() as { n: number }).n,
+        0,
+        'nothing was written',
+      )
+    } finally {
+      db.close()
+    }
+  } finally {
+    harness.dispose()
+  }
+})

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * L1 memory injection (design §13, §17.5, R11): one curated memory block per
  * user turn, delivered as an injected user message at `agent/pre-step`.
  *
