@@ -4,7 +4,7 @@ import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 14
+export const SCHEMA_VERSION = 15
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -577,10 +577,34 @@ const SQL_CREATE_INVARIANT_GUARDS = `
  *
  * @param db Open database.
  */
+/**
+ * v15: undo the visibility change v14 applied to file pointers.
+ *
+ * v14 ran before its own kind filter existed and swept many `project_index` rows into
+ * `visibility='shared'`. The change was inert for retrieval (crossScope excludes the
+ * kind), but it gave those rows a cross-project meaning, and the scanner recreates them
+ * as `broad`+`project` on every run — so the database would have carried both spellings
+ * indefinitely. This restores the pointers and leaves the real knowledge in `shared`.
+ *
+ * @param db Open database.
+ */
+function upgradePointerVisibilityV15(db: DatabaseSync): void {
+  db.exec(`
+    UPDATE memories SET visibility = 'project'
+     WHERE kind IN ('project_index', 'thread_digest') AND visibility <> 'project';
+  `)
+}
 function upgradeVisibilityV14(db: DatabaseSync): void {
+  // File pointers are excluded on purpose. They are also `role='broad'`, but their
+  // visibility is inert — retrieval filters the kind out entirely — and sweeping them
+  //  gives them a cross-project meaning nobody asked for, which the next
+  // consumer to trust `visibility` would inherit. The scanner also re-creates them as
+  // `broad`+`project` on every run, so including them made "broad implies shared" a
+  // rule that the code violates by design.
   db.exec(`
     UPDATE memories SET visibility = 'shared'
-     WHERE role = 'broad' AND visibility = 'project';
+     WHERE role = 'broad' AND visibility = 'project'
+       AND kind NOT IN ('project_index', 'thread_digest');
   `)
   db.exec('DROP TABLE IF EXISTS relevance_calibration')
 }
@@ -693,6 +717,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   12: upgradeRestoreHalfBuiltV12,
   13: upgradeRestoreAfterDropV13,
   14: upgradeVisibilityV14,
+  15: upgradePointerVisibilityV15,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {
