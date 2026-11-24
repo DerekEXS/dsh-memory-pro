@@ -9,6 +9,7 @@ import { recordHit } from '../../src/store/hits.ts'
 import { exportJson, importJson } from '../../src/export.ts'
 import { getMemory, saveMemory } from '../../src/store/memories.ts'
 import { refreshThreadDigest } from '../../src/thread.ts'
+import { updateMemoryFields } from '../../src/store/update.ts'
 import {
   applyRevivals,
   applyTierChanges,
@@ -830,6 +831,100 @@ test('refreshing a thread digest whose row reached the cold pool does not throw'
     assert.equal(row.tier, 2)
     assert.equal(row.pool, 'active', 'a refreshed digest is live again')
     assert.equal(row.cold_since, null)
+  } finally {
+    db.close()
+  }
+})
+
+test('a manual revision corrects the classification without touching the content', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, {
+      scope: 'user',
+      kind: 'decision',
+      l0: 'Adopt plan B',
+      l1: 'body text',
+      importance: 0.5,
+      provenance: { sessionId: 's1' },
+    })
+    const updated = updateMemoryFields(db, id, { kind: 'fact', importance: 0.9 }, 2_000)
+    assert.equal(updated.kind, 'fact')
+    assert.equal(updated.importance, 0.9)
+    // Content is not part of a revision: it is produced by extraction.
+    assert.equal(updated.l0, 'Adopt plan B')
+    assert.equal(updated.l1, 'body text')
+    const audit = db
+      .prepare("SELECT detail FROM audit_log WHERE memory_id = ? AND action = 'update'")
+      .get(id) as { detail: string }
+    const detail = JSON.parse(audit.detail) as {
+      changed: Record<string, { from: unknown; to: unknown }>
+    }
+    assert.deepEqual(detail.changed['kind'], { from: 'decision', to: 'fact' })
+    assert.deepEqual(detail.changed['importance'], { from: 0.5, to: 0.9 })
+  } finally {
+    db.close()
+  }
+})
+
+test('a manual revision cannot mint a decision or a core role', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, { scope: 'user', kind: 'fact', l0: 'x', l1: 'y' })
+    // The whole point of the guard: only extraction may create a decision, and only
+    // after the user has actually decided, so a revision must not be able to.
+    assert.throws(
+      () => updateMemoryFields(db, id, { kind: 'decision' }, 2_000),
+      /only be created by extraction/,
+    )
+    assert.throws(
+      () => updateMemoryFields(db, id, { role: 'core' as never }, 2_000),
+      /core is produced by pinning/,
+    )
+    assert.throws(
+      () => updateMemoryFields(db, id, { visibility: 'everyone' }, 2_000),
+      /visibility must be one of/,
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('moving a memory into project scope requires a key, and leaving it clears one', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, { scope: 'user', kind: 'fact', l0: 'x', l1: 'y' })
+    assert.throws(
+      () => updateMemoryFields(db, id, { scope: 'project' }, 2_000),
+      /requires a projectKey/,
+    )
+    const scoped = updateMemoryFields(
+      db,
+      id,
+      { scope: 'project', projectKey: 'e:/repo' },
+      2_000,
+    )
+    assert.equal(scoped.scope, 'project')
+    assert.equal(scoped.projectKey, 'e:/repo')
+
+    const back = updateMemoryFields(db, id, { scope: 'global' }, 3_000)
+    assert.equal(back.scope, 'global')
+    assert.equal(back.projectKey, null, 'a non-project scope never carries a key')
+  } finally {
+    db.close()
+  }
+})
+
+test('a revision with nothing to change writes no audit and returns the row as-is', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, { scope: 'user', kind: 'fact', l0: 'x', l1: 'y' })
+    const before = getMemory(db, id)!
+    const after = updateMemoryFields(db, id, {}, 2_000)
+    assert.deepEqual(after, before)
+    const audits = db
+      .prepare("SELECT count(*) AS n FROM audit_log WHERE memory_id = ? AND action = 'update'")
+      .get(id) as { n: number }
+    assert.equal(Number(audits.n), 0)
   } finally {
     db.close()
   }

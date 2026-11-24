@@ -309,6 +309,7 @@ test('apply registers all memory tools against a real database', async () => {
       'memory_search',
       'memory_stats',
       'memory_unpin',
+    'memory_update',
       'vault_add',
       'vault_delete',
       'vault_export',

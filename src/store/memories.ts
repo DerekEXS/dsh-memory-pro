@@ -121,6 +121,13 @@ export interface MemoryRow {
   pinMode: 'permanent' | 'decaying' | null
   /** v9 expiry of a decaying pin, in epoch milliseconds. */
   coreUntil: number | null
+  /**
+   * Who may see this memory: `project` / `shared` / `global`.
+   *
+   * Distinct from `scope`, which records the environment it was learned in. Retrieval
+   * keys on this; see v0.5.0 design §4.
+   */
+  visibility: string
   l0: string
   l1: string
   l2: string | null
@@ -397,6 +404,7 @@ export function toMemoryRow(row: Record<string, SQLOutputValue>): MemoryRow {
     pinMode:
       row.pin_mode === 'permanent' || row.pin_mode === 'decaying' ? row.pin_mode : null,
     coreUntil: asNullableNumber(row.core_until),
+    visibility: asText(row.visibility) === '' ? 'project' : asText(row.visibility),
     l0: asText(row.l0),
     l1: asText(row.l1),
     l2: asNullableText(row.l2),

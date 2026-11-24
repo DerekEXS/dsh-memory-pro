@@ -1,4 +1,4 @@
-import type { Context } from '@deepseek-ai/cordis'
+﻿import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, JsonSchemaNode } from '@deepseek-ai/dsh-tools'
 import type { DatabaseSync } from 'node:sqlite'
 import { randomBytes } from 'node:crypto'
@@ -26,10 +26,12 @@ import {
   saveMemory,
   setMemoryVector,
   type MemoryKind,
+  type MemoryRole,
   type MemoryRow,
   type MemoryScope,
   type SaveMemoryInput,
 } from './store/memories.ts'
+import { updateMemoryFields } from './store/update.ts'
 import { resolveDataDir } from './store/db.ts'
 import { recordAudit } from './store/audit.ts'
 import {
@@ -221,6 +223,58 @@ const UNPIN_PARAMETERS = {
 } satisfies JsonSchemaNode
 
 /** `memory_restore` takes only an id; restoring never grants a pin. */
+const UPDATE_PARAMETERS = {
+  type: 'object',
+  properties: {
+    id: { type: 'string', description: 'Memory id.' },
+    kind: {
+      type: 'string',
+      enum: ['fact', 'preference', 'event', 'lesson', 'pattern'],
+      description:
+        'Correct the classification. "decision" is not settable: only extraction may create one, and only after the user has actually decided.',
+    },
+    scope: {
+      type: 'string',
+      enum: ['user', 'global', 'project'],
+      description:
+        'Environment the memory belongs under. "project" requires projectKey; the other scopes clear it.',
+    },
+    projectKey: {
+      type: 'string',
+      description: 'Project key, required when scope is "project".',
+    },
+    importance: { type: 'number', description: 'New usefulness in [0, 1].' },
+    role: {
+      type: 'string',
+      enum: ['broad', 'project'],
+      description:
+        '"core" is produced by pinning and "thread" by digests, so neither is settable here.',
+    },
+    visibility: {
+      type: 'string',
+      enum: ['project', 'shared', 'global'],
+      description: 'Who may see it. Retrieval keys on this, not on scope.',
+    },
+  },
+  required: ['id'],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
+const UPDATE_OUTPUT: JsonSchemaNode = {
+  type: 'object',
+  properties: {
+    id: { type: 'string' },
+    kind: { type: 'string' },
+    scope: { type: 'string' },
+    projectKey: { type: 'string', description: 'Null when the memory is not project-scoped.' },
+    importance: { type: 'number' },
+    role: { type: 'string' },
+    visibility: { type: 'string' },
+  },
+  required: ['id', 'kind', 'scope', 'importance', 'role', 'visibility'],
+  additionalProperties: false,
+}
+
 const RESTORE_PARAMETERS = {
   type: 'object',
   properties: { id: { type: 'string', description: 'Memory id.' } },
@@ -279,7 +333,13 @@ const SEARCH_PARAMETERS = {
       type: 'string',
       enum: ['active', 'cold'],
       description:
-        'Physical pool. Cold is never searched by default; pass "cold" to search archived memories explicitly.',
+        'Physical pool a memory lives in. Cold is never searched by default. This does NOT select archived rows — use status for that.',
+    },
+    status: {
+      type: 'string',
+      enum: ['active', 'archived', 'all'],
+      description:
+        'Lifecycle status. Defaults to active. Use "archived" to search memories that were archived by the dream pass, or "all" for both.',
     },
     limit: { type: 'integer', description: 'Maximum number of memories to return.' },
   },
@@ -567,6 +627,17 @@ function parseSearchArgs(args: unknown): SearchInput {
       throw new Error('argument "pool" must be "active" or "cold"')
     }
     filter.pool = [pool]
+  }
+  // `pool` selects where a memory lives; `status` selects whether it is still in play.
+  // They are independent: archived rows are 619 `pool='active'` and 44 `pool='cold'`, so
+  // "search the archive" cannot be expressed as a pool filter. Until v0.5.0 the tool
+  // description claimed otherwise and the claim never held.
+  const status = optionalString(record, 'status')
+  if (status !== undefined) {
+    if (status !== 'active' && status !== 'archived' && status !== 'all') {
+      throw new Error('argument "status" must be "active", "archived" or "all"')
+    }
+    filter.status = status
   }
   if (Object.keys(filter).length > 0) input.filter = filter
 
@@ -2348,6 +2419,49 @@ export function createMemoryTools(
         throw new Error(
           `memory ${id} cannot be restored: the memory is not archived (status: ${String(row.status ?? '')})`,
         )
+      },
+    },
+    {
+      name: 'memory_update',
+      description:
+        'Correct one memory\'s classification without rewriting it: kind, scope/projectKey, importance, role or visibility. Content is not editable here. Use this instead of delete-and-re-save, which would break memory links and lose hit history. "decision" cannot be set: only extraction creates one, after the user has actually decided.',
+      parameters: UPDATE_PARAMETERS,
+      output: {
+        schema: UPDATE_OUTPUT,
+        render: (_args, value) => {
+          const row = value as { id: string; kind: string; scope: string; visibility: string }
+          return text(
+            `Updated memory ${row.id}: kind=${row.kind} scope=${row.scope} visibility=${row.visibility}`,
+          )
+        },
+      },
+      async execute(args: unknown): Promise<unknown> {
+        const record = (args ?? {}) as Record<string, unknown>
+        const id = parseIdArgs(args)
+        const updated = updateMemoryFields(
+          db,
+          id,
+          {
+            ...(typeof record.kind === 'string' ? { kind: record.kind } : {}),
+            ...(typeof record.scope === 'string' ? { scope: record.scope } : {}),
+            ...(typeof record.projectKey === 'string' ? { projectKey: record.projectKey } : {}),
+            ...(typeof record.importance === 'number' ? { importance: record.importance } : {}),
+            ...(typeof record.role === 'string' ? { role: record.role as MemoryRole } : {}),
+            ...(typeof record.visibility === 'string'
+              ? { visibility: record.visibility }
+              : {}),
+          },
+          nowMs(),
+        )
+        return {
+          id: updated.id,
+          kind: updated.kind,
+          scope: updated.scope,
+          projectKey: updated.projectKey ?? '',
+          importance: updated.importance,
+          role: updated.role,
+          visibility: updated.visibility,
+        }
       },
     },
     {

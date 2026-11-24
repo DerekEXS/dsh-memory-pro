@@ -1,4 +1,4 @@
-import { after, test } from 'node:test'
+﻿import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -136,6 +136,7 @@ test('save three memories, search one, record hits and report stats', async () =
       'memory_search',
       'memory_stats',
       'memory_unpin',
+      'memory_update',
       'vault_add',
       'vault_delete',
       'vault_export',
