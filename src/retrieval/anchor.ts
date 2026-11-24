@@ -106,8 +106,11 @@ export function isAbsolutelyRelevant(
   vector: number | null,
   config: RelevanceAnchorConfig = DEFAULT_RELEVANCE_ANCHOR,
 ): boolean {
-  if (terms.length === 0) return false
-  if (termCoverage(terms, text) >= config.minCoverage) return true
+  // An empty term list means the coverage arm cannot answer — but it must not veto the
+  // cosine arm. A short query ("OK?" …) or one made entirely of stopwords still has an
+  // embedding, and refusing it outright made the whole cosine path unreachable for
+  // exactly the queries that need it most.
+  if (terms.length > 0 && termCoverage(terms, text) >= config.minCoverage) return true
   if (vector !== null && vector >= config.minCosine) return true
   return false
 }

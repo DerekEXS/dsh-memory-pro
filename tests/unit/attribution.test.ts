@@ -12,6 +12,7 @@ import {
   speakerSpans,
 } from '../../src/model/attribution.ts'
 import type { Candidate } from '../../src/model/extractor.ts'
+import { join } from 'node:path'
 
 function candidate(overrides: Partial<Candidate> = {}): Candidate {
   return {

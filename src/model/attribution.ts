@@ -41,7 +41,12 @@ interface Span {
  */
 export function speakerSpans(turnText: string): Span[] {
   const spans: Span[] = []
-  const pattern = /\[(user|assistant)\]/gi
+  // Anchor the label to the start of a line. `buildExtractionUserText` always emits
+  // `[role] text`, so a label is only ever a delimiter there — while a turn's *content*
+  // may legitimately contain the string `[user]`, and this project's conversations do.
+  // An unanchored match let an assistant turn quote the label and re-classify the text
+  // after it as the user speaking, which is enough to smuggle a decision past the guard.
+  const pattern = /(?:^|\n)\[(user|assistant)\][^\S\n]*/gi
   const matches = [...turnText.matchAll(pattern)]
   if (matches.length === 0) {
     const text = turnText.trim()

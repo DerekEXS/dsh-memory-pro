@@ -37,8 +37,11 @@ test('a single candidate is no longer automatically relevant', () => {
   const terms = queryTerms('how is the weather today')
   const unrelated = 'the CBM index depends on USERPROFILE'
   assert.equal(isAbsolutelyRelevant(terms, unrelated, null), false)
-  // Nothing to match on at all is also not relevant.
-  assert.equal(isAbsolutelyRelevant([], unrelated, 1), false)
+  // An empty term list has no coverage to judge with, so only the cosine arm is left —
+  // it must not be vetoed. With no vector there is nothing to go on at all.
+  assert.equal(isAbsolutelyRelevant([], unrelated, 0.9), true, 'a strong cosine still decides')
+  assert.equal(isAbsolutelyRelevant([], unrelated, 0.1), false, 'below the floor')
+  assert.equal(isAbsolutelyRelevant([], unrelated, null), false, 'nothing to go on at all')
 })
 
 test('an unrelated batch cannot pass just because it is the best of a bad set', () => {
