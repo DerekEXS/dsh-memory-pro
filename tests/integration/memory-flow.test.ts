@@ -173,7 +173,7 @@ test('save three memories, search one, record hits and report stats', async () =
     await save.execute(
       {
         scope: 'project',
-        kind: 'decision',
+        kind: 'fact',
         l0: 'Deploy the service with Docker',
         l1: 'The project ships a Dockerfile and a compose file.',
         projectKey: 'E:/repo',
@@ -264,7 +264,7 @@ test('memory_search can restrict to one kind or one project', async () => {
     const project = (await save.execute(
       {
         scope: 'project',
-        kind: 'decision',
+        kind: 'event',
         l0: 'Docker deployment decision',
         l1: 'Docker is the deployment target.',
         projectKey: 'E:/repo',

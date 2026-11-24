@@ -457,21 +457,25 @@ function roleCandidateIds(
 }
 
 /**
- * Candidate pool of the cross-scope channel (v0.3.5).
+ * Candidate pool of the cross-scope channel.
  *
- * Scope is a *directory* attribution, not a knowledge attribution: a memory is
- * stamped with the cwd that was active when it was written, so "how to deploy to
- * the build host" ends up scoped to whatever repository the discussion happened
- * in. Measured: 94 of the build-host memories were `scope='project'`, all keyed
- * to one repository, and therefore invisible from every other project — even
- * after v0.3.4 added a channel, because that channel filtered on `scope IN
- * ('global','user')` and these rows are `project`.
+ * `scope` records the directory a memory was learned in, not who may read it, so it
+ * cannot decide reachability: a row written while working in repository A about
+ * repository B would then be stuck in A. Before v0.5.0, some
+ * cross-repository `project` rows were actually about the wrong project — the rest
+ * were that repository's own knowledge, correctly scoped, and merely invisible
+ * elsewhere because `project` means "this project only".
  *
- * So this channel deliberately does **not** filter by scope ownership. It reads
- * every active semantic memory the caller's scopes permit and lets the stricter
- * relevance threshold decide. The current project's own rows are still preferred
- * by the project channel, which runs first at a looser threshold and whose picks
- * are excluded here.
+ * So this channel keys on `visibility`, not on `scope` ownership: `shared`/`global`
+ * rows travel, `project` rows reach only their own repository. An earlier version of
+ * this comment claimed the channel read *every* active memory regardless of ownership;
+ * that stopped being true when the visibility predicate went in below.
+ *
+ * `scopes` is still honoured, because it carries the subagent isolation rule
+ * (`subagentIncludeUser`).
+ *
+ * The current project's own rows are still preferred by the project channel, which runs
+ * first at a looser threshold and whose picks are excluded here.
  *
  * `scopes` is still honoured, because it carries the subagent isolation rule
  * (`subagentIncludeUser`): a subagent that may not read user-scope memory must

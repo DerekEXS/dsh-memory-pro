@@ -24,9 +24,12 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 ### Fixed
 
-- **A `decision` the user never made can no longer be stored as one.** Extraction is told that a decision
-  may only be grounded in a user turn, and a structural guard demotes any decision whose `grounding`
-  comes from an assistant turn or is empty, prefixing `l1` with `[unconfirmed]`. Prompt wording alone had
+- **A `decision` the user never made is no longer accepted as one.** `memory_save` refuses the kind —
+  the schema no longer offers it and the tool rejects it at the trust boundary — so the only path that can
+  create one is the extraction flush, behind the guard below. Extraction is told that a decision may only be
+  grounded in a user turn, and the guard demotes any decision whose `grounding`
+  comes from an assistant turn or is empty, prefixing `l0` with `[unconfirmed]` (`l0` is what the block
+  renders, so the marker is visible where it matters). Prompt wording alone had
   already failed once: one session produced 60 `decision` rows, most of them the assistant's own
   technical choices, and one of them — "decided to delete the half-built visibility column", extracted
   from a question — was later read as the owner's approval and acted on.

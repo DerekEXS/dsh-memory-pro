@@ -327,7 +327,7 @@ test('apply registers all memory tools against a real database', async () => {
     const saved = (await save.execute(
       {
         scope: 'project',
-        kind: 'decision',
+        kind: 'fact',
         l0: 'Store runs in WAL mode',
         l1: 'SQLite is opened with journal_mode=WAL and a 5s busy timeout.',
         projectKey: 'E:/repo',
@@ -459,7 +459,7 @@ test('memory_pin fixes a memory at L1 and memory_unpin releases it', async () =>
     assert.equal(released.memory.tier, 1)
 
     const project = (await save.execute(
-      { scope: 'project', kind: 'decision', projectKey: 'e:/repo', l0: 'P', l1: 'p' },
+      { scope: 'project', kind: 'fact', projectKey: 'e:/repo', l0: 'P', l1: 'p' },
       {},
     )) as { id: string }
     await assert.rejects(pin.execute({ id: project.id }, {}), /cannot be pinned/)
@@ -501,7 +501,7 @@ test('memory_restore unarchives a project-scoped memory without pinning it', asy
     )
 
     const saved = (await save.execute(
-      { scope: 'project', kind: 'decision', projectKey: 'e:/repo', l0: 'Archived', l1: 'detail' },
+      { scope: 'project', kind: 'fact', projectKey: 'e:/repo', l0: 'Archived', l1: 'detail' },
       {},
     )) as { id: string }
     const seeding = openDb(dataDir)
@@ -586,7 +586,7 @@ test('memory_save can pin in one call and rejects role core', async () => {
     const save = harness.registered.get('memory_save')!
     const get = harness.registered.get('memory_get')!
     const saved = (await save.execute(
-      { scope: 'global', kind: 'decision', l0: 'Keep me', l1: 'detail', pin: true }, {},
+      { scope: 'global', kind: 'fact', l0: 'Keep me', l1: 'detail', pin: true }, {},
     )) as { id: string }
     const row = (await get.execute({ id: saved.id }, {})) as {
       memory: { role: string; pinMode: string }
@@ -1058,12 +1058,12 @@ test('persisted settings overrides are applied on the next plugin load', async (
     for (let index = 0; index < 2; index += 1) {
       saveMemory(seedDb, {
         scope: 'global',
-        kind: 'decision',
+        kind: 'fact',
         l0: `injectable memory ${index}`,
         l1: `injectable detail ${index}`,
       })
     }
-    seedDb.prepare("UPDATE memories SET tier = 1, pool = 'active', cold_since = NULL, role = 'core' WHERE kind = 'decision'").run()
+    seedDb.prepare("UPDATE memories SET tier = 1, pool = 'active', cold_since = NULL, role = 'core' WHERE l0 LIKE 'injectable memory %'").run()
   } finally {
     seedDb.close()
   }

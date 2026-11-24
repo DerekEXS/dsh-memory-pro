@@ -236,7 +236,7 @@ test('a permanent pin without untilDays never demotes', async () => {
   try {
     const id = await save(fixture, {
       scope: 'global',
-      kind: 'decision',
+      kind: 'fact',
       l0: 'permanently pinned decision',
     })
     const pinned = (await fixture.tool('memory_pin').execute(
@@ -289,7 +289,7 @@ test('memory_restore returns an archived project row to project injection', asyn
   try {
     const id = await save(fixture, {
       scope: 'project',
-      kind: 'decision',
+      kind: 'fact',
       l0: 'archived project decision',
       projectKey: 'E:/repo',
     })

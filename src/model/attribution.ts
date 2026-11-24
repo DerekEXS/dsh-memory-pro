@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Speaker attribution for extracted candidates.
  *
  * The extraction prompt is told that a `decision` may only be grounded in a user
@@ -102,10 +102,16 @@ export function attributeDecisions(
   return candidates.map((candidate) => {
     if (candidate.kind !== 'decision') return candidate
     if (attributionOf(candidate.grounding, spans) === 'user') return candidate
+    // The prefix goes on `l0`, not `l1`: injection renders only the summary line, so a
+    // marker on `l1` is invisible exactly where the demotion matters. Leaving the
+    // original text unmarked is what let a demoted "decided to delete …" be read back
+    // as a decision — the kind changed, but nothing the reader could see did.
+    const summary = candidate.l0.trim()
     const body = candidate.l1.trim()
     return {
       ...candidate,
       kind: 'fact',
+      l0: summary.startsWith(UNCONFIRMED_PREFIX) ? candidate.l0 : `${UNCONFIRMED_PREFIX}${summary}`,
       l1: body.startsWith(UNCONFIRMED_PREFIX) ? candidate.l1 : `${UNCONFIRMED_PREFIX}${body}`,
     }
   })

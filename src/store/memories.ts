@@ -1,4 +1,4 @@
-import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+﻿import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { newId } from '../util/ids.ts'
 import { nowMs } from '../util/time.ts'
 import { cjkBigram } from '../util/token.ts'

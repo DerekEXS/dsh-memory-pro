@@ -1,4 +1,4 @@
-﻿import type { Context } from '@deepseek-ai/cordis'
+import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, JsonSchemaNode } from '@deepseek-ai/dsh-tools'
 import type { DatabaseSync } from 'node:sqlite'
 import { randomBytes } from 'node:crypto'
@@ -96,8 +96,13 @@ const SAVE_PARAMETERS = {
     },
     kind: {
       type: 'string',
-      enum: [...MEMORY_KINDS],
-      description: 'Memory kind.',
+      // `decision` is absent on purpose: only extraction may create one, and only after
+      // the attribution guard confirmed the user actually said it. Exposing it here made
+      // that guard a formality — a caller could store an unattributable "decision" and
+      // the injection block would later read it back as consent.
+      enum: MEMORY_KINDS.filter((kind) => kind !== 'decision'),
+      description:
+        'Memory kind. A decision cannot be stored directly: extraction creates those, and only from a user turn.',
     },
     l0: {
       type: 'string',
@@ -2285,6 +2290,16 @@ export function createMemoryTools(
       async execute(args: unknown): Promise<unknown> {
         const record = requireRecord(args)
         const input = redactSaveInput(parseSaveArgs(args))
+        // A decision may only come from extraction, where the attribution guard has
+        // checked that the user actually said it. Accepting one here makes that guard a
+        // formality: the row is stored, and the next turn reads it back from the
+        // injected block as consent. The schema no longer offers the kind; this refuses
+        // it at the trust boundary as well.
+        if (input.kind === 'decision') {
+          throw new Error(
+            "a decision cannot be stored directly: it is recorded from the user's own turn by extraction, not written by the agent",
+          )
+        }
         const pin = parsePinFlag(record)
         if (pin) {
           // One shared predicate keeps the pre-insert error in step with the
