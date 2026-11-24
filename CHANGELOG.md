@@ -5,6 +5,46 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.5.1 — 2026-11-25
+
+### Changed
+
+- **The extractor is fed the user's own words only.** By default no `[assistant]` turn reaches it,
+  and every candidate must carry a `grounding` that appears verbatim in one of the messages that were
+  actually sent. A candidate without a quote, or quoting something the model never saw, is dropped —
+  not demoted, because demoting was tried in v0.5.0 and the sentence was injected anyway with a
+  different label.
+- `role` is now a structural fact: `TurnPayload` carries the per-message `{id, role, text}` the
+  collector built, so the label regex in the old attribution guard is gone. The three ways that regex
+  could be defeated — a label quoted inside a turn, a label cut off by the length budget, an
+  unlabelled turn assumed to be the user — cannot occur without text to parse.
+- `decision` gains a bounded veto: a candidate whose quote sits in a question or a clause-initial
+  refusal is dropped. It covers the two shapes that produced actual failures; it is a filter, not a
+  consent detector, and §6 of the design says so.
+- "Remember this" opens the assistant turn **for that turn only**. It does not bypass the quote check,
+  it does not survive a merge into a later turn, and "不要记住" does not open anything.
+- `forceKeep` no longer overrides grounding: an instruction to remember is not permission to remember
+  something the user never said.
+
+### Fixed
+
+- An export/import round trip dropped `visibility`, silently downgrading every `shared` and `global`
+  memory to `project` and stopping cross-project recall. The document now carries it, and a document
+  written before the field existed leaves the stored value alone instead of resetting it.
+- Redaction runs per message, and admission compares against the **redacted** text the model saw —
+  previously a quote containing a secret was rejected even though the model was shown the placeholder.
+
+### Added
+
+- `prep/legacy-triage.mjs`, which archives the failure session's decisions and nothing else. The
+  first version of this classified legacy rows by "has no grounding"; measurement showed that is
+  exactly backwards — none of the 21 ungrounded decisions belong to the failure session, and they are
+  file imports of real owner rulings. The script pins the known session id instead of guessing.
+
+### Removed
+
+- The speaker-attribution guard, the `[unconfirmed]` demotion path, and the sentence-splitting regex
+  they depended on.
 ## 0.5.0 — 2026-11-24
 
 ### Added
