@@ -315,6 +315,11 @@ const SCAFFOLDING_PHRASES: readonly string[] = [
   'use when starting ',
   'use when asked ',
   'use when a task ',
+  // The two shapes the first pass missed: one skill opens with an emphatic instruction, one with
+  // a gerund after "about to". Validated against the rows the catalogue produced.
+  'use when about to ',
+  'you must use this ',
+  'you must use this before',
   'use only when ',
   'use on windows for ',
   'mandatory: execute first',
