@@ -1,4 +1,4 @@
-import z from '@deepseek-ai/schemastery'
+﻿import z from '@deepseek-ai/schemastery'
 import { DEFAULT_IGNORED_DIRECTORIES } from './project/scan.ts'
 
 /** Embedding protocols accepted by the adapter and the settings page. */
@@ -203,6 +203,19 @@ export const Config = z.object({
       thinking: z.boolean().default(false),
       maxInputTokens: z.natural().max(32000).default(6000),
       minNewMessages: z.natural().default(2),
+    /**
+     * Let the extractor see the assistant's own turns.
+     *
+     * Off by default, and the default is the point: the assistant's replies are context, not a
+     * knowledge source, and a store that treats them as one eventually reads a suggestion back
+     * as if the user had said it.
+     *
+     * When enabled, an assistant turn becomes available as evidence, but only for `event` and
+     * `pattern` — the kinds that describe the conversation rather than the world. A `fact`, a
+     * `preference` or a `decision` quoting the assistant is still refused, because those three
+     * claim something about reality and the assistant's own reasoning cannot establish it.
+     */
+    captureAssistant: z.boolean().default(false),
       dedupThreshold: z.percent().default(0.7),
       /** Similar memories considered by the dedupe model per candidate. */
       dedupTopK: z.natural().default(3),

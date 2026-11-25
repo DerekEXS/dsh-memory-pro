@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Admission for extracted candidates: is the quote something the model was actually given?
  *
  * This replaces the speaker-attribution guard that shipped in v0.5.0. That guard tried to
@@ -241,6 +241,7 @@ export function sentencesSpanning(text: string, quote: string): string[] {
 export function admissionRefusal(
   candidate: Candidate,
   messages: readonly ExtractionTurn[],
+  options: { explicitlyRequested?: boolean } = {},
 ): string | null {
   const quote = (candidate.grounding ?? '').trim()
   // An empty quote satisfies `String.includes('')` for every message — the one way this
@@ -251,6 +252,19 @@ export function admissionRefusal(
     (message) => typeof message.text === 'string' && message.text.toLowerCase().includes(lower),
   )
   if (hit === undefined) return 'grounding not in the input'
+  // When the operator lets the extractor see assistant turns, those turns may only support the
+  // kinds that describe the conversation. A fact, a preference and a decision all claim something
+  // about the real world, and the assistant's own reasoning cannot establish that — which is the
+  // incident, one layer down.
+  // An explicit "remember this" is the user authorising the assistant turn as a source, so the
+  // restriction lifts: without that, asking to remember a finding could never store it.
+  if (
+    options.explicitlyRequested !== true &&
+    REALITY_KINDS.has(candidate.kind) &&
+    hit.role === 'assistant'
+  ) {
+    return `a ${candidate.kind} cannot rest on the assistant's own words`
+  }
   // Only `decision` carries an authorization meaning; a question that states a constraint
   // becomes a `fact`, where it is harmless.
   if (candidate.kind !== 'decision') return null
@@ -300,6 +314,9 @@ export function withoutConstructedReality(candidates: readonly Candidate[]): Can
 export function admitByGrounding(
   candidates: readonly Candidate[],
   messages: readonly ExtractionTurn[],
+  options: { explicitlyRequested?: boolean } = {},
 ): Candidate[] {
-  return candidates.filter((candidate) => admissionRefusal(candidate, messages) === null)
+  return candidates.filter(
+    (candidate) => admissionRefusal(candidate, messages, options) === null,
+  )
 }

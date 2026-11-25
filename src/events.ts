@@ -368,6 +368,13 @@ export interface TurnCollectorDeps {
   maxChars?: number
   /** Literal phrases that force a turn's candidates to be kept. */
   triggerWords?: readonly string[]
+  /**
+   * Whether the assistant's own turns may be fed to the extractor.
+   *
+   * Off by default. When on, those turns are available as evidence, but an admission guard still
+   * restricts them to kinds that describe the conversation rather than the world.
+   */
+  captureAssistant?: boolean
 }
 
 /** Structural slice of the live DSH session the collector reads. */
@@ -539,7 +546,11 @@ export function createTurnCollector(deps: TurnCollectorDeps): {
       // debounce window, and "记住这个" in an earlier turn must not open the assistant's
       // input for a later one.
       const keepOpen = hasAffirmativeTrigger(turnUserText, deps.triggerWords)
-      const included = keepOpen ? turns : turns.filter((turn) => turn.role === 'user')
+      // `captureAssistant` is off by default: the assistant's replies are context, not a knowledge
+      // source. When the operator turns it on, those turns become available as evidence, and the
+      // admission guard still restricts them to kinds that describe the conversation.
+      const includeAssistant = keepOpen || deps.captureAssistant === true
+      const included = includeAssistant ? turns : turns.filter((turn) => turn.role === 'user')
       const built = buildExtractionUserText({ turns: included, maxChars })
       const text = built.text.trim()
       if (text === '') return

@@ -1237,7 +1237,11 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
   // Grounding answers whether the model saw these words; the register answers whether the
   // model was told they describe reality. A hypothetical wearing `preference` reads back as
   // fact, and no quote check can tell it apart — the words really were the user's.
-  const grounded = withoutConstructedReality(admitByGrounding(candidates, deps.admittedMessages))
+  const grounded = withoutConstructedReality(
+    admitByGrounding(candidates, deps.admittedMessages, {
+      explicitlyRequested: payload.forceKeep === true,
+    }),
+  )
   // forceKeep raises the importance floor and overrides the extractor's own keep verdict. It
   // does not bypass grounding: "记住这个" is an instruction to remember, not permission to
   // remember things the user never said.

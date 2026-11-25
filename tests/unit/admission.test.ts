@@ -217,3 +217,30 @@ test('an unlabeled candidate is treated as real', () => {
   } as Candidate
   assert.deepEqual(withoutConstructedReality([unlabeled]), [unlabeled])
 })
+
+test('assistant words can support an event but never a fact', () => {
+  // With captureAssistant on, the assistant's turns become available as evidence. They may
+  // describe the conversation; they may not establish something about the world.
+  const messages: ExtractionTurn[] = [
+    { role: 'user', text: '让它记着吧' },
+    { role: 'assistant', text: 'The build host is reachable at ten dot one' },
+  ]
+  const event = candidate({ kind: 'event', grounding: 'The build host is reachable' })
+  const fact = candidate({ kind: 'fact', grounding: 'The build host is reachable' })
+  assert.equal(admissionRefusal(event, messages), null, 'an event survives')
+  assert.match(
+    String(admissionRefusal(fact, messages)),
+    /cannot rest on the assistant/,
+    'a fact does not',
+  )
+})
+
+test('an explicit request lifts the restriction', () => {
+  // Without this, "remember this finding" could never store the finding.
+  const messages: ExtractionTurn[] = [
+    { role: 'user', text: '记住这个' },
+    { role: 'assistant', text: 'The build host is reachable at ten dot one' },
+  ]
+  const fact = candidate({ kind: 'fact', grounding: 'The build host is reachable' })
+  assert.equal(admissionRefusal(fact, messages, { explicitlyRequested: true }), null)
+})
