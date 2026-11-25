@@ -5,6 +5,30 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.5.2 — 2026-11-25
+
+### Changed
+
+- **A decision or an event is append-only.** MERGE rewrites the target's text in place, which for a
+  kind that records what happened silently rewrites history — and that is exactly how the failure
+  propagated: a incorrect `decision` was merged into and its rewritten text kept the old row's
+  authority. Two rows saying similar things is recoverable; one row whose text no longer matches the
+  record is not. SUPERSEDE stays allowed: it appends the replacement and marks the old row, so a
+  reversal is recorded rather than overwritten.
+- The supersede path now creates the replacement before retiring the old row. The batch is one
+  transaction, so the old order was not a data-loss bug — the window it opened could only matter if
+  the transaction were ever split, and the new order needs no window at all.
+
+### Added
+
+- **A hypothetical cannot be stored as a fact about the real world.** The extractor now classifies
+  every candidate's register as `real` or `constructed` — "about the hypothetical is real; within
+  the hypothetical is constructed", and an unclear case counts as constructed. A `fact`, `preference`
+  or `decision` marked constructed is discarded; `event` and `pattern` are exempt, because recording
+  "the user explored a hypothetical" is itself true.
+- This closes the last variant of the failure that the previous release left open. Narrowing the
+  extractor to user turns removed the assistant's guesses, but a user's own "假如我是…" carried valid
+  grounding and landed as a fact, where the next turn would read it as one.
 ## 0.5.1 — 2026-11-25
 
 ### Changed
