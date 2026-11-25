@@ -1,4 +1,4 @@
-﻿/**
+/**
  * LLM extraction of memory candidates from one conversation fragment
  * (design §8.1, M3).
  *
@@ -68,8 +68,9 @@ export interface Candidate {
    * the next turn reads it back as fact — the same shape as the failure, with the user's own
    * words rather than the assistant's.
    *
-   * Measured from the extractor, so it is a label rather than a structural fact; the guard in
-   * `register.ts` is what makes an unlabeled hypothetical harmless.
+   * Measured from the extractor, so it is a label rather than a structural fact.
+   * `withoutConstructedReality` in `admission.ts` acts on it, but a model that omits the field is
+   * treated as `real` — so this is defence in depth, not a guarantee.
    */
   register?: 'real' | 'constructed'
 }
