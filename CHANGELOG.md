@@ -5,6 +5,15 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.5.4 — 2026-11-26
+
+### Fixed
+
+- **A thread digest whose memories are gone is retired, not rewritten empty.** The digest is derived
+  from its project's active rows, and the early-exit branch only prevented *creating* one below two
+  rows — an existing digest fell through and was rebuilt from a near-empty source. That left an
+  empty row in the injection path: a block every turn pays for and nobody can act on. It is now
+  archived, so the state stays honest and `memory_restore` can bring it back.
 ## 0.5.3 — 2026-11-26
 
 ### Fixed
