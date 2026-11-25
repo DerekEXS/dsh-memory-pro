@@ -188,6 +188,11 @@ export function hasAffirmativeTrigger(
   words: readonly string[] | undefined,
 ): boolean {
   const lower = text.toLowerCase()
+  // A question is not an instruction. "需要记住这个吗" contains a trigger word but asks, it does
+  // not ask to remember — treating it as one opens the assistant turn on a question, which is the
+  // incident shape with the roles reversed.
+  if (lower.includes('？') || lower.includes('?')) return false
+  if (QUESTION_MARKERS.some((marker) => lower.includes(marker))) return false
   for (const word of words ?? []) {
     const needle = word.trim().toLowerCase()
     if (needle === '') continue
@@ -282,7 +287,14 @@ export function admissionRefusal(
  * done, a `decision` that something was settled. All three are claims about reality, so a
  * statement offered only inside a hypothesis cannot honestly wear them.
  */
-const REALITY_KINDS: ReadonlySet<string> = new Set(['fact', 'preference', 'decision'])
+const REALITY_KINDS: ReadonlySet<string> = new Set([
+  'fact',
+  'preference',
+  'decision',
+  // A lesson is a rule derived from a mistake, so it claims the same authority as a fact.
+  // An assistant-authored lesson is the failure shape exactly.
+  'lesson',
+])
 
 /**
  * Drop candidates that describe a hypothetical as though it were real.

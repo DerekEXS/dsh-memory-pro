@@ -1,4 +1,5 @@
 ﻿import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import { canMergeInto } from '../model/kind-policy.ts'
 import { newId } from '../util/ids.ts'
 import { nowMs } from '../util/time.ts'
 import { cjkBigram } from '../util/token.ts'
@@ -582,6 +583,17 @@ function mergeProvenance(
  * @throws {Error} when the merged text or tags are unusable.
  */
 export function applyMerge(db: DatabaseSync, id: string, patch: MergePatch): boolean {
+  // A merge rewrites the row's text in place, so a kind that records what happened cannot be a
+  // target. This check lives here rather than at each caller because this is the only function
+  // that rewrites text: the extraction flush already downgrades its own merges, but the dreaming
+  // engine reaches the same rows by another path, and one guard at the write beats two at the
+  // call sites — the second of which would eventually be forgotten.
+  const targetRow = db.prepare('SELECT kind FROM memories WHERE id = ?').get(id)
+  if (targetRow !== undefined && !canMergeInto(String(targetRow.kind ?? ''))) {
+    throw new Error(
+      `memory ${id} records an event (${String(targetRow.kind)}); merging would rewrite it`,
+    )
+  }
   if (typeof patch.l0 !== 'string' || patch.l0.trim() === '') {
     throw new Error('memory l0 must be a non-empty string')
   }
