@@ -929,3 +929,43 @@ test('a revision with nothing to change writes no audit and returns the row as-i
     db.close()
   }
 })
+
+test('a digest whose memories are gone is retired, not rewritten empty', () => {
+  // A digest is derived from its project's active rows. When they are all archived, rebuilding it
+  // would leave an empty row occupying the injection path — a block every turn pays for and
+  // nobody can act on. Retiring it keeps the store honest.
+  const db = openDb(makeTempDir())
+  try {
+    const memA = saveMemory(db, {
+      scope: 'project',
+      kind: 'decision',
+      projectKey: 'e:/gone',
+      l0: 'first row',
+      l1: 'detail',
+    })
+    saveMemory(db, {
+      scope: 'project',
+      kind: 'lesson',
+      projectKey: 'e:/gone',
+      l0: 'second row',
+      l1: 'detail',
+    })
+    const digestId = refreshThreadDigest({ db, projectKey: 'e:/gone', now: NOW })
+    assert.equal(typeof digestId, 'string', 'digest created from two rows')
+
+    // Down to one row: still not a thread.
+    db.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(memA)
+    const afterOne = refreshThreadDigest({ db, projectKey: 'e:/gone', now: NOW + 1000 })
+    assert.equal(afterOne, undefined, 'no id is returned for a retired digest')
+    const retired = db
+      .prepare("SELECT status, length(l1) n FROM memories WHERE id = ?")
+      .get(digestId as string) as { status: string; n: number }
+    assert.equal(retired.status, 'archived', 'the digest row is retired rather than emptied')
+    assert.notEqual(retired.n, 0, 'and its old text is left intact, so the decision is reversible')
+
+    // Idempotent: asking again changes nothing and does not throw.
+    assert.equal(refreshThreadDigest({ db, projectKey: 'e:/gone', now: NOW + 2000 }), undefined)
+  } finally {
+    db.close()
+  }
+})

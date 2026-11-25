@@ -6,7 +6,7 @@
  * "where were we" index that the next session can inject on its first turn.
  */
 import type { DatabaseSync } from 'node:sqlite'
-import { buildSearchText, saveMemory } from './store/memories.ts'
+import { archiveMemory, buildSearchText, saveMemory } from './store/memories.ts'
 import { nowMs } from './util/time.ts'
 
 export interface ThreadDigestOptions {
@@ -35,7 +35,10 @@ export function refreshThreadDigest(options: ThreadDigestOptions): string | unde
     )
     .all(projectKey) as Array<{ l0?: unknown; kind?: unknown }>
   if (recent.length < 2) {
-    // One memory is not a thread; do not create a redundant digest row.
+    // One memory is not a thread, and none is not a thread either. An existing digest is retired
+    // rather than rewritten from a near-empty source: the rows it summarised are gone, so a digest
+    // rebuilt from them would sit in the injection path saying nothing — and if it is rebuilt empty
+    // often enough, that is a row every turn pays for and nobody can act on.
     const existing = db
       .prepare(
         `SELECT id FROM memories
@@ -44,6 +47,8 @@ export function refreshThreadDigest(options: ThreadDigestOptions): string | unde
       )
       .get(threadKey, projectKey) as { id?: unknown } | undefined
     if (typeof existing?.id !== 'string') return undefined
+    archiveMemory(db, existing.id, now)
+    return undefined
   }
 
   const name = projectKey.split('/').filter(Boolean).at(-1) ?? projectKey
