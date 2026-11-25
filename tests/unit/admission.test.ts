@@ -11,6 +11,7 @@ import {
   isNonConsentClause,
   sentencesSpanning,
   splitClauses,
+  withoutConstructedReality,
 } from '../../src/model/admission.ts'
 import type { Candidate } from '../../src/model/extractor.ts'
 import type { ExtractionTurn } from '../../src/model/prompts.ts'
@@ -154,4 +155,65 @@ test('a trailing quote does not hide the question mark', () => {
     String(admissionRefusal(candidate({ kind: 'decision', grounding: '删除该列' }), messages)),
     /not a decision/,
   )
+})
+
+test('a hypothetical cannot wear a kind that claims reality', () => {
+  // "假如我是架构师，我会把日志放 journald" is a real sentence about an unreal world. As a
+  // `preference` it reads back next turn as fact, and a quote check cannot tell the difference —
+  // the words genuinely were the user's.
+  const constructed = (kind: string): Candidate =>
+    ({
+      kind,
+      l0: 'Hypothetical about logging',
+      l1: 'If the user were an architect, logs would go to journald.',
+      importance: 0.6,
+      confidence: 0.6,
+      tags: [],
+      keep: true,
+      grounding: '假如我是架构师',
+      register: 'constructed',
+    }) as Candidate
+
+  const kept = withoutConstructedReality([
+    constructed('fact'),
+    constructed('preference'),
+    constructed('decision'),
+    constructed('event'),
+    constructed('pattern'),
+  ])
+  assert.deepEqual(
+    kept.map((candidate) => candidate.kind),
+    ['event', 'pattern'],
+    'only the kinds that describe the conversation survive',
+  )
+})
+
+test('a real statement keeps its kind', () => {
+  const real = {
+    kind: 'preference',
+    l0: 'Prefers journald',
+    l1: 'The user wants logs in journald.',
+    importance: 0.8,
+    confidence: 0.8,
+    tags: [],
+    keep: true,
+    grounding: '日志放 journald',
+    register: 'real',
+  } as Candidate
+  assert.deepEqual(withoutConstructedReality([real]), [real])
+})
+
+test('an unlabeled candidate is treated as real', () => {
+  // Older models do not emit the field; defaulting the other way would silently drop everything.
+  const unlabeled = {
+    kind: 'fact',
+    l0: 'x',
+    l1: 'y',
+    importance: 0.6,
+    confidence: 0.6,
+    tags: [],
+    keep: true,
+    grounding: 'z',
+  } as Candidate
+  assert.deepEqual(withoutConstructedReality([unlabeled]), [unlabeled])
 })

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * LLM extraction of memory candidates from one conversation fragment
  * (design §8.1, M3).
  *
@@ -60,6 +60,18 @@ export interface Candidate {
   keep: boolean
   /** Short verbatim quote from the transcript that supports the memory. */
   grounding?: string
+  /**
+   * Whether the statement is offered as real, or only inside a hypothesis, fiction or roleplay.
+   *
+   * A user writing "假如我是架构师，我会把日志放 journald" states a preference about a world that
+   * does not exist. Stored as a `preference` it becomes indistinguishable from a real one, and
+   * the next turn reads it back as fact — the same shape as the failure, with the user's own
+   * words rather than the assistant's.
+   *
+   * Measured from the extractor, so it is a label rather than a structural fact; the guard in
+   * `register.ts` is what makes an unlabeled hypothetical harmless.
+   */
+  register?: 'real' | 'constructed'
 }
 
 /** Input of one extraction. */
@@ -349,6 +361,10 @@ function candidateOf(value: unknown, index: number): Candidate {
 
   const grounding = typeof value.grounding === 'string' ? value.grounding.trim() : ''
   if (grounding !== '') candidate.grounding = truncate(grounding, MAX_GROUNDING_CHARS)
+  // Absent means the model did not classify the register. Treated as `real`, matching the
+  // behaviour before the field existed, so an older model cannot silently drop everything.
+  if (value.register === 'constructed') candidate.register = 'constructed'
+  else candidate.register = 'real'
 
   return candidate
 }

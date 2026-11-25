@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Admission for extracted candidates: is the quote something the model was actually given?
  *
  * This replaces the speaker-attribution guard that shipped in v0.5.0. That guard tried to
@@ -259,6 +259,35 @@ export function admissionRefusal(
   )
   if (offending !== undefined) return `not a decision: "${offending.slice(0, 40)}"`
   return null
+}
+
+/**
+ * Kinds whose whole point is that the statement holds in the real world.
+ *
+ * A `fact` asserts something about the environment, a `preference` about how the user wants work
+ * done, a `decision` that something was settled. All three are claims about reality, so a
+ * statement offered only inside a hypothesis cannot honestly wear them.
+ */
+const REALITY_KINDS: ReadonlySet<string> = new Set(['fact', 'preference', 'decision'])
+
+/**
+ * Drop candidates that describe a hypothetical as though it were real.
+ *
+ * A user writing "假如我是架构师，我会把日志放 journald" has said something real about a world that
+ * does not exist. Stored as a `preference` it becomes indistinguishable from one that does, and
+ * the next turn reads it back as fact — the same shape as the failure, except the words are the
+ * user's own, so a grounding check cannot tell them apart.
+ *
+ * `event` and `pattern` are exempt: recording "the user explored a hypothetical about logging" is
+ * a true statement about the conversation, and refusing it would lose the only useful thing here.
+ *
+ * @param candidates Candidates that already passed admission.
+ * @returns Candidates whose subject is real.
+ */
+export function withoutConstructedReality(candidates: readonly Candidate[]): Candidate[] {
+  return candidates.filter(
+    (candidate) => candidate.register !== 'constructed' || !REALITY_KINDS.has(candidate.kind),
+  )
 }
 
 /**

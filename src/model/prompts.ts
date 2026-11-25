@@ -43,6 +43,18 @@ When the fragment does contain an [assistant] turn, the user asked to remember t
 
 Your task: find only the information that will still be useful in future sessions and return it as JSON.
 
+# Real or imagined
+
+Before storing anything, decide what kind of world the statement is about. Set register to
+- "real": the statement holds in the world the user actually lives in.
+- "constructed": it holds only inside a hypothesis, a fiction, a roleplay, or a hypothetical the
+  user is exploring ("假如我是…", "如果换成…", "在我的小说里…", "let's say I were…").
+
+"about the hypothetical is real; within the hypothetical is constructed." What the user is doing —
+considering an alternative — is itself real; the alternative is not. When you cannot tell, use
+"constructed". A candidate marked constructed is discarded unless its kind is event or pattern,
+because a fact, a preference and a decision all claim something about the real world.
+
 # Every candidate needs a quote
 
 Set grounding on **every** candidate to a verbatim span copied from one of the messages you were given. A candidate whose quote cannot be found in the input is discarded before it is stored, so an invented or paraphrased quote costs you the memory.

@@ -18,7 +18,7 @@ import { runSemantic, type SemanticConfig, type SemanticStats } from './dream/se
 import { createTurnCollector, createTurnQueue, readAgentMessages, type TurnPayload } from './events.ts'
 import { MEMORY_USAGE_TEXT, createInjector, type PreStepDecision } from './inject.ts'
 import { createEmbedder, type Embedder } from './model/embedding.ts'
-import { admitByGrounding } from './model/admission.ts'
+import { admitByGrounding, withoutConstructedReality } from './model/admission.ts'
 import { canMergeInto } from './model/kind-policy.ts'
 import { buildExtractionUserText, type ExtractionTurn } from './model/prompts.ts'
 import { decideAdmission, decideDedup, type CandidateRef, type DedupDecision } from './model/dedupe.ts'
@@ -1234,7 +1234,10 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
   //
   // Demotion is gone on purpose. v0.5.0 turned an unattributable `decision` into a `fact`
   // and the same sentence was injected verbatim, which changed the label and nothing else.
-  const grounded = admitByGrounding(candidates, deps.admittedMessages)
+  // Grounding answers whether the model saw these words; the register answers whether the
+  // model was told they describe reality. A hypothetical wearing `preference` reads back as
+  // fact, and no quote check can tell it apart — the words really were the user's.
+  const grounded = withoutConstructedReality(admitByGrounding(candidates, deps.admittedMessages))
   // forceKeep raises the importance floor and overrides the extractor's own keep verdict. It
   // does not bypass grounding: "记住这个" is an instruction to remember, not permission to
   // remember things the user never said.
