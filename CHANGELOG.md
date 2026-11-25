@@ -21,6 +21,12 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 ### Added
 
+- `extraction.captureAssistant` (default `false`) lets the extractor see the assistant's own
+  turns. When on, those turns may support `event` and `pattern` — the kinds that describe the
+  conversation — but never `fact`, `preference` or `decision`, because those claim something about
+  the real world and the assistant's reasoning cannot establish it. An explicit "remember this" is
+  the user authorising that turn as a source, so the restriction lifts for that turn only.
+
 - **A hypothetical cannot be stored as a fact about the real world.** The extractor now classifies
   every candidate's register as `real` or `constructed` — "about the hypothetical is real; within
   the hypothetical is constructed", and an unclear case counts as constructed. A `fact`, `preference`
