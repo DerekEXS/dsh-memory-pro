@@ -19,6 +19,7 @@ import { createTurnCollector, createTurnQueue, readAgentMessages, type TurnPaylo
 import { MEMORY_USAGE_TEXT, createInjector, type PreStepDecision } from './inject.ts'
 import { createEmbedder, type Embedder } from './model/embedding.ts'
 import { admitByGrounding } from './model/admission.ts'
+import { canMergeInto } from './model/kind-policy.ts'
 import { buildExtractionUserText, type ExtractionTurn } from './model/prompts.ts'
 import { decideAdmission, decideDedup, type CandidateRef, type DedupDecision } from './model/dedupe.ts'
 import {
@@ -1000,6 +1001,22 @@ export function usableDecision(
       target: undefined,
     }
   }
+  // MERGE rewrites the target's text in place. For a kind that records what happened — a
+  // decision, an incident — that silently rewrites history, and it is how the incorrect
+  // decision propagated: the rewritten text kept the old row's authority. Two rows saying
+  // similar things is recoverable; one row whose text no longer matches the record is not.
+  //
+  // SUPERSEDE stays allowed for these kinds: it appends a new row and marks the old one as
+  // replaced, so a reversal is itself recorded rather than overwritten.
+  if (decision.action === 'MERGE' && !canMergeInto(target.kind)) {
+    return {
+      decision: {
+        action: 'CREATE',
+        reason: `${target.kind} records an event; merging would rewrite it`,
+      },
+      target: undefined,
+    }
+  }
   return { decision, target }
 }
 
@@ -1131,10 +1148,14 @@ function applyPreparedWrite(
     return
   }
 
-  // SUPERSEDE: archive the old memory, create the replacement and link them so
-  // the timeline can show what replaced what.
-  archiveMemory(db, target.id, now)
+  // SUPERSEDE: create the replacement first, then retire the old row.
+  //
+  // The order matters. Archiving first means a failure in `createMemoryRow` leaves the store
+  // with the old memory gone and no replacement — the batch transaction rolls back, but the
+  // window exists, and the reverse order needs no window at all. The chain is written after
+  // both rows exist, so a link can never point at a row that was never created.
   const createdId = createMemoryRow(db, write, payload, scope, projectKey, signature)
+  archiveMemory(db, target.id, now)
   addMemoryLink(db, target.id, createdId, 'superseded_by', now)
   recordAudit(db, {
     actor: AUDIT_ACTOR,
