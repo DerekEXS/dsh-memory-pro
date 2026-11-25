@@ -252,6 +252,9 @@ export function admissionRefusal(
   // An empty quote satisfies `String.includes('')` for every message — the one way this
   // check could be trivially defeated, and a branch the parser genuinely produces.
   if (quote === '') return 'no grounding'
+  // Second line of defence: a quote from host scaffolding can never become a memory, whatever the
+  // collector did or did not filter.
+  if (isScaffoldingQuote(quote)) return 'quoted host scaffolding'
   const lower = quote.toLowerCase()
   const hit = messages.find(
     (message) => typeof message.text === 'string' && message.text.toLowerCase().includes(lower),
@@ -278,6 +281,39 @@ export function admissionRefusal(
   )
   if (offending !== undefined) return `not a decision: "${offending.slice(0, 40)}"`
   return null
+}
+
+/**
+ * Scaffolding the host injects as ordinary user text.
+ *
+ * The collector filters these by `source.kind` now, which is the real fix. This list is the second
+ * line: if a host ever delivers scaffolding without a producer tag, a quote from it still cannot
+ * become a memory. Before the fix, these phrases accounted for junk
+ * memories and one active `decision` written from a skill description.
+ *
+ * Only templates that are unambiguously machine-generated belong here. A phrase that a person could
+ * plausibly type does not — rejecting those would lose real memories, which is worse than keeping
+ * noise.
+ */
+const SCAFFOLDING_PHRASES: readonly string[] = [
+  'time sampled while preparing turn',
+  'browser time zone for this request',
+  'elapsed since the preceding',
+  'the elapsed time between steps',
+  'elapsed time between preceding step context',
+  'current runtime context. this snapshot supersedes',
+]
+
+/**
+ * Whether a quote is host scaffolding rather than something a person wrote.
+ *
+ * @param quote Verbatim quote from the candidate.
+ * @returns `true` when the quote opens with a known template.
+ */
+export function isScaffoldingQuote(quote: string): boolean {
+  const lower = quote.trim().toLowerCase()
+  if (lower === '') return false
+  return SCAFFOLDING_PHRASES.some((phrase) => lower.startsWith(phrase) || lower.includes(phrase))
 }
 
 /**

@@ -462,7 +462,21 @@ export function readAgentMessages(agent: unknown): CollectedMessage[] {
       }
       const role = message.role
       if (role !== 'user' && role !== 'assistant') continue
-      if (message.source?.kind === MEMORY_CONTEXT_KIND) continue
+      // The host delivers its own scaffolding as `role: 'user'` messages: timestamps, the skill
+      // catalogue, runtime context, subagent notices, compaction checkpoints. Measured on a live
+      // session log, many user-role messages were host scaffolding rather than person-authored text — the
+      // rest were producers, each tagging itself in `source.kind`.
+      //
+      // Filtering by role alone therefore fed the extractor the host's own text, and because that
+      // text arrived as the user's, it passed both the quote check and the "only user turns"
+      // assumption. One skill description became an active `decision`.
+      //
+      // A message without a source is accepted: test doubles and older hosts do not set one, and
+      // rejecting those would silently discard everything rather than filtering scaffolding.
+      // The producer tag names the producer, not the role: a typed message carries
+      // `kind: 'user'`, a model reply carries `kind: 'model'`.
+      const expectedSource = role === 'assistant' ? 'model' : 'user'
+      if (message.source !== undefined && message.source.kind !== expectedSource) continue
       const text = messageText(message.content).trim()
       const id = nonEmptyString(message.id)
       messages.push(id === undefined ? { role, text } : { role, text, id })

@@ -584,3 +584,54 @@ test('readAgentMessages tolerates a session that cannot be read', () => {
   assert.deepEqual(readAgentMessages({}), [])
   assert.deepEqual(readAgentMessages({ session: {} }), [])
 })
+
+test('only messages the user actually sent reach the extractor', () => {
+  // The host delivers its scaffolding as role:'user' with a producer tag: measured on a live
+  // session, many user-role messages were host scaffolding rather than person-authored text. Filtering by
+  // role alone fed the extractor the host's own text, and one skill description became an
+  // active decision.
+  const message = (role: string, kind: string | undefined, text: string) => ({
+    id: `m-${kind ?? 'none'}`,
+    role,
+    ...(kind === undefined ? {} : { source: { kind } }),
+    content: [{ type: 'text', text }],
+  })
+  const agent = {
+    session: {
+      id: 'session-x',
+      header: {},
+      deriveMessages: () => [
+        message('user', 'user', '就按 B 来'),
+        message('user', 'time-context', 'Time sampled while preparing turn 1'),
+        message('user', 'skill-catalog', 'Use when starting any conversation'),
+        message('user', 'runtime-context', 'Current working directory'),
+        message('user', 'subagent-settled', 'Subagent finished'),
+        message('user', 'agent-message', 'teammate says hi'),
+        message('assistant', 'model', 'Understood'),
+        message('user', undefined, 'no source at all'),
+      ],
+    },
+  }
+
+  const collected = readAgentMessages(agent)
+  const texts = collected.map((m) => m.text)
+  assert.deepEqual(
+    texts,
+    ['就按 B 来', 'Understood', 'no source at all'],
+    'only the real user turn, the assistant turn, and the sourceless fallback survive',
+  )
+})
+
+test('an assistant turn is only accepted with its own source kind', () => {
+  const agent = {
+    session: {
+      id: 'session-y',
+      header: {},
+      deriveMessages: () => [
+        { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'real reply' }], source: { kind: 'model' } },
+        { id: 'a2', role: 'assistant', content: [{ type: 'text', text: 'wrong tag' }], source: { kind: 'user' } },
+      ],
+    },
+  }
+  assert.deepEqual(readAgentMessages(agent).map((m) => m.text), ['real reply'])
+})

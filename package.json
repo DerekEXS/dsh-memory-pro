@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-pro",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "Long-term memory for DeepSeek Harness: SQLite store, tiers, injection, retrieval and vault.",
   "private": false,
   "keywords": [

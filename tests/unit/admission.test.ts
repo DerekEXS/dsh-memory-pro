@@ -11,6 +11,7 @@ import {
   isNonConsentClause,
   sentencesSpanning,
   splitClauses,
+  isScaffoldingQuote,
   withoutConstructedReality,
 } from '../../src/model/admission.ts'
 import type { Candidate } from '../../src/model/extractor.ts'
@@ -243,4 +244,33 @@ test('an explicit request lifts the restriction', () => {
   ]
   const fact = candidate({ kind: 'fact', grounding: 'The build host is reachable' })
   assert.equal(admissionRefusal(fact, messages, { explicitlyRequested: true }), null)
+})
+
+test('host scaffolding can never become a memory, even if it reaches admission', () => {
+  // Second line of defence behind the collector's source.kind filter: if a host ever delivers
+  // scaffolding without a producer tag, a quote from it still cannot be stored.
+  const samples = [
+    'Time sampled while preparing turn 232, step 52: 2026-11-25T19:28:51+08:00',
+    'Browser time zone for this request: Asia/Hong_Kong.',
+    'Elapsed since the preceding step context: 10m 3s.',
+    'The elapsed time between steps in turn 3 was 10 minutes',
+    'Current runtime context. This snapshot supersedes earlier.',
+  ]
+  for (const quote of samples) {
+    assert.equal(isScaffoldingQuote(quote), true, `should reject: ${quote.slice(0, 40)}`)
+    const refusal = admissionRefusal(candidate({ grounding: quote }), [userTurn(quote)])
+    assert.match(String(refusal), /scaffolding/, `refused: ${quote.slice(0, 30)}`)
+  }
+})
+
+test('an ordinary sentence is not mistaken for scaffolding', () => {
+  // Rejecting real memories is worse than keeping noise, so only unambiguous templates count.
+  for (const quote of [
+    '就按 B 来，用 journald',
+    'The deploy target is production now',
+    'Time to refactor the retry path',
+    '我们在这个时区里跑测试',
+  ]) {
+    assert.equal(isScaffoldingQuote(quote), false, `should keep: ${quote}`)
+  }
 })

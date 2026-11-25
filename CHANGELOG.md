@@ -5,6 +5,31 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.5.3 — 2026-11-26
+
+### Fixed
+
+- **The extractor was reading the host's own scaffolding as if the user had typed it.** The collector
+  filtered incoming messages by `role` alone, excluding only this plugin's injected blocks. On this
+  host every producer tags itself in `source.kind`, and they all arrive as `role: 'user'`: timestamps,
+  the skill catalogue, runtime context, subagent notices, compaction checkpoints, model selection.
+  Host scaffolding can arrive with the user role, so filtering by role alone is insufficient.
+
+
+  The consequence was visible in the store: 14 `fact`/`preference`/`event` rows recording the current
+  time, plus four `preference` rows and one active `decision` whose text was a skill description
+  rewritten as "the user requires". Because the scaffolding arrived as the user's own turn, it passed
+  the quote check that v0.5.1 added — the input narrowing was working, it was just trusting a field
+  that does not distinguish the two.
+
+  The collector now accepts a user turn only when its producer tag is `user`, and an assistant turn
+  only when it is `model`. A message carrying no tag is still accepted, so test doubles and older
+  hosts keep working.
+
+- **A second line behind that filter.** A quote opening with a known host template
+  (`Time sampled while preparing turn…`, `Browser time zone for this request…`,
+  `Elapsed since the preceding…`) is refused at admission even if it reaches it. Only unambiguous
+  machine-generated phrasing is listed: rejecting a real memory is worse than keeping noise.
 ## 0.5.2 — 2026-11-25
 
 ### Changed
