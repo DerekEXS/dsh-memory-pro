@@ -476,7 +476,15 @@ export function readAgentMessages(agent: unknown): CollectedMessage[] {
       // The producer tag names the producer, not the role: a typed message carries
       // `kind: 'user'`, a model reply carries `kind: 'model'`.
       const expectedSource = role === 'assistant' ? 'model' : 'user'
-      if (message.source !== undefined && message.source.kind !== expectedSource) continue
+      // Defensive per message, like the rest of this reader: a null or non-object `source` must
+      // degrade to "no tag" for *this* message. Reading `.kind` off it would throw, and the
+      // function-level catch would then return zero messages — losing the whole turn, including
+      // the genuine user message in it, over one malformed producer.
+      const sourceKind =
+        message.source === null || typeof message.source !== 'object'
+          ? undefined
+          : (message.source as { kind?: unknown }).kind
+      if (sourceKind !== undefined && sourceKind !== expectedSource) continue
       const text = messageText(message.content).trim()
       const id = nonEmptyString(message.id)
       messages.push(id === undefined ? { role, text } : { role, text, id })

@@ -622,6 +622,51 @@ test('only messages the user actually sent reach the extractor', () => {
   )
 })
 
+test('every producer tag except user is filtered out', () => {
+  // These producer tags were observed in a
+  // session log. Only `user` is a person.
+  const tags = [
+    'time-context', 'subagent-settled', 'memory-context', 'agent-message', 'runtime-context',
+    'skill-catalog', 'agent-instructions', 'compact-checkpoint', 'tool-jobs', 'user-approval',
+    'model-selection', 'system-prompt',
+  ]
+  const agent = {
+    session: {
+      id: 's',
+      header: {},
+      deriveMessages: () => [
+        ...tags.map((kind) => ({
+          id: 'x-' + kind,
+          role: 'user',
+          source: { kind },
+          content: [{ type: 'text', text: 'scaffolding ' + kind }],
+        })),
+        { id: 'real', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'real' }] },
+      ],
+    },
+  }
+  assert.deepEqual(readAgentMessages(agent).map((m) => m.text), ['real'])
+})
+
+test('a malformed source cannot empty the whole turn', () => {
+  // Reading .kind off null would throw, and the function-level catch would then return zero
+  // messages — losing the genuine user message over one bad producer.
+  const agent = {
+    session: {
+      id: 's',
+      header: {},
+      deriveMessages: () => [
+        { id: 'bad', role: 'user', source: null, content: [{ type: 'text', text: 'from null source' }] },
+        { id: 'odd', role: 'user', source: {}, content: [{ type: 'text', text: 'from sourceless object' }] },
+        { id: 'real', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'real' }] },
+      ],
+    },
+  }
+  const texts = readAgentMessages(agent).map((m) => m.text)
+  assert.equal(texts.includes('real'), true, 'the real message survives')
+  assert.equal(texts.includes('from null source'), true, 'a null source degrades to no tag')
+})
+
 test('an assistant turn is only accepted with its own source kind', () => {
   const agent = {
     session: {

@@ -270,6 +270,8 @@ test('an ordinary sentence is not mistaken for scaffolding', () => {
     'The deploy target is production now',
     'Time to refactor the retry path',
     '我们在这个时区里跑测试',
+    'The Browser time zone for this request is wrong, fix it',
+    'Use when possible, not always',
   ]) {
     assert.equal(isScaffoldingQuote(quote), false, `should keep: ${quote}`)
   }

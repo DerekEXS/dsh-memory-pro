@@ -296,6 +296,28 @@ export function admissionRefusal(
  * noise.
  */
 const SCAFFOLDING_PHRASES: readonly string[] = [
+  // The skill catalogue is the producer that actually wrote junk here: one skill description
+  // became an active decision and four became preferences. These openers come from its entries
+  // and are not phrasing a person would type at the start of a sentence about their own world.
+  // Two words, not one: "Use when possible, not always" is a sentence a person writes, while
+  // "Use when the user…" is how every skill description opens.
+  'use when the ',
+  'use when you ',
+  'use when a ',
+  'use when writing ',
+  'use when designing ',
+  'use when creating ',
+  'use when changing ',
+  'use when executing ',
+  'use when completing ',
+  'use when receiving ',
+  'use when encountering ',
+  'use when starting ',
+  'use when asked ',
+  'use when a task ',
+  'use only when ',
+  'use on windows for ',
+  'mandatory: execute first',
   'time sampled while preparing turn',
   'browser time zone for this request',
   'elapsed since the preceding',
@@ -313,7 +335,10 @@ const SCAFFOLDING_PHRASES: readonly string[] = [
 export function isScaffoldingQuote(quote: string): boolean {
   const lower = quote.trim().toLowerCase()
   if (lower === '') return false
-  return SCAFFOLDING_PHRASES.some((phrase) => lower.startsWith(phrase) || lower.includes(phrase))
+  // `startsWith`, not `includes`: a person discussing this plugin can legitimately write "the
+  // Browser time zone for this request is wrong" — rejecting that would lose a real memory to
+  // protect against a template nobody types by accident. The quote has to *be* the template.
+  return SCAFFOLDING_PHRASES.some((phrase) => lower.startsWith(phrase))
 }
 
 /**
