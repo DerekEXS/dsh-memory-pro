@@ -256,27 +256,45 @@ export function admissionRefusal(
   // collector did or did not filter.
   if (isScaffoldingQuote(quote)) return 'quoted host scaffolding'
   const lower = quote.toLowerCase()
-  const hit = messages.find(
+  // Every message that contains the quote, not just the first. Taking the first made the verdict a
+  // function of message order: "the assistant proposes X, then the user agrees" is the most common
+  // shape of a real decision, and `find` returns the assistant's message in it.
+  const hits = messages.filter(
     (message) => typeof message.text === 'string' && message.text.toLowerCase().includes(lower),
   )
-  if (hit === undefined) return 'grounding not in the input'
+  if (hits.length === 0) return 'grounding not in the input'
+  const userHits = hits.filter((message) => message.role === 'user')
+  const assistantHits = hits.filter((message) => message.role === 'assistant')
   // When the operator lets the extractor see assistant turns, those turns may only support the
   // kinds that describe the conversation. A fact, a preference and a decision all claim something
   // about the real world, and the assistant's own reasoning cannot establish that — which is the
   // incident, one layer down.
   // An explicit "remember this" is the user authorising the assistant turn as a source, so the
   // restriction lifts: without that, asking to remember a finding could never store it.
+  // A reality claim may rest on the user's words even when the assistant said them too — the
+  // question is whether the person endorsed the claim, not whether the model spoke first.
+  // `forceKeep` is the owner saying "remember this", which authorises treating the assistant turn
+  // as a source — for a fact. It cannot authorise a `decision`: that kind means the owner settled
+  // something, and a request to remember is not a choice.
+  const exempt = options.explicitlyRequested === true && candidate.kind !== 'decision'
   if (
-    options.explicitlyRequested !== true &&
+    !exempt &&
     REALITY_KINDS.has(candidate.kind) &&
-    hit.role === 'assistant'
+    userHits.length === 0 &&
+    assistantHits.length > 0
   ) {
     return `a ${candidate.kind} cannot rest on the assistant's own words`
   }
   // Only `decision` carries an authorization meaning; a question that states a constraint
   // becomes a `fact`, where it is harmless.
   if (candidate.kind !== 'decision') return null
-  const offending = sentencesSpanning(hit.text, quote).find(
+  // Run the refusal check on the user's own message, not on whichever message came first: if the
+  // assistant proposed the thing and the user answered "I do not want that", the sentence that
+  // matters is the user's. The last user hit wins — a later "yes" overrides an earlier "no", and a
+  // later "no" withdraws an earlier "yes".
+  const deciding = userHits.at(-1)
+  if (deciding === undefined) return null
+  const offending = sentencesSpanning(deciding.text, quote).find(
     (sentence) => isNonConsentClause(sentence) || isNegatedAfter(sentence, quote),
   )
   if (offending !== undefined) return `not a decision: "${offending.slice(0, 40)}"`
@@ -394,7 +412,35 @@ export function admitByGrounding(
   messages: readonly ExtractionTurn[],
   options: { explicitlyRequested?: boolean } = {},
 ): Candidate[] {
-  return candidates.filter(
-    (candidate) => admissionRefusal(candidate, messages, options) === null,
+  const kept: Candidate[] = []
+  for (const candidate of candidates) {
+    if (admissionRefusal(candidate, messages, options) !== null) continue
+    kept.push({ ...candidate, ...(speakerOf(candidate, messages) === undefined ? {} : { basis: speakerOf(candidate, messages) }) })
+  }
+  return kept
+}
+
+/**
+ * Whose message the candidate's quote was found in.
+ *
+ * The user's word wins when both contain it: a reality claim is the person endorsing it, and the
+ * model repeating it afterwards changes nothing.
+ *
+ * @param candidate Candidate that already passed admission.
+ * @param messages The exact messages sent to the extractor.
+ * @returns `user`, `assistant`, or `undefined` when the quote is in neither.
+ */
+export function speakerOf(
+  candidate: Candidate,
+  messages: readonly ExtractionTurn[],
+): 'user' | 'assistant' | undefined {
+  const quote = typeof candidate.grounding === 'string' ? candidate.grounding.trim() : ''
+  if (quote === '') return undefined
+  const lower = quote.toLowerCase()
+  const hits = messages.filter(
+    (message) => typeof message.text === 'string' && message.text.toLowerCase().includes(lower),
   )
+  if (hits.some((message) => message.role === 'user')) return 'user'
+  if (hits.some((message) => message.role === 'assistant')) return 'assistant'
+  return undefined
 }

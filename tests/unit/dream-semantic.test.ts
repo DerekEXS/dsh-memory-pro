@@ -1602,3 +1602,49 @@ test('pairs between the reporting floor and the merge threshold are counted but 
     assert.ok(memoryOf(db, a) && memoryOf(db, b), '两条记忆都保留')
   })
 })
+
+test('runSemantic never merges into a decision or an event', async () => {
+  // The dreaming engine reaches the same rows the extraction flush does, by another path. Before
+  // the guard it merged into a `decision` and rewrote what the row recorded — the second hole in
+  // the append-only policy.
+  await withDb(async (db) => {
+    const older = seed(
+      db,
+      {
+        l0: 'Adopt plan B',
+        l1: 'The team settled on plan B.',
+        tags: ['plan'],
+        importance: 0.4,
+        provenance: { sessionId: 's-old', messageIds: ['old-1'] },
+        vector: [1, 0],
+        tier: 3,
+      },
+      NOW - HOUR,
+    )
+    // The target records an event, so it must never be rewritten.
+    db.prepare("UPDATE memories SET kind = 'decision' WHERE id = ?").run(older)
+    const newer = seed(
+      db,
+      {
+        l0: 'Adopt plan B (restated)',
+        l1: 'The team settled on plan B after all.',
+        tags: ['tooling'],
+        importance: 0.8,
+        provenance: { sessionId: 's-new', grounding: 'plan B', messageIds: ['new-1'] },
+        vector: [1, 0],
+      },
+      NOW,
+    )
+    const before = db.prepare('SELECT l0 FROM memories WHERE id = ?').get(older) as { l0: string }
+
+    const generate = createGenerator(mergeReply)
+    const embedder = createEmbedder(() => [1, 0])
+    await runSemantic(makeDeps(db, { generate, embedder }), { ...SEMANTIC, maxLlmCalls: 1 })
+
+    const after = db.prepare('SELECT l0, status FROM memories WHERE id = ?').get(older) as { l0: string; status: string }
+    assert.equal(after.l0, before.l0, 'the decision text is untouched')
+    assert.equal(after.status, 'active', 'and it is not archived as part of a merge')
+    const newerRow = db.prepare('SELECT status FROM memories WHERE id = ?').get(newer) as { status: string }
+    assert.equal(newerRow.status, 'active', 'the candidate is not consumed either')
+  })
+})

@@ -763,6 +763,9 @@ function parseSaveArgs(args: unknown): SaveMemoryInput {
   }
 
   const input: SaveMemoryInput = {
+    // An explicit tool call is its own kind of evidence: not the owner speaking in conversation,
+    // and not the model's own output. Recorded so the injection gate can tell the three apart.
+    basis: 'manual',
     scope: scope as MemoryScope,
     kind: kind as MemoryKind,
     l0: requireString(record, 'l0'),

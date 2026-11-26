@@ -230,6 +230,7 @@ test('a finished turn is extracted and stored with provenance', async () => {
         sessionId: 'session-1',
         messageIds: ['m1', 'm2'],
         grounding: 'we use pnpm here',
+        speaker: 'user',
       })
       // v0.5.1: a candidate without grounding is not stored at all, so every stored row
       // carries one. Provenance keeps the quote so a later reader can check it.
@@ -237,6 +238,7 @@ test('a finished turn is extracted and stored with provenance', async () => {
         sessionId: 'session-1',
         messageIds: ['m1', 'm2'],
         grounding: 'the repo is typescript',
+        speaker: 'user',
       })
     } finally {
       db.close()

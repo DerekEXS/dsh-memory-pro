@@ -1,4 +1,4 @@
-/**
+﻿/**
  * The semantic (LLM) phase of the dream maintenance task (design §12.2, T12).
  *
  * It runs after the mechanical phase, inside the same dream run: same file lock,
@@ -65,6 +65,7 @@ import {
 } from '../store/memories.ts'
 import { estimateTokens } from '../util/token.ts'
 import { nowMs } from '../util/time.ts'
+import { canMergeInto } from '../model/kind-policy.ts'
 
 /** Tuning of one semantic phase, resolved from the `dream` configuration group. */
 export interface SemanticConfig {
@@ -1125,6 +1126,12 @@ export async function runSemantic(
         if (!sameSnapshot(targetRow, plan.target)) {
           warn(
             `semantic merge ${plan.candidate.id} -> ${plan.target.id} skipped: the target changed while the plan was built`,
+          )
+          continue
+        }
+        if (!canMergeInto(targetRow.kind)) {
+          warn(
+            `semantic merge ${plan.candidate.id} -> ${plan.target.id} skipped: ${targetRow.kind} records an event and cannot be rewritten`,
           )
           continue
         }

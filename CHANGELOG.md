@@ -5,6 +5,30 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.6.0 — 2026-11-27
+
+### Added
+
+- **Every stored row can now say whose words it rests on.** A new `basis` column (`user` /
+  `assistant` / `manual`, schema v16) records it, and `provenance.speaker` keeps the same fact next
+  to the quote. Existing rows are `NULL` — their evidence is gone or was never written down, and
+  guessing is what produced the problem this release addresses.
+- The verdict comes from the message that actually contains the quote. Previously the check took the
+  **first** message containing it, which made the answer a function of message order: "the assistant
+  proposes, the person agrees" is the most common shape of a real decision, and the first match in it
+  is the assistant's. Every message containing the quote is now collected, and the user's word wins.
+
+### Fixed
+
+- **A decision can no longer rest on the assistant's own turn, even when the user said "remember
+  this".** That request authorises treating the assistant's reply as a source — for a fact. It cannot
+  authorise a `decision`, which means the owner settled something rather than asked for a note.
+- **The refusal check runs on the user's message.** It used to run on the first message containing
+  the quote, so when the assistant proposed something and the user answered "I do not want that",
+  the sentence examined was the assistant's.
+- **The dreaming engine can no longer merge into a decision or an event.** The append-only rule was
+  enforced in the extraction flush and in `applyMerge`, but consolidation reached the same rows
+  through a path with no kind check.
 ## 0.5.4 — 2026-11-26
 
 ### Fixed

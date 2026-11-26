@@ -13,9 +13,17 @@ import {
   splitClauses,
   isScaffoldingQuote,
   withoutConstructedReality,
+  speakerOf,
 } from '../../src/model/admission.ts'
 import type { Candidate } from '../../src/model/extractor.ts'
 import type { ExtractionTurn } from '../../src/model/prompts.ts'
+import { applyMerge, saveMemory } from '../../src/store/memories.ts'
+import { openDb } from '../../src/store/db.ts'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const makeTempDir = (): string => mkdtempSync(join(tmpdir(), 'dmp-v060-'))
 
 function candidate(overrides: Partial<Candidate> = {}): Candidate {
   return {
@@ -275,4 +283,120 @@ test('an ordinary sentence is not mistaken for scaffolding', () => {
   ]) {
     assert.equal(isScaffoldingQuote(quote), false, `should keep: ${quote}`)
   }
+})
+
+// ---- v0.6.0: who is speaking ----
+
+test('V1 an assistant proposal confirmed by the user stays a decision', () => {
+  // The most common shape of a real decision: the assistant proposes, the person agrees. Taking
+  // the first message that contains the quote returns the assistant, and the real decision is lost.
+  const messages: ExtractionTurn[] = [
+    { role: 'assistant', text: 'My suggestion is we use journald.' },
+    { role: 'user', text: 'Fine, use journald.' },
+  ]
+  const candidate = {
+    kind: 'decision' as const, l0: 'Uses journald', l1: 'The user chose journald.',
+    importance: 0.8, confidence: 0.8, tags: [], keep: true,
+    grounding: 'use journald', register: 'real' as const,
+  }
+  assert.equal(speakerOf(candidate, messages), 'user')
+  const kept = admitByGrounding([candidate], messages)
+  assert.equal(kept.length, 1, 'the decision survives')
+  assert.equal(kept[0]?.basis, 'user')
+})
+
+test('V2 a quote only the assistant said is refused as a decision', () => {
+  const messages: ExtractionTurn[] = [
+    { role: 'user', text: 'what should we do about logging' },
+    { role: 'assistant', text: 'We should use journald.' },
+  ]
+  const candidate = {
+    kind: 'decision' as const, l0: 'Uses journald', l1: 'd',
+    importance: 0.8, confidence: 0.8, tags: [], keep: true,
+    grounding: 'We should use journald', register: 'real' as const,
+  }
+  assert.match(String(admissionRefusal(candidate, messages)), /cannot rest on the assistant/)
+  assert.equal(speakerOf(candidate, messages), 'assistant')
+})
+
+test('V3 a withdrawal in the user turn is still refused', () => {
+  // The assistant proposes, the user refuses by quoting the thing back. The refusal check must
+  // run on the user's sentence, not on the assistant's.
+  const messages: ExtractionTurn[] = [
+    { role: 'assistant', text: 'Let us switch logging to journald.' },
+    { role: 'user', text: '不要用 journald，保留现在的配置。' },
+  ]
+  const candidate = {
+    kind: 'decision' as const, l0: 'Uses journald', l1: 'd',
+    importance: 0.8, confidence: 0.8, tags: [], keep: true,
+    grounding: '用 journald', register: 'real' as const,
+  }
+  assert.match(String(admissionRefusal(candidate, messages)), /not a decision|negat/)
+})
+
+test('V4 a candidate whose quote is in neither message has no speaker', () => {
+  const messages: ExtractionTurn[] = [{ role: 'user', text: 'something else entirely' }]
+  const candidate = {
+    kind: 'fact' as const, l0: 'x', l1: 'y', importance: 0.5, confidence: 0.5,
+    tags: [], keep: true, grounding: 'nowhere in the text', register: 'real' as const,
+  }
+  assert.equal(speakerOf(candidate, messages), undefined)
+  assert.equal(admissionRefusal(candidate, messages), 'grounding not in the input')
+})
+
+test('V5 a stored decision records basis=user and provenance.speaker', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, {
+      scope: 'user', kind: 'decision' as const, l0: 'Uses journald', l1: 'd', basis: 'user',
+      provenance: { sessionId: 's', messageIds: ['m1'], grounding: 'use journald', speaker: 'user' },
+    })
+    const row = db.prepare('SELECT basis, provenance FROM memories WHERE id = ?').get(id) as
+      { basis: string; provenance: string }
+    assert.equal(row.basis, 'user')
+    assert.equal(JSON.parse(row.provenance).speaker, 'user')
+  } finally {
+    db.close()
+  }
+})
+
+test('V6 a merge keeps the stored speaker and does not overwrite it', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, {
+      scope: 'user', kind: 'preference', l0: 'Uses npm', l1: 'd', basis: 'user',
+      provenance: { sessionId: 's', messageIds: ['m1'], grounding: 'we use npm', speaker: 'user' },
+    })
+    applyMerge(db, id, {
+      l0: 'Uses pnpm', l1: 'd', tags: [], importance: 0.9, updatedAt: Date.now(),
+      provenanceAppend: { sessionId: 's2', messageIds: ['m2'], grounding: 'use pnpm', speaker: 'assistant' },
+    })
+    const row = db.prepare('SELECT provenance FROM memories WHERE id = ?').get(id) as { provenance: string }
+    assert.equal(JSON.parse(row.provenance).speaker, 'user', 'the owner record survives the merge')
+  } finally {
+    db.close()
+  }
+})
+
+test('V7 forceKeep cannot authorise a decision from the assistant turn', () => {
+  // "Remember this" authorises treating the assistant's reply as a source — for a fact. It cannot
+  // authorise a decision: that kind means the owner settled something, and a request to remember
+  // is not a choice.
+  const messages: ExtractionTurn[] = [
+    { role: 'user', text: '记住这个' },
+    { role: 'assistant', text: 'We should use journald for logging.' },
+  ]
+  const base = {
+    l0: 'Uses journald', l1: 'd', importance: 0.8, confidence: 0.8,
+    tags: [], keep: true, grounding: 'We should use journald', register: 'real' as const,
+  }
+  assert.match(
+    String(admissionRefusal({ ...base, kind: 'decision' as const }, messages, { explicitlyRequested: true })),
+    /cannot rest on the assistant/,
+  )
+  assert.equal(
+    admissionRefusal({ ...base, kind: 'fact' as const }, messages, { explicitlyRequested: true }),
+    null,
+    'a fact from an explicitly requested assistant turn is still allowed',
+  )
 })

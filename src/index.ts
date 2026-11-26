@@ -814,6 +814,7 @@ function provenanceOf(candidate: Candidate, payload: TurnPayload): Record<string
     sessionId: payload.sessionId,
     messageIds: payload.messageIds,
     ...(candidate.grounding === undefined ? {} : { grounding: candidate.grounding }),
+    ...(candidate.basis === undefined ? {} : { speaker: candidate.basis }),
   }
 }
 
@@ -843,6 +844,7 @@ function memoryInputOf(
     importance: candidate.importance,
     confidence: candidate.confidence,
     provenance: provenanceOf(candidate, payload),
+    ...(candidate.basis === undefined ? {} : { basis: candidate.basis }),
     ...(scope === 'project' ? { role: 'project' as const } : {}),
   }
 }
@@ -1112,6 +1114,7 @@ function applyPreparedWrite(
       tags: mergedTagsOf(target.tags, decision.tags, candidate.tags),
       importance: Math.max(target.importance, candidate.importance),
       provenanceAppend: {
+        ...(candidate.basis === undefined ? {} : { speaker: candidate.basis }),
         sessionId: payload.sessionId,
         messageIds: payload.messageIds,
         ...(candidate.grounding === undefined ? {} : { grounding: candidate.grounding }),

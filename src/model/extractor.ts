@@ -61,6 +61,13 @@ export interface Candidate {
   /** Short verbatim quote from the transcript that supports the memory. */
   grounding?: string
   /**
+   * Whose words the grounding rests on: `user` or `assistant`.
+   *
+   * Set by admission, which is the only place that has the messages. NULL means no verdict — a
+   * candidate whose grounding was rejected never reaches storage anyway.
+   */
+  basis?: 'user' | 'assistant'
+  /**
    * Whether the statement is offered as real, or only inside a hypothesis, fiction or roleplay.
    *
    * A user writing "假如我是架构师，我会把日志放 journald" states a preference about a world that

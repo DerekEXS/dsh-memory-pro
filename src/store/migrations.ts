@@ -4,7 +4,7 @@ import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 15
+export const SCHEMA_VERSION = 16
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -706,6 +706,26 @@ function upgradeCoreSemanticsV9(db: DatabaseSync): void {
   `)
 }
 
+
+/**
+ * v16: record who is speaking for each row.
+ *
+ * `basis` answers "whose words does this rest on": `user` for something the owner said,
+ * `assistant` for something the model produced, `manual` for a row written by an explicit tool
+ * call. NULL means the evidence is gone or was never recorded — every pre-v16 row.
+ *
+ * It is a column rather than a provenance key because the injection gate will filter on it, and a
+ * predicate over `json_extract` cannot use an index.
+ */
+function upgradeBasisV16(db: DatabaseSync): void {
+  const columns = new Set(
+    (db.prepare('PRAGMA table_info(memories)').all() as Array<{ name?: unknown }>).map((row) =>
+      String(row.name ?? ''),
+    ),
+  )
+  if (!columns.has('basis')) db.exec('ALTER TABLE memories ADD COLUMN basis TEXT')
+}
+
 const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   1: V1_DDL,
   2: V2_DDL,
@@ -722,6 +742,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   13: upgradeRestoreAfterDropV13,
   14: upgradeVisibilityV14,
   15: upgradePointerVisibilityV15,
+  16: upgradeBasisV16,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {

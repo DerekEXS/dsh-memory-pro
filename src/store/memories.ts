@@ -56,6 +56,13 @@ export interface SaveMemoryInput {
    * Omitted means derive it: a project key implies `project`, otherwise `shared`.
    * `global` is never inferred — that is a decision a human makes.
    */
+  /**
+   * Whose words this row rests on.
+   *
+   * `user` — the owner said it; `assistant` — the model produced it; `manual` — written through an
+   * explicit tool call. Omitted means unknown, which is what every pre-v16 row is.
+   */
+  basis?: 'user' | 'assistant' | 'manual'
   visibility?: 'project' | 'shared' | 'global'
   /** v0.2 writer source: desktop/acp/wechat/... */
   source?: string | null
@@ -75,6 +82,8 @@ export interface MergeProvenanceAppend {
   messageIds?: readonly string[]
   /** Verbatim quote supporting the merge; kept only when none is stored yet. */
   grounding?: string
+  /** Whose words the new evidence rests on; kept only when none is stored yet. */
+  speaker?: 'user' | 'assistant'
 }
 
 /**
@@ -346,6 +355,11 @@ function insertMemory(
   if (visibility !== 'project' && hasColumn(db, 'memories', 'visibility')) {
     db.prepare('UPDATE memories SET visibility = ? WHERE id = ?').run(visibility, id)
   }
+  // Whose words this row rests on, written the same way `visibility` is: a second statement only
+  // when there is something to say, and only when the column exists.
+  if (input.basis !== undefined && hasColumn(db, 'memories', 'basis')) {
+    db.prepare('UPDATE memories SET basis = ? WHERE id = ?').run(input.basis, id)
+  }
 
   return id
 }
@@ -541,6 +555,7 @@ function mergeProvenance(
   raw: SQLOutputValue,
   append: MergeProvenanceAppend | undefined,
 ): string | null {
+  if (process.env.DMP_PROBE === '1') console.error('[probe] mergeProvenance append=', JSON.stringify(append))
   if (append === undefined) return typeof raw === 'string' ? raw : null
 
   const base = provenanceRecordOf(raw)
@@ -562,6 +577,12 @@ function mergeProvenance(
   const storedGrounding = typeof base.grounding === 'string' ? base.grounding : ''
   const grounding = storedGrounding !== '' ? storedGrounding : append.grounding
   if (typeof grounding === 'string' && grounding !== '') merged.grounding = grounding
+
+  // A row that already records the owner speaking keeps that record: merging a later assistant
+  // turn into it must not downgrade whose words the row rests on.
+  const storedSpeaker = typeof base.speaker === 'string' ? base.speaker : ''
+  const speaker = storedSpeaker !== '' ? storedSpeaker : append.speaker
+  if (speaker === 'user' || speaker === 'assistant') merged.speaker = speaker
 
   return JSON.stringify(merged)
 }

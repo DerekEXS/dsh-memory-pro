@@ -1222,9 +1222,9 @@ test('injection text keeps placeholders while a resolver can reveal them', () =>
 test('schema v8 gives vault_entries its final columns on a fresh database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 15)
+    assert.equal(SCHEMA_VERSION, 16)
     migrate(db)
-    assert.equal(schemaVersionOf(db), '15')
+    assert.equal(schemaVersionOf(db), '16')
     const columns = tableColumns(db, 'vault_entries')
     for (const column of [
       'id',

@@ -1028,6 +1028,7 @@ test('a similar memory is merged instead of duplicated', async () => {
       sessionId: 'old-session',
       messageIds: ['old-1', 'm1', 'm2'],
       grounding: 'we use pnpm here',
+      speaker: 'user',
     })
     assert.notEqual(row?.vector, null)
     assert.equal(row?.embedding_signature, EMBEDDING_SIGNATURE)
