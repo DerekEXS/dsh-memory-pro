@@ -94,6 +94,25 @@ export const Config = z.object({
       projectIndexMaxEntries: z.natural().default(50),
       /** Subagents receive global memories only unless this is enabled. */
       subagentIncludeUser: z.boolean().default(false),
+      /**
+       * Render decisions whose quote proves the owner said them as their own section.
+       *
+       * Off by default and deliberately so: `basis` is recorded from the write path, so its purity
+       * depends on the speaker rule being right. Turning this on before that has been observed on
+       * real traffic would give a misattributed row a packaging that makes it harder to question,
+       * not easier.
+       */
+      decisions: z
+        .object({
+          enabled: z.boolean().default(false),
+          /** Owner decisions rendered per turn. */
+          maxItems: z.natural().default(3),
+          /** Token budget of the decisions section. */
+          maxTokens: z.natural().default(500),
+          /** Minimum normalized relevance for a decision. */
+          minScore: z.percent().default(0.35),
+        })
+        .default({}),
     })
     .description('Automatic memory injection into the system prompt.')
     .default({}),

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Dream semantic (T12, fix round 1) and its runner composition.
  *
  * Every test runs against a real SQLite database and fake model/embedding
@@ -1639,7 +1639,13 @@ test('runSemantic never merges into a decision or an event', async () => {
 
     const generate = createGenerator(mergeReply)
     const embedder = createEmbedder(() => [1, 0])
-    await runSemantic(makeDeps(db, { generate, embedder }), { ...SEMANTIC, maxLlmCalls: 1 })
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), { ...SEMANTIC, maxLlmCalls: 1 })
+
+    // Assert on the warning, not only on the row surviving. `applyMerge` has its own guard that
+    // throws, and the resulting rollback leaves the row intact even with the semantic-layer guard
+    // removed — a test that only checked the row would pass for the wrong reason.
+    const skipped = stats.warnings.find((line) => line.includes('records an event and cannot be rewritten'))
+    assert.ok(skipped !== undefined, `the semantic guard skipped it; warnings: ${JSON.stringify(stats.warnings)}`)
 
     const after = db.prepare('SELECT l0, status FROM memories WHERE id = ?').get(older) as { l0: string; status: string }
     assert.equal(after.l0, before.l0, 'the decision text is untouched')

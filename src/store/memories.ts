@@ -555,7 +555,6 @@ function mergeProvenance(
   raw: SQLOutputValue,
   append: MergeProvenanceAppend | undefined,
 ): string | null {
-  if (process.env.DMP_PROBE === '1') console.error('[probe] mergeProvenance append=', JSON.stringify(append))
   if (append === undefined) return typeof raw === 'string' ? raw : null
 
   const base = provenanceRecordOf(raw)

@@ -457,6 +457,49 @@ function roleCandidateIds(
 }
 
 /**
+ * Candidate pool of the decisions channel.
+ *
+ * Only rows whose quote proves the owner said them: `basis` is recorded at write time by the
+ * speaker rule in admission. A row with `basis` NULL is one written before that rule existed, so
+ * its provenance cannot be re-established — excluded rather than trusted.
+ *
+ * @param db Open database.
+ * @param scopes Memory scopes this session may read.
+ * @param projectKeys Project keys this session may read.
+ * @param limit Candidate count.
+ * @returns Candidate ids, best first.
+ */
+function decisionCandidateIds(
+  db: DatabaseSync,
+  scopes: string[],
+  projectKeys: string[],
+  limit: number,
+): string[] {
+  const conditions = ["pool = 'active'", "status = 'active'", "kind = 'decision'", "basis = 'user'"]
+  const parameters: (string | number)[] = []
+  if (projectKeys.length > 0) {
+    conditions.push(`(scope <> 'project' OR project_key IN (${projectKeys.map(() => '?').join(', ')}))`)
+    parameters.push(...projectKeys)
+  } else {
+    conditions.push("scope <> 'project'")
+  }
+  if (scopes.length > 0) {
+    conditions.push(`scope IN (${scopes.map(() => '?').join(', ')})`)
+    parameters.push(...scopes)
+  }
+  parameters.push(limit)
+  const rows = db
+    .prepare(
+      `SELECT id FROM memories
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY importance DESC, updated_at DESC, id ASC
+        LIMIT ?`,
+    )
+    .all(...parameters)
+  return rows.flatMap((row) => (typeof row.id === 'string' ? [row.id] : []))
+}
+
+/**
  * Candidate pool of the cross-scope channel.
  *
  * `scope` records the directory a memory was learned in, not who may read it, so it

@@ -181,6 +181,13 @@ export interface ExportMemory {
   /** Retrieval role; `null` when a legacy document predates the field. */
   role: MemoryRole | null
   /**
+   * Whose words this row rests on: user / assistant / manual.
+   *
+   * `null` when the document predates the field, or when the evidence was never recorded.
+   * Without it a round-trip would silently drop the verdict the injection gate reads.
+   */
+  basis?: 'user' | 'assistant' | 'manual' | null
+  /**
    * Who may see this memory: project / shared / global.
    *
    * `null` when a document predates the field; the importer then leaves the stored value
@@ -563,6 +570,13 @@ function memoryOf(value: unknown, at: number, notes: ValidationNotes | null): Ex
     throw invalid('"visibility" must be project, shared or global')
   }
   const visibility = visibilityValue === undefined ? null : visibilityValue
+  // Absent in a document written before the field existed; `null` then means "leave the stored
+  // value alone", the same contract `visibility` has.
+  const basisValue = value.basis
+  if (basisValue !== undefined && basisValue !== null && basisValue !== 'user' && basisValue !== 'assistant' && basisValue !== 'manual') {
+    throw invalid('"basis" must be user, assistant or manual')
+  }
+  const basis = basisValue === undefined || basisValue === null ? null : basisValue
   const pinMode = value.pinMode === undefined ? null : pinModeOf(value.pinMode)
   const coreUntil = coreUntilOf(value.coreUntil)
   return {
@@ -580,6 +594,7 @@ function memoryOf(value: unknown, at: number, notes: ValidationNotes | null): Ex
     category: optionalText(value.category, 'category', MAX_ID_CHARS, true),
     projectKey,
     pinned,
+    basis,
     role,
     visibility,
     pinMode,
@@ -791,7 +806,18 @@ function validationWarnings(notes: ValidationNotes): string[] {
 /** SQL column list of one exported memory, in document field order. */
 const MEMORY_COLUMNS = `id, scope, kind, visibility, tier, status, l0, l1, l2, tags, importance, confidence,
   category, project_key, pinned, role, pin_mode, core_until, promote_score, hit_count, provenance,
-  created_at, updated_at, last_hit_at, last_injected_at, summarized_at`
+  created_at, updated_at, last_hit_at, last_injected_at, summarized_at, basis`
+
+/**
+ * Read a stored `basis` value, keeping only the three legal spellings.
+ *
+ * @param value Raw column value.
+ * @returns The basis, or `null` when the column is empty or unrecognised.
+ */
+function basisOf(value: SQLOutputValue): 'user' | 'assistant' | 'manual' | null {
+  const text = typeof value === 'string' ? value.trim() : ''
+  return text === 'user' || text === 'assistant' || text === 'manual' ? text : null
+}
 
 /** Decode one memory row (without its vector) into the document shape. */
 function memoryFromRow(row: Record<string, SQLOutputValue>): ExportMemory {
@@ -801,6 +827,8 @@ function memoryFromRow(row: Record<string, SQLOutputValue>): ExportMemory {
     kind: asText(row.kind),
     tier: asNumber(row.tier, 2),
     status: asText(row.status),
+    // An unrecognised value must not travel as if it meant something.
+    basis: basisOf(row.basis),
     l0: asText(row.l0),
     l1: asText(row.l1),
     l2: asNullableText(row.l2),
@@ -1487,11 +1515,11 @@ const INSERT_MEMORY_SQL = `INSERT INTO memories (
        id, scope, kind, project_key, tier, pool, cold_since, status, l0, l1, l2,
        category, importance, confidence, tags, provenance, search_text, created_at,
        updated_at, last_hit_at, last_injected_at, hit_count, promote_score, pinned,
-       role, pin_mode, core_until, summarized_at, embedding_signature, vector
+       role, pin_mode, core_until, summarized_at, embedding_signature, vector, basis
      ) VALUES (
        ?, ?, ?, ?, ?, CASE WHEN ? >= 3 THEN 'cold' ELSE 'active' END,
        CASE WHEN ? >= 3 THEN ? ELSE NULL END, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-       ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`
+       ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`
 
 /**
  * `UPDATE` of one existing memory, keeping a still-valid local vector.
@@ -1509,7 +1537,7 @@ const UPDATE_MEMORY_SQL = `UPDATE memories
             tags = ?, provenance = ?, search_text = ?, created_at = ?, updated_at = ?,
             last_hit_at = ?, last_injected_at = ?, hit_count = ?, promote_score = ?,
             pinned = ?, pin_mode = ?, core_until = ?, role = COALESCE(?, role),
-            summarized_at = ?
+            summarized_at = ?, basis = COALESCE(?, basis)
       WHERE id = ?`
 
 /** `UPDATE` variant that also drops a vector computed from other text. */
@@ -1618,6 +1646,7 @@ function insertMemory(
     pin.pinMode,
     pin.coreUntil,
     memory.summarizedAt,
+    memory.basis ?? null,
   )
 }
 
@@ -1684,6 +1713,7 @@ function updateMemory(
     pin.coreUntil,
     pin.role,
     memory.summarizedAt,
+    memory.basis ?? null,
     memory.id,
   )
 }

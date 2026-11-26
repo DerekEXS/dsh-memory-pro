@@ -400,3 +400,90 @@ test('V7 forceKeep cannot authorise a decision from the assistant turn', () => {
     'a fact from an explicitly requested assistant turn is still allowed',
   )
 })
+
+test('V8 two user hits: the last one decides', () => {
+  // "I do not want journald. Fine, use journald." — the later yes overrides the earlier no. And the
+  // reverse: "use journald. Actually, I do not want it." must be refused. Without this case the
+  // "last user hit wins" rule is not locked by anything.
+  const yesAfterNo: ExtractionTurn[] = [
+    { role: 'user', text: '不要用 journald。' },
+    { role: 'assistant', text: 'Understood.' },
+    { role: 'user', text: '算了，就用 journald 吧。' },
+  ]
+  const decision = {
+    kind: 'decision' as const, l0: 'Uses journald', l1: 'd',
+    importance: 0.8, confidence: 0.8, tags: [], keep: true,
+    grounding: '用 journald', register: 'real' as const,
+  }
+  assert.equal(admissionRefusal(decision, yesAfterNo), null, 'a later yes overrides an earlier no')
+
+  const noAfterYes: ExtractionTurn[] = [
+    { role: 'user', text: '就用 journald 吧。' },
+    { role: 'assistant', text: 'Understood.' },
+    { role: 'user', text: '不要用 journald。' },
+  ]
+  assert.match(
+    String(admissionRefusal(decision, noAfterYes)),
+    /not a decision/,
+    'a later no withdraws an earlier yes',
+  )
+})
+
+test('V9 a refusal word before the quote in the same clause is caught', () => {
+  // The two existing checks look at how the clause starts and what follows the quote. "我不要
+  // journald" is neither, and it let a withdrawal through as a decision.
+  for (const text of ['我不要 journald。', '算了，不要 journald。', '那还是不要 journald 了。']) {
+    const candidate = {
+      kind: 'decision' as const, l0: 'Uses journald', l1: 'd',
+      importance: 0.8, confidence: 0.8, tags: [], keep: true,
+      grounding: 'journald', register: 'real' as const,
+    }
+    assert.match(
+      String(admissionRefusal(candidate, [{ role: 'user', text }])),
+      /not a decision/,
+      `should refuse: ${text}`,
+    )
+  }
+  // The remember trigger opens with a negation word and must not be caught by this.
+  const forget = {
+    kind: 'decision' as const, l0: 'Uses journald', l1: 'd',
+    importance: 0.8, confidence: 0.8, tags: [], keep: true,
+    grounding: '用 journald', register: 'real' as const,
+  }
+  assert.equal(
+    admissionRefusal(forget, [{ role: 'user', text: '别忘了用 journald。' }]),
+    null,
+    'an affirmative imperative is not a refusal',
+  )
+})
+
+test('V10 an assent that mentions how to deploy is not a question', () => {
+  const candidate = {
+    kind: 'decision' as const, l0: 'Uses journald', l1: 'd',
+    importance: 0.8, confidence: 0.8, tags: [], keep: true,
+    grounding: '用 journald', register: 'real' as const,
+  }
+  assert.equal(
+    admissionRefusal(candidate, [{ role: 'user', text: '就按你说的，用 journald，接下来怎么部署你看着办。' }]),
+    null,
+    '"怎么部署你看着办" is an instruction, not a question',
+  )
+  assert.match(
+    String(admissionRefusal(candidate, [{ role: 'user', text: '怎么用 journald？' }])),
+    /not a decision/,
+    'but a clause that opens with it is a question',
+  )
+})
+
+test('V11 a question earlier in the turn does not veto the sentence that settles it', () => {
+  const candidate = {
+    kind: 'decision' as const, l0: 'Uses journald', l1: 'd',
+    importance: 0.8, confidence: 0.8, tags: [], keep: true,
+    grounding: '用 journald', register: 'real' as const,
+  }
+  assert.equal(
+    admissionRefusal(candidate, [{ role: 'user', text: '我们要不要用 journald？就这么定了，用 journald。' }]),
+    null,
+    'the sentence carrying the quote decides',
+  )
+})

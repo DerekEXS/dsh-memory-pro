@@ -42,9 +42,31 @@ const SENTENCE_FINAL: readonly string[] = ['。', '！', '？', '!', '?', '；',
  * That limit is stated in the design (§6) rather than papered over.
  */
 export const QUESTION_MARKERS: readonly string[] = [
-  '吗', '呢', '要不要', '是不是', '能不能', '好不好', '可不可以', '是否', '怎么', '如何',
+  '吗', '呢', '要不要', '是不是', '能不能', '好不好', '可不可以', '是否',
   'shall i', 'should i', 'could you', 'would you', 'do you want', 'should we', 'what about',
 ]
+
+/**
+ * Markers that turn a clause into a question wherever they sit.
+ *
+ * These are interrogative constructions on their own: "要不要用 journald" asks regardless of what
+ * precedes it, and "是否" behaves the same way.
+ */
+const INTERIOR_QUESTION_MARKERS: readonly string[] = ['要不要', '是不是', '能不能', '好不好', '可不可以', '是否', 'should i', 'should we', 'do you want', 'shall i', 'could you', 'would you', 'what about']
+
+/**
+ * Markers that only ask a question at the end of a clause.
+ *
+ * "吗" and "呢" close a question; in the middle of an assent they do not open one.
+ */
+const TERMINAL_QUESTION_MARKERS: readonly string[] = ['吗', '呢']
+
+/**
+ * Markers that only ask a question when the clause opens with them.
+ *
+ * "怎么部署你看着办" is an assent that happens to contain "怎么"; substring matching refused it.
+ */
+const LEADING_QUESTION_MARKERS: readonly string[] = ['怎么', '如何']
 
 /**
  * Markers that make a clause a refusal, matched only at its start.
@@ -116,6 +138,32 @@ export function splitSentences(text: string): string[] {
  * @param clause Clause text.
  * @returns `true` when the clause matches a non-consent shape.
  */
+/**
+ * Whether a negation in the same clause sits before the quote.
+ *
+ * `isNonConsentClause` only looks at how a clause *starts*, and `isNegatedAfter` only looks at
+ * what follows the quote. "我不要 journald" falls between them: the refusal word is real, but it
+ * is neither first nor last. The refusal tests showed that a single gap let ordinary
+ * withdrawals through as decisions.
+ *
+ * The window is deliberately loose about distance and strict about scope: the negation must be in
+ * the same sentence and before the quote, with an affirmative imperative anywhere in the sentence
+ * cancelling it
+ * ("别忘了" is the remember trigger, not a refusal).
+ *
+ * @param sentence One sentence that contains the quote.
+ * @param quote Verbatim quote from the candidate.
+ * @returns `true` when the sentence refuses the quoted thing.
+ */
+export function isNegatedBeforeQuote(sentence: string, quote: string): boolean {
+  const lower = sentence.toLowerCase()
+  const index = lower.indexOf(quote.toLowerCase())
+  if (index <= 0) return false
+  if (AFFIRMATIVE_IMPERATIVES.some((phrase) => lower.includes(phrase.toLowerCase()))) return false
+  const prefix = lower.slice(0, index)
+  return REFUSAL_MARKERS.some((marker) => prefix.includes(marker))
+}
+
 export function isNonConsentClause(clause: string): boolean {
   const lower = clause.toLowerCase().trim()
   if (lower === '') return false
@@ -127,8 +175,16 @@ export function isNonConsentClause(clause: string): boolean {
   // A bare question mark is the most common way to ask something, and the marker list alone
   // would let "现在删除该列？" through — the failure class exactly. The terminal punctuation is
   // checked separately because it is a property of the sentence, not a word in it.
-  if (QUESTION_MARKERS.some((marker) => lower.includes(marker))) return true
-  const trimmed = lower.replace(/["'」』\s]+$/u, '')
+  // A marker is a question only at the start of the clause or when punctuation closes it.
+  // Substring matching anywhere refused an assent that happened to say "怎么部署你看着办".
+  const trimmedLower = lower.replace(/["'」』\s]+$/u, '')
+  if (TERMINAL_QUESTION_MARKERS.some((marker) => trimmedLower.endsWith(marker))) return true
+  if (INTERIOR_QUESTION_MARKERS.some((marker) => trimmedLower.includes(marker))) return true
+  if (LEADING_QUESTION_MARKERS.some((marker) => trimmedLower.startsWith(marker))) return true
+  // The remaining markers are terminal punctuation, handled below.
+  // Interior markers still count when the clause is punctuated as a question; that check is the
+  // terminal-mark test below.
+  const trimmed = trimmedLower
   if (trimmed.endsWith('？') || trimmed.endsWith('?')) return true
   return REFUSAL_MARKERS.some((marker) => lower.startsWith(marker))
 }
@@ -220,19 +276,13 @@ export function hasAffirmativeTrigger(
  * @returns Sentences overlapping the quote, or every sentence when the quote is not found.
  */
 export function sentencesSpanning(text: string, quote: string): string[] {
-  const lowerText = text.toLowerCase()
-  const start = lowerText.indexOf(quote.toLowerCase())
-  if (start < 0) return splitSentences(text)
-  const end = start + quote.length
   const sentences = splitSentences(text)
-  const hits: string[] = []
-  let offset = 0
-  for (const sentence of sentences) {
-    const from = offset
-    const to = from + sentence.length
-    offset = to
-    if (to > start && from < end) hits.push(sentence)
-  }
+  // Every sentence that contains the quote, found by asking each one rather than by locating the
+  // first occurrence in the whole text. The offset walk this replaces compared ranges against a
+  // single `indexOf`, so in "shall we use journald? fine, use journald." it matched the question
+  // and stopped, and the sentence that actually settled the matter was never examined.
+  const needle = quote.toLowerCase()
+  const hits = sentences.filter((sentence) => sentence.toLowerCase().includes(needle))
   return hits.length > 0 ? hits : sentences
 }
 
@@ -294,8 +344,13 @@ export function admissionRefusal(
   // later "no" withdraws an earlier "yes".
   const deciding = userHits.at(-1)
   if (deciding === undefined) return null
-  const offending = sentencesSpanning(deciding.text, quote).find(
-    (sentence) => isNonConsentClause(sentence) || isNegatedAfter(sentence, quote),
+  // The sentence that carries the quote is the one that decides. Taking the first offending
+  // sentence across the spanning set refused "shall we use journald? fine, use journald." on its
+  // question, even though the sentence after it settles the matter.
+  const carrying = sentencesSpanning(deciding.text, quote)
+  const offender = carrying.length === 0 ? [] : [carrying[carrying.length - 1]]
+  const offending = offender.find(
+    (sentence) => isNonConsentClause(sentence) || isNegatedAfter(sentence, quote) || isNegatedBeforeQuote(sentence, quote),
   )
   if (offending !== undefined) return `not a decision: "${offending.slice(0, 40)}"`
   return null
@@ -415,7 +470,8 @@ export function admitByGrounding(
   const kept: Candidate[] = []
   for (const candidate of candidates) {
     if (admissionRefusal(candidate, messages, options) !== null) continue
-    kept.push({ ...candidate, ...(speakerOf(candidate, messages) === undefined ? {} : { basis: speakerOf(candidate, messages) }) })
+    const speaker = speakerOf(candidate, messages)
+    kept.push({ ...candidate, ...(speaker === undefined ? {} : { basis: speaker }) })
   }
   return kept
 }

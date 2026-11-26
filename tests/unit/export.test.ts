@@ -1928,3 +1928,23 @@ test('remote backup methods reject an empty passphrase', async () => {
   }
 })
 
+
+test('V12 an export carries basis so a round-trip keeps the verdict', async () => {
+  const source = makeDb()
+  const id = saveMemory(source, {
+    scope: 'user', kind: 'decision', l0: 'Uses journald', l1: 'd', basis: 'user',
+    provenance: { sessionId: 's', messageIds: ['m1'], grounding: 'use journald', speaker: 'user' },
+  })
+
+  const exported = await exportJson(source, { now: 1_000 })
+  assert.match(exported.text, /"basis": ?"user"/, 'the export carries the verdict')
+
+  const target = makeDb()
+  try {
+    await importJson(target, exported.text, { strategy: 'merge', now: 2_000 })
+    const row = target.prepare('SELECT basis FROM memories WHERE id = ?').get(id) as { basis: string }
+    assert.equal(row.basis, 'user', 'and a round-trip keeps it')
+  } finally {
+    target.close()
+  }
+})

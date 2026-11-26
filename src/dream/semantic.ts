@@ -1,4 +1,4 @@
-﻿/**
+/**
  * The semantic (LLM) phase of the dream maintenance task (design §12.2, T12).
  *
  * It runs after the mechanical phase, inside the same dream run: same file lock,
@@ -1129,7 +1129,7 @@ export async function runSemantic(
           )
           continue
         }
-        if (!canMergeInto(targetRow.kind)) {
+        if (plan.type === 'merge' && !canMergeInto(targetRow.kind)) {
           warn(
             `semantic merge ${plan.candidate.id} -> ${plan.target.id} skipped: ${targetRow.kind} records an event and cannot be rewritten`,
           )
