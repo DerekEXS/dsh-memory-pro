@@ -1787,22 +1787,34 @@ test('A14 merging two turns keeps both user messages', async () => {
 
 test('R1 stopping the same turn twice extracts it once', async () => {
   // Turn-stopping fires repeatedly within a turn. The assistant tail grows each time, so the
-  // message set passed to the model changes while the user message does not — which is how one
-  // sentence was extracted repeatedly while the turn remained open.
+  // message set changes while the user message does not — which is how one sentence was extracted
+  // repeatedly while the turn remained open.
+  //
+  // The harness is given enough responses for a second extraction on purpose. With only one set,
+  // a second attempt would fail on a missing step and leave the store unchanged, and the test
+  // would pass whether or not the guard existed.
   const dataDir = makeDataDir()
-  const harness = makeHarness([extractionResponse([pnpmCandidate()]), dedupResponse({ action: 'CREATE' })])
+  const harness = makeHarness([
+    extractionResponse([pnpmCandidate()]),
+    dedupResponse({ action: 'CREATE' }),
+    extractionResponse([{ ...pnpmCandidate(), l0: 'Second', l1: 'Second.' }]),
+    dedupResponse({ action: 'CREATE' }),
+  ])
   const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
   try {
     apply(harness.ctx, embeddingConfig(dataDir))
-    const agent = fakeAgent({
-      sessionId: 'session-repeat',
-      messages: [
-        message('u1', 'user', 'We use pnpm here, not npm.'),
-        message('a1', 'assistant', 'Noted, pnpm it is.'),
-      ],
-    })
-    stopTurn(harness, agent)
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-repeat',
+        messages: [
+          message('u1', 'user', 'We use pnpm here, not npm.'),
+          message('a1', 'assistant', 'Noted, pnpm it is.'),
+        ],
+      }),
+    )
     await waitFor(() => memoryCount(dataDir) === 1, 'the first extraction stores one row')
+    const callsAfterFirst = harness.requests.length
 
     // Same user message, one more assistant message: the turn has not advanced.
     stopTurn(
@@ -1816,10 +1828,9 @@ test('R1 stopping the same turn twice extracts it once', async () => {
         ],
       }),
     )
-    // Give a would-be second extraction time to run, then prove it did not.
-    await new Promise((resolve) => setTimeout(resolve, 200))
+    await new Promise((resolve) => setTimeout(resolve, 300))
     assert.equal(memoryCount(dataDir), 1, 'still one row')
-    assert.equal(harness.requests.length, 1, 'and the model was called once')
+    assert.equal(harness.requests.length, callsAfterFirst, 'and no second model call')
   } finally {
     fetch.restore()
   }
