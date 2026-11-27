@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Remote service (Task 16): the `memory` wire namespace that the settings page
  * and the memory browser call.
  *
@@ -259,7 +259,12 @@ test('getSettings returns a public summary without any secret material', async (
   process.env.BAILIAN = 'sk-test-secret-do-not-leak'
   try {
     const settings = await fixture.remote.getSettings()
-    assert.equal(settings.version, '0.7.1')
+    // Read the version instead of pinning it: a literal here turns every release into a test
+    // edit, and the invariant worth asserting is that the reported version is the installed one.
+    const manifest = JSON.parse(
+      readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'package.json'), 'utf8'),
+    ) as { version: string }
+    assert.equal(settings.version, manifest.version)
     assert.equal(settings.paths.dataDir, resolveDataDir(fixture.dir))
     assert.equal(settings.injection.enabled, true)
     assert.equal(typeof settings.retrieval.topK, 'number')

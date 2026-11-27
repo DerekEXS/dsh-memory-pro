@@ -1,4 +1,4 @@
-﻿import { after, test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1504,6 +1504,74 @@ test('D3 a rendered decision carries the quote inside the untrusted block', asyn
     assert.match(block, /quote: «就用 journald»/)
     assert.match(block, /<memory-context trust="untrusted">/, 'still inside the untrusted wrapper')
     assert.match(block, /NOT the user speaking/)
+  } finally {
+    db.close()
+  }
+})
+
+test('D4 a decision is measured with its quote before it earns a slot', async () => {
+  // The section budget was measured while `evidenceById` was still empty, so a line with a quote
+  // cost only the line: `decisions.maxTokens` bounded the labels and nothing else.
+  const db = makeDb()
+  try {
+    saveMemory(db, {
+      scope: 'user', kind: 'decision', l0: 'Uses journald', l1: 'd', basis: 'user',
+      provenance: { sessionId: 's1', messageIds: ['m1'], grounding: 'a'.repeat(400), speaker: 'user' },
+    })
+    const withBudget = (maxTokens: number) =>
+      createInjector({ db }, injectionConfig({ decisions: { enabled: true, maxItems: 2, maxTokens } }))
+
+    // The label alone costs about 60 estimated tokens; the label plus a 400-character quote
+    // costs about 160. A 100-token budget separates the two.
+    const tight = await withBudget(100).selectFor(makeAgent(), 'hello')
+    assert.equal(tight.decisionItems.length, 0, 'the quote is part of what the line costs')
+
+    const roomy = await withBudget(1000).selectFor(makeAgent(), 'hello')
+    assert.equal(roomy.decisionItems.length, 1, 'given room, the same row is selected')
+  } finally {
+    db.close()
+  }
+})
+
+test('D5 the decisions section stays inside the total injection budget', async () => {
+  // `decisionItems` were rendered but never measured against `autoMaxTokens`, so turning the
+  // channel on could push the block past the cap every turn.
+  const db = makeDb()
+  try {
+    saveL1(db, { l0: 'Prefers dark mode' })
+    saveMemory(db, {
+      scope: 'user', kind: 'decision', l0: 'Uses journald', l1: 'd', basis: 'user',
+      provenance: { sessionId: 's1', messageIds: ['m1'], grounding: 'a'.repeat(400), speaker: 'user' },
+    })
+    const injector = createInjector(
+      { db },
+      injectionConfig({ autoMaxTokens: 60, decisions: { enabled: true, maxItems: 1, maxTokens: 500 } }),
+    )
+    const decision = await injector.handlePreStep(
+      { agent: makeAgent() },
+      async () => enter(userMessage('hello')),
+    )
+    const block = memoryTexts(decision).join('\n')
+
+    assert.ok(!block.includes('[L2 decisions]'), 'the expensive section is dropped first')
+    assert.match(block, /Prefers dark mode/, 'the cheaper core line stays')
+  } finally {
+    db.close()
+  }
+})
+
+test('D6 an injected decision records its injection like any other row', async () => {
+  const db = makeDb()
+  try {
+    const id = saveMemory(db, {
+      scope: 'user', kind: 'decision', l0: 'Uses journald', l1: 'd', basis: 'user',
+      provenance: { sessionId: 's1', messageIds: ['m1'], grounding: '就用 journald', speaker: 'user' },
+    })
+    const injector = createInjector({ db }, injectionConfig({ decisions: { enabled: true } }))
+    await injector.selectFor(makeAgent(), 'hello')
+
+    const hit = db.prepare('SELECT COUNT(*) AS n FROM memory_hits WHERE memory_id = ?').get(id)
+    assert.equal(hit?.n, 1, 'the decision is in the injection history')
   } finally {
     db.close()
   }

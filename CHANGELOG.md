@@ -15,6 +15,12 @@ The project follows [Semantic Versioning](https://semver.org/) and
   extracted the same user message again, and append-only turned the second pass into a second
   row. Both writes now run inside the batch transaction; a turn that produces no rows records
   itself on its own.
+- **The decisions section is budgeted like every other section.** Three defects in the same
+  block, none visible while `injection.decisions` stays off: the section budget was measured while
+  the quotes were still unloaded (so `decisions.maxTokens` bounded the labels and not the evidence),
+  the total-budget loop never measured the section at all (so `autoMaxTokens` could be exceeded),
+  and `recordHits` skipped decision rows (so their injection history was never recorded). All three
+  are fixed before the channel can be turned on.
 - **One session's deliveries no longer overlap.** The debounced queue called `onFlush` without
   waiting for it, and the "already extracted" checks run before the first await, so two flushes of
   one session both passed them and both wrote the turn. A payload that arrives while its session

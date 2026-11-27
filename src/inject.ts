@@ -1496,7 +1496,7 @@ export function createInjector(
     // provenance: `basis = user` means the quote proves the person said it, and the quote travels
     // with the line so a reader can check it. Off unless configured — the purity of `basis`
     // depends on the speaker rule being right, which wants observation before it earns a slot.
-    const decisionItems: MemoryRow[] = []
+    let decisionItems: MemoryRow[] = []
     const decisionEvidence = new Map<string, DecisionEvidence>()
     const decisionsConfig = config.decisions
     const decisionMaxItems = Math.max(0, Math.floor(decisionsConfig?.maxItems ?? 3))
@@ -1506,6 +1506,12 @@ export function createInjector(
         const rows = loadMemoriesByIds(deps.db, ids)
         const byId = new Map(rows.map((row) => [row.id, row]))
         const budget = Math.max(0, Math.floor(decisionsConfig.maxTokens ?? 500))
+        // The quote is the largest thing a decision line carries, and the section budget is
+        // spent on rendered lines — so it is loaded before the first measurement, not after the
+        // last one. Measuring without it bounded the labels and nothing else.
+        for (const [id, evidence] of decisionEvidenceOf(deps.db, ids)) {
+          decisionEvidence.set(id, evidence)
+        }
         for (const id of ids) {
           if (decisionItems.length >= decisionMaxItems) break
           const row = byId.get(id)
@@ -1514,11 +1520,6 @@ export function createInjector(
           if (estimateTokens(renderBlock([], hash, 0, [], [], [], undefined, false, decisionItems, decisionEvidence)) > budget) {
             decisionItems.pop()
             break
-          }
-        }
-        if (decisionItems.length > 0) {
-          for (const [id, evidence] of decisionEvidenceOf(deps.db, decisionItems.map((row) => row.id))) {
-            decisionEvidence.set(id, evidence)
           }
         }
       }
@@ -1532,16 +1533,29 @@ export function createInjector(
       (threadItems.length > 0 ||
         sharedItems.length > 0 ||
         projectItems.length > 0 ||
+        decisionItems.length > 0 ||
         items.length > 0) &&
       estimateTokens(
-        renderBlock(items, hash, truncated, projectItems, sharedItems, threadItems, undefined, false),
+        renderBlock(
+          items,
+          hash,
+          truncated,
+          projectItems,
+          sharedItems,
+          threadItems,
+          undefined,
+          false,
+          decisionItems,
+          decisionEvidence,
+        ),
       ) > totalBudget
     ) {
-      // Drop the cheapest-to-lose sections first: background knowledge, then
-      // relevance-selected context, and only then the core block itself.
+      // Drop the cheapest-to-lose sections first: background knowledge, then relevance-selected
+      // context, then the decision section, and only then the core block itself.
       if (threadItems.length > 0) threadItems = threadItems.slice(0, -1)
       else if (sharedItems.length > 0) sharedItems = sharedItems.slice(0, -1)
       else if (projectItems.length > 0) projectItems = projectItems.slice(0, -1)
+      else if (decisionItems.length > 0) decisionItems = decisionItems.slice(0, -1)
       else {
         items = items.slice(0, -1)
         truncated += 1
@@ -1554,7 +1568,7 @@ export function createInjector(
       // the turn its memory block, and it must not leave a half-recorded page.
       recordHits(
         deps.db,
-        [...items, ...projectItems, ...sharedItems, ...threadItems],
+        [...items, ...projectItems, ...sharedItems, ...threadItems, ...decisionItems],
         'inject',
         { now, dedupeWindowMs: 0 },
       )
