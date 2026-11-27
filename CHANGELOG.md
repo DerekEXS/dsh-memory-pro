@@ -5,6 +5,19 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.6.1 — 2026-11-27
+
+### Added
+
+- **A separate channel for decisions the owner is on record for.** `injection.decisions` renders rows
+  whose `basis` is `user` under their own `[L2 decisions]` section, each carrying the quote it rests
+  on and the session it came from. It answers a question the role channels cannot: not only "is this
+  relevant" but "did the person actually settle this".
+- **Off by default.** `basis` is recorded at the write path, so its purity depends on the speaker rule
+  being right. Turning the channel on before that rule has been observed on real traffic would give a
+  misattributed row a packaging that makes it harder to question, not easier.
+- The block stays inside `<memory-context trust="untrusted">` with the same contract line. Authority
+  here comes from the quote and the attribution, never from raising the trust level.
 ## 0.6.0 — 2026-11-27
 
 ### Added

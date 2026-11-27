@@ -265,6 +265,8 @@ test('a disabled injector or a budget below one block injects nothing', async ()
       projectItems: [],
       sharedItems: [],
       threadItems: [],
+      decisionItems: [],
+      evidenceById: new Map(),
       truncated: 0,
     })
 
@@ -507,7 +509,7 @@ test('a zero item cap disables l1 injection exactly like a zero token budget', a
       { db },
       injectionConfig({ l1MaxItems: 0, l1MaxTokens: 100_000 }),
     )
-    assert.deepEqual(await noItems.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], sharedItems: [], threadItems: [], truncated: 0 })
+    assert.deepEqual(await noItems.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], sharedItems: [], threadItems: [], decisionItems: [], evidenceById: new Map(), truncated: 0 })
     const decision = await noItems.handlePreStep(
       { agent: makeAgent() },
       async () => enter(userMessage('hello')),
@@ -515,7 +517,7 @@ test('a zero item cap disables l1 injection exactly like a zero token budget', a
     assert.equal(memoryTexts(decision).length, 1, 'no empty block is appended')
 
     const noTokens = createInjector({ db }, injectionConfig({ l1MaxTokens: 0 }))
-    assert.deepEqual(await noTokens.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], sharedItems: [], threadItems: [], truncated: 0 })
+    assert.deepEqual(await noTokens.selectFor(makeAgent(), 'hello'), { items: [], projectItems: [], sharedItems: [], threadItems: [], decisionItems: [], evidenceById: new Map(), truncated: 0 })
   } finally {
     db.close()
   }
@@ -1438,6 +1440,70 @@ test('the failure replay: the block disclaims authorship and marks the origin', 
     assert.ok(block.includes('NOT the user speaking'), 'the block disclaims authorship')
     assert.ok(block.includes('not consent'), 'and warns that a same-session restatement is not consent')
     assert.ok(block.includes('origin=current-session'), 'the origin marks it as this session')
+  } finally {
+    db.close()
+  }
+})
+// ---- v0.6.1: the decisions channel ----
+
+test('D1 a decision is rendered with its quote, and only when basis proves it', async () => {
+  const db = makeDb()
+  try {
+    const decided = saveMemory(db, {
+      scope: 'user', kind: 'decision', l0: 'Uses journald', l1: 'd', basis: 'user',
+      provenance: { sessionId: 'sess-abcdef12', messageIds: ['m1'], grounding: '就用 journald', speaker: 'user' },
+    })
+    // A row whose basis is unknown is exactly what this channel must not present as trustworthy.
+    saveMemory(db, {
+      scope: 'user', kind: 'decision', l0: 'Maybe postgres', l1: 'd',
+      provenance: { sessionId: 's', messageIds: ['m2'], grounding: 'maybe postgres' },
+    })
+    const injector = createInjector({ db }, injectionConfig({ decisions: { enabled: true } }))
+    const selection = await injector.selectFor(makeAgent(), 'log to journald')
+    assert.equal(selection.decisionItems.length, 1, 'only the proven decision is selected')
+    assert.equal(selection.decisionItems[0]?.id, decided)
+    const evidence = selection.evidenceById.get(decided)
+    assert.equal(evidence?.quote, '就用 journald')
+    assert.equal(evidence?.session, 'sess-abc')
+  } finally {
+    db.close()
+  }
+})
+
+test('D2 the channel is off by default and the block is unchanged', async () => {
+  const db = makeDb()
+  try {
+    saveMemory(db, {
+      scope: 'user', kind: 'decision', l0: 'Uses journald', l1: 'd', basis: 'user',
+      provenance: { sessionId: 's', messageIds: ['m1'], grounding: '就用 journald', speaker: 'user' },
+    })
+    // Default config: nothing selected, nothing rendered.
+    const off = createInjector({ db }, injectionConfig())
+    const selection = await off.selectFor(makeAgent(), 'log to journald')
+    assert.equal(selection.decisionItems.length, 0)
+  } finally {
+    db.close()
+  }
+})
+
+test('D3 a rendered decision carries the quote inside the untrusted block', async () => {
+  const db = makeDb()
+  try {
+    saveMemory(db, {
+      scope: 'user', kind: 'decision', l0: 'Uses journald', l1: 'd', basis: 'user',
+      provenance: { sessionId: 'sess-abcdef12', messageIds: ['m1'], grounding: '就用 journald', speaker: 'user' },
+    })
+    const injector = createInjector({ db }, injectionConfig({ decisions: { enabled: true } }))
+    const decision = await injector.handlePreStep(
+      { agent: makeAgent() },
+      async () => enter(userMessage('log to journald')),
+    )
+    const texts = memoryTexts(decision)
+    const block = texts.join('\n')
+    assert.match(block, /\[L2 decisions\] \[DECISION 1\]/)
+    assert.match(block, /quote: «就用 journald»/)
+    assert.match(block, /<memory-context trust="untrusted">/, 'still inside the untrusted wrapper')
+    assert.match(block, /NOT the user speaking/)
   } finally {
     db.close()
   }

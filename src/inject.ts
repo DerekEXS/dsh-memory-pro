@@ -193,6 +193,10 @@ export interface InjectorDeps {
 
 /** One selected L1 block, before rendering. */
 export interface L1Selection {
+  /** Owner decisions whose quote proves they were said. */
+  decisionItems: MemoryRow[]
+  /** Evidence per decision id. */
+  evidenceById: Map<string, DecisionEvidence>
   /** L1 memories kept inside both budgets, in ranking order. */
   items: MemoryRow[]
   /** v0.2 L2 project-role memories selected for this turn. */
@@ -497,6 +501,41 @@ function decisionCandidateIds(
     )
     .all(...parameters)
   return rows.flatMap((row) => (typeof row.id === 'string' ? [row.id] : []))
+}
+
+/**
+ * Load the quote and session that back each decision.
+ *
+ * The quote is already in `provenance` from the write path; this only reads it back. A row with
+ * no quote renders without one rather than being skipped: the label still says the owner settled
+ * it, and the reader can see there is no evidence line.
+ *
+ * @param db Open database.
+ * @param ids Decision ids to load.
+ * @returns Evidence keyed by id.
+ */
+function decisionEvidenceOf(
+  db: DatabaseSync,
+  ids: readonly string[],
+): Map<string, DecisionEvidence> {
+  const out = new Map<string, DecisionEvidence>()
+  if (ids.length === 0) return out
+  const rows = db
+    .prepare(
+      `SELECT id,
+              json_extract(provenance, '$.grounding') AS quote,
+              json_extract(provenance, '$.sessionId') AS session
+         FROM memories
+        WHERE id IN (${ids.map(() => '?').join(', ')})`,
+    )
+    .all(...ids)
+  for (const row of rows) {
+    if (typeof row.id !== 'string') continue
+    const quote = typeof row.quote === 'string' ? row.quote : ''
+    const session = typeof row.session === 'string' && row.session !== '' ? row.session.slice(0, 8) : null
+    out.set(row.id, { quote, session })
+  }
+  return out
 }
 
 /**
@@ -884,6 +923,46 @@ function originOf(row: MemoryRow, context: RenderContext): string {
   return sessionId.slice(0, 8)
 }
 
+/** Evidence carried alongside a decision row. */
+interface DecisionEvidence {
+  /** Verbatim quote the confidence rests on. */
+  readonly quote: string
+  /** Session the quote came from, shortened for display. */
+  readonly session: string | null
+}
+
+/**
+ * Render one owner decision.
+ *
+ * The quote travels with the line because it is what makes the label mean anything: a reader can
+ * tell a decision the person stated from one a model inferred, and can check the quote against the
+ * conversation. Nothing here raises the trust level — the block stays `untrusted`.
+ *
+ * @param row Decision row.
+ * @param index Position within the section.
+ * @param evidence Quote and session, when known.
+ * @param context Render context for the origin and age stamps.
+ * @returns The rendered line.
+ */
+function decisionLine(
+  row: MemoryRow,
+  index: number,
+  evidence: DecisionEvidence | undefined,
+  context?: RenderContext,
+): string {
+  const stamps: string[] = []
+  if (context !== undefined) {
+    stamps.push(`origin=${originOf(row, context)}`)
+    const age = formatAge(row.updatedAt, context.now)
+    if (age !== null) stamps.push(`age=${age}`)
+  }
+  const marker = stamps.length === 0 ? '' : ` ${stamps.join(' ')}`
+  const head = `[L2 decisions] [DECISION ${index + 1}] (scope=${row.scope}${marker}) ${sanitizeMemoryText(oneLine(row.l0))}`
+  if (evidence === undefined || evidence.quote === '') return head
+  const session = evidence.session === null ? '' : ` (session ${evidence.session})`
+  return `${head} — quote: «${sanitizeMemoryText(oneLine(evidence.quote))}»${session}`
+}
+
 /**
  * Render one memory line.
  *
@@ -930,12 +1009,15 @@ function renderBlock(
   threadItems: readonly MemoryRow[] = [],
   context?: RenderContext,
   withContract = true,
+  decisionItems: readonly MemoryRow[] = [],
+  evidenceById: ReadonlyMap<string, DecisionEvidence> = new Map(),
 ): string {
   if (
     items.length === 0 &&
     projectItems.length === 0 &&
     sharedItems.length === 0 &&
-    threadItems.length === 0
+    threadItems.length === 0 &&
+    decisionItems.length === 0
   ) {
     return ''
   }
@@ -950,6 +1032,7 @@ function renderBlock(
   // model should weigh differently from context that matched this repository.
   for (const row of sharedItems) lines.push(memoryLine(row, index++, 'L2 shared', context))
   for (const row of threadItems) lines.push(memoryLine(row, index++, 'L3 thread', context))
+  for (const row of decisionItems) lines.push(decisionLine(row, index++, evidenceById.get(row.id), context))
   if (truncated > 0) lines.push(`... [truncated ${truncated} memories]`)
   lines.push(`[${HASH_MARKER_PREFIX}${hash}]`)
   lines.push(UNTRUSTED_CLOSE)
@@ -1198,6 +1281,8 @@ export function createInjector(
       projectItems: [],
       sharedItems: [],
       threadItems: [],
+    decisionItems: [],
+    evidenceById: new Map(),
       truncated: 0,
     })
     if (config.enabled === false) return empty()
@@ -1407,6 +1492,38 @@ export function createInjector(
       }
     }
 
+    // v0.6.1 owner decisions. Separate from the role channels because the point is the
+    // provenance: `basis = user` means the quote proves the person said it, and the quote travels
+    // with the line so a reader can check it. Off unless configured — the purity of `basis`
+    // depends on the speaker rule being right, which wants observation before it earns a slot.
+    const decisionItems: MemoryRow[] = []
+    const decisionEvidence = new Map<string, DecisionEvidence>()
+    const decisionsConfig = config.decisions
+    const decisionMaxItems = Math.max(0, Math.floor(decisionsConfig?.maxItems ?? 3))
+    if (decisionsConfig?.enabled === true && decisionMaxItems > 0) {
+      const ids = decisionCandidateIds(deps.db, scopes, projectKeys, decisionMaxItems * 2)
+      if (ids.length > 0) {
+        const rows = loadMemoriesByIds(deps.db, ids)
+        const byId = new Map(rows.map((row) => [row.id, row]))
+        const budget = Math.max(0, Math.floor(decisionsConfig.maxTokens ?? 500))
+        for (const id of ids) {
+          if (decisionItems.length >= decisionMaxItems) break
+          const row = byId.get(id)
+          if (row === undefined || selected.has(id)) continue
+          decisionItems.push(row)
+          if (estimateTokens(renderBlock([], hash, 0, [], [], [], undefined, false, decisionItems, decisionEvidence)) > budget) {
+            decisionItems.pop()
+            break
+          }
+        }
+        if (decisionItems.length > 0) {
+          for (const [id, evidence] of decisionEvidenceOf(deps.db, decisionItems.map((row) => row.id))) {
+            decisionEvidence.set(id, evidence)
+          }
+        }
+      }
+    }
+
     const totalBudget =
       typeof config.autoMaxTokens === 'number' && Number.isFinite(config.autoMaxTokens) && config.autoMaxTokens > 0
         ? Math.floor(config.autoMaxTokens)
@@ -1445,7 +1562,7 @@ export function createInjector(
       // The block was already computed; injection history is bookkeeping.
     }
 
-    return { items, projectItems, sharedItems, threadItems, truncated }
+    return { items, projectItems, sharedItems, threadItems, decisionItems, evidenceById: decisionEvidence, truncated }
   }
 
   /**
@@ -1493,6 +1610,8 @@ export function createInjector(
         selection.projectItems.length === 0 &&
         selection.sharedItems.length === 0 &&
         selection.threadItems.length === 0
+        &&
+        selection.decisionItems.length === 0
           ? ''
           : renderBlock(
               selection.items,
@@ -1505,6 +1624,9 @@ export function createInjector(
               // from the current session can be a restatement of the assistant's own
               // proposal, and must not be read as the user's consent.
               { ...(sessionIdOf(agent) === undefined ? {} : { currentSessionId: sessionIdOf(agent) }), now: at },
+              true,
+              selection.decisionItems,
+              selection.evidenceById,
             )
       const projectText = await projectTextFor(agent)
       let text = memoryText
