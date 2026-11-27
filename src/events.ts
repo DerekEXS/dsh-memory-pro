@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Turn assembly and the debounced extraction queue (design §8.1, M3).
  *
  * `agent/turn-stopping` fires once per finished turn, but a session produces
@@ -250,6 +250,10 @@ export function createTurnQueue(options: TurnQueueOptions): TurnQueue {
       ? Math.max(0, Math.floor(options.debounceMs))
       : 0
   const pending = new Map<string, PendingTurn>()
+  /** Sessions whose delivery is still running. */
+  const running = new Set<string>()
+  /** Payloads that arrived while their session was busy; at most one per session. */
+  const parked = new Map<string, TurnPayload>()
   let stopped = false
 
   /** Report one delivery failure without letting it escape the queue. */
@@ -263,16 +267,34 @@ export function createTurnQueue(options: TurnQueueOptions): TurnQueue {
 
   /** Deliver one payload through `onFlush`, containing sync and async throws. */
   function deliver(payload: TurnPayload): void {
+    // One delivery per session at a time. Two flushes of one session would both find the turn
+    // unrecorded — the pipeline's "already extracted" check runs before an await — and both would
+    // write it. A parked payload is delivered when the running one settles; by then the turn is
+    // recorded and the pipeline skips it.
+    if (running.has(payload.sessionId)) {
+      parked.set(payload.sessionId, payload)
+      return
+    }
+    let result: Promise<void> | void
     try {
-      const result = options.onFlush(payload)
-      if (result !== undefined && result !== null && typeof result.then === 'function') {
-        void result.catch((error: unknown) => {
-          report(error, payload)
-        })
-      }
+      result = options.onFlush(payload)
     } catch (error) {
       report(error, payload)
+      return
     }
+    if (result === undefined || result === null || typeof result.then !== 'function') return
+    running.add(payload.sessionId)
+    const done = (): void => {
+      running.delete(payload.sessionId)
+      const next = parked.get(payload.sessionId)
+      if (next === undefined) return
+      parked.delete(payload.sessionId)
+      deliver(next)
+    }
+    void result.then(done, (error: unknown) => {
+      report(error, payload)
+      done()
+    })
   }
 
   /** Arm a fresh timer for one session. */
@@ -330,6 +352,7 @@ export function createTurnQueue(options: TurnQueueOptions): TurnQueue {
     stopped = true
     for (const entry of pending.values()) disarm(entry)
     pending.clear()
+    parked.clear()
   }
 
   return {

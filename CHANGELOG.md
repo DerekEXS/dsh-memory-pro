@@ -5,6 +5,21 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.7.2 — 2026-11-27
+
+### Fixed
+
+- **The turn record commits with the rows it describes, or neither does.** `extracted_turns` and
+  `session_watermarks` were written after the batch transaction had committed, so a failure in
+  that `INSERT` left the rows in the store and the turn unrecorded — the next turn-stopping
+  extracted the same user message again, and append-only turned the second pass into a second
+  row. Both writes now run inside the batch transaction; a turn that produces no rows records
+  itself on its own.
+- **One session's deliveries no longer overlap.** The debounced queue called `onFlush` without
+  waiting for it, and the "already extracted" checks run before the first await, so two flushes of
+  one session both passed them and both wrote the turn. A payload that arrives while its session
+  is busy now waits for the running delivery to settle.
+
 ## 0.7.1 — 2026-11-27
 
 ### Fixed

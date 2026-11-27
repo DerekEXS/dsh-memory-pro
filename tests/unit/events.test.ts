@@ -1,4 +1,4 @@
-﻿import { test } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   createTurnCollector,
@@ -679,4 +679,31 @@ test('an assistant turn is only accepted with its own source kind', () => {
     },
   }
   assert.deepEqual(readAgentMessages(agent).map((m) => m.text), ['real reply'])
+})
+
+test('queue does not deliver a second payload for one session while the first runs', async () => {
+  // Delivery used to be fire-and-forget. The "already extracted" checks in the pipeline happen
+  // before an await, so two flushes of one session both passed them and both wrote the turn.
+  // A session's deliveries now run one at a time, and the second one sees the record.
+  const deliveries: string[] = []
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const { queue, scheduler } = setupQueue({
+    onFlush: async (payload) => {
+      deliveries.push(payload.text)
+      if (deliveries.length === 1) await gate
+    },
+  })
+
+  queue.push({ sessionId: 's1', text: 'first', messages: [], messageIds: ['m1'], scopeHint: 'user' })
+  scheduler.runAll()
+  queue.push({ sessionId: 's1', text: 'second', messages: [], messageIds: ['m2'], scopeHint: 'user' })
+  scheduler.runAll()
+
+  assert.deepEqual(deliveries, ['first'], 'the second payload waits for the first to settle')
+  release()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.deepEqual(deliveries, ['first', 'second'], 'and then runs on its own')
 })

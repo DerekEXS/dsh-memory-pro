@@ -1,4 +1,4 @@
-﻿import { after, test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1866,5 +1866,60 @@ test('R2 the turn key distinguishes messages and the tables round-trip', () => {
     assert.equal(watermarkOf(again, 'session-r2'), 'm3')
   } finally {
     again.close()
+  }
+})
+
+test('R3 a turn whose record cannot be written leaves no rows behind', async () => {
+  // `recordExtractedTurn` used to run after the batch had committed. A failure there left the rows
+  // in the store and the turn unrecorded, so the next turn-stopping extracted the same user message
+  // again — and append-only turned that into a second row instead of a retry. The record now
+  // commits with the rows, or neither does.
+  const dataDir = makeDataDir()
+  const harness = makeHarness([
+    extractionResponse([pnpmCandidate()]),
+    extractionResponse([pnpmCandidate()]),
+  ])
+  const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
+  const turn = (): unknown =>
+    fakeAgent({
+      sessionId: 'session-record',
+      messages: [
+        message('u1', 'user', 'We use pnpm here, not npm.'),
+        message('a1', 'assistant', 'Noted, pnpm it is.'),
+      ],
+    })
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    const blocker = openDb(dataDir)
+    try {
+      blocker.exec(
+        "CREATE TRIGGER block_turn_record BEFORE INSERT ON extracted_turns BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+      )
+    } finally {
+      blocker.close()
+    }
+
+    stopTurn(harness, turn())
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(memoryCount(dataDir), 0, 'the rows went down with the record')
+
+    const unblock = openDb(dataDir)
+    try {
+      unblock.exec('DROP TRIGGER block_turn_record')
+    } finally {
+      unblock.close()
+    }
+
+    // Nothing was recorded either, so the next stop retries the turn rather than losing it.
+    stopTurn(harness, turn())
+    await waitFor(() => memoryCount(dataDir) === 1, 'the retry stores the turn')
+    assert.equal(
+      queryAll(dataDir, 'SELECT turn_key AS k FROM extracted_turns')[0]?.k,
+      'u1',
+      'and the retry records it',
+    )
+  } finally {
+    fetch.restore()
+    harness.dispose()
   }
 })

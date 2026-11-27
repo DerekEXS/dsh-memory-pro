@@ -1,4 +1,4 @@
-﻿import type { Context } from '@deepseek-ai/cordis'
+import type { Context } from '@deepseek-ai/cordis'
 // Type-only side effect: pulls the `systemPrompt` service declaration into this
 // program so `ctx.systemPrompt.section` is checked against the host contract.
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -767,6 +767,13 @@ interface PersistDeps {
   generate: LlmJsonGenerator
   /** v0.2 write policy: ACP workers may only add project-scoped memories. */
   writePolicy?: { projectOnly: boolean }
+  /**
+   * Turn identity, recorded in the same transaction as the rows it describes.
+   *
+   * `undefined` when the host supplies no user message id: idempotence is then off for the turn
+   * rather than falling back to a hash of the text.
+   */
+  turnKey?: string
 }
 
 /** Audit actor recorded for every automatic write. */
@@ -1192,6 +1199,30 @@ function applyPreparedWrite(
 }
 
 /**
+ * Record a turn as extracted.
+ *
+ * `extracted_turns` and `session_watermarks` answer "has this turn been read already", so the
+ * record and the rows it describes belong together: a record that outlives a failed write drops
+ * the turn, and rows that outlive a failed record are extracted a second time. Call this inside
+ * the write transaction when there is one, and on its own when the turn produced no rows.
+ *
+ * @param db Open database.
+ * @param turnKey Turn identity, or `undefined` when the host supplied no message id.
+ * @param sessionId Session the turn belongs to.
+ * @param at Commit time, epoch milliseconds; defaults to now.
+ */
+function markTurnExtracted(
+  db: DatabaseSync,
+  turnKey: string | undefined,
+  sessionId: string,
+  at: number = nowMs(),
+): void {
+  if (turnKey === undefined) return
+  recordExtractedTurn(db, turnKey, sessionId, at)
+  setWatermark(db, sessionId, turnKey, at)
+}
+
+/**
  * Write one prepared batch inside a single `BEGIN IMMEDIATE` transaction.
  *
  * Every memory, vector, link and audit row of the batch commits together or not
@@ -1205,6 +1236,7 @@ function applyPreparedWrite(
  * @param scope Resolved memory scope.
  * @param projectKey Resolved project key.
  * @param signature Embedding signature used for stored vectors.
+ * @param turnKey Turn identity to record with the batch, if the host supplied one.
  */
 function applyPreparedWrites(
   db: DatabaseSync,
@@ -1213,6 +1245,7 @@ function applyPreparedWrites(
   scope: MemoryScope,
   projectKey: string | undefined,
   signature: string,
+  turnKey: string | undefined,
 ): void {
   const now = nowMs()
   db.exec('BEGIN IMMEDIATE')
@@ -1220,6 +1253,7 @@ function applyPreparedWrites(
     for (const write of prepared) {
       applyPreparedWrite(db, write, payload, scope, projectKey, signature, now)
     }
+    markTurnExtracted(db, turnKey, payload.sessionId, now)
     db.exec('COMMIT')
   } catch (error) {
     try {
@@ -1281,10 +1315,18 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
   const admitted = considered.filter((candidate) =>
     decideAdmission(candidate, extraction.admission),
   )
-  if (admitted.length === 0) return
+  if (admitted.length === 0) {
+    // A response of `{"memories":[]}` means "nothing worth remembering", not a failure. Recording
+    // the turn here keeps the rest of it from re-calling the model on every turn-stopping.
+    markTurnExtracted(db, deps.turnKey, payload.sessionId)
+    return
+  }
 
   const { scope, projectKey } = scopeOf(payload)
-  if (deps.writePolicy?.projectOnly === true && scope !== 'project') return
+  if (deps.writePolicy?.projectOnly === true && scope !== 'project') {
+    markTurnExtracted(db, deps.turnKey, payload.sessionId)
+    return
+  }
   const topK =
     typeof extraction.dedupTopK === 'number' && Number.isFinite(extraction.dedupTopK)
       ? Math.min(MAX_DEDUP_TOP_K, Math.max(0, Math.floor(extraction.dedupTopK)))
@@ -1375,6 +1417,7 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
     scope,
     projectKey,
     similarity?.embedder.signature ?? '',
+    deps.turnKey,
   )
 }
 
@@ -2268,20 +2311,8 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           similarity: similarityFor(),
           generate,
           writePolicy: config.write,
+          turnKey,
         })
-
-  // Recorded after the extraction returned, whether or not it found anything. A response of
-  // `{"memories":[]}` means "nothing worth remembering", and treating it as a failure to retry
-  // would re-call the model on every turn-stopping for the rest of the turn. A thrown error is
-  // different: it leaves no record, so the turn is retried rather than lost.
-        if (turnKey !== undefined) {
-          try {
-            recordExtractedTurn(db, turnKey, payload.sessionId, nowMs())
-            setWatermark(db, payload.sessionId, turnKey, nowMs())
-          } catch (error) {
-            warnExtraction(ctx, `turn record failed: ${String(error)}`)
-          }
-        }
         pluginLogger?.info('extraction turn persisted', {
           sessionId: payload.sessionId,
           messages: payload.messageIds.length,
