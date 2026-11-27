@@ -235,7 +235,7 @@ test('saveMemory maintains search_text and the FTS index', () => {
 test('migrate creates the full current schema and is idempotent on an empty database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 16)
+    assert.equal(SCHEMA_VERSION, 17)
     migrate(db)
     migrate(db)
     migrate(db)

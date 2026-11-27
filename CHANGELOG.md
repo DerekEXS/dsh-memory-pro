@@ -5,6 +5,19 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.7.0 — 2026-11-27
+
+### Fixed
+
+- **A turn is extracted once.** Turn-stopping fires repeatedly within a single turn, and each time the
+  assistant tail has grown, so the same user message was read again under a longer message set.
+  Repeated extraction under a growing message set could turn one user sentence into several
+  rows. The store now records the turn (schema v17) and skips it.
+- The watermark advances only after a turn's rows commit, so a failed extraction is retried rather
+  than lost. A turn whose extraction returned nothing at all is not recorded either: an empty
+  response from the model is a failure, not a finished turn with nothing to remember.
+- A message without an id disables the check for that turn instead of falling back to a hash of the
+  text. Two identical "continue" messages are two turns, and a hash would merge them.
 ## 0.6.1 — 2026-11-27
 
 ### Added

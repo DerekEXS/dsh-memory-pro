@@ -15,6 +15,7 @@ import type { AutoCaptureHook } from '../../src/util/redact.ts'
 import { randomBytes } from '../../src/vault/crypto.ts'
 import { openEntry, sealEntry } from '../../src/vault/keyguard.ts'
 import type { VaultRuntime } from '../../src/vault/use.ts'
+import { hasExtractedTurn, recordExtractedTurn, setWatermark, watermarkOf } from '../../src/store/turns.ts'
 
 /** Signature the fake embedder reports; seeded vectors must carry it. */
 const EMBEDDING_SIGNATURE = 'openai-compatible|fake-embed|4'
@@ -61,7 +62,13 @@ function makeDataDir(): string {
 }
 
 after(() => {
-  for (const dir of createdDirs) rmSync(dir, { recursive: true, force: true })
+  for (const dir of createdDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    } catch {
+      // A leaked handle is not a test failure.
+    }
+  }
 })
 
 /**
@@ -1773,5 +1780,80 @@ test('A14 merging two turns keeps both user messages', async () => {
     assert.match(prompt, /we switched to journald/, 'the later turn reached the extractor')
   } finally {
     harness.dispose()
+  }
+})
+
+// ---- v0.7.0: a turn is extracted once ----
+
+test('R1 stopping the same turn twice extracts it once', async () => {
+  // Turn-stopping fires repeatedly within a turn. The assistant tail grows each time, so the
+  // message set passed to the model changes while the user message does not — which is how one
+  // sentence was extracted repeatedly while the turn remained open.
+  const dataDir = makeDataDir()
+  const harness = makeHarness([extractionResponse([pnpmCandidate()]), dedupResponse({ action: 'CREATE' })])
+  const fetch = installEmbeddingFetch(() => [1, 0, 0, 0])
+  try {
+    apply(harness.ctx, embeddingConfig(dataDir))
+    const agent = fakeAgent({
+      sessionId: 'session-repeat',
+      messages: [
+        message('u1', 'user', 'We use pnpm here, not npm.'),
+        message('a1', 'assistant', 'Noted, pnpm it is.'),
+      ],
+    })
+    stopTurn(harness, agent)
+    await waitFor(() => memoryCount(dataDir) === 1, 'the first extraction stores one row')
+
+    // Same user message, one more assistant message: the turn has not advanced.
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-repeat',
+        messages: [
+          message('u1', 'user', 'We use pnpm here, not npm.'),
+          message('a1', 'assistant', 'Noted, pnpm it is.'),
+          message('a2', 'assistant', 'Anything else?'),
+        ],
+      }),
+    )
+    // Give a would-be second extraction time to run, then prove it did not.
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.equal(memoryCount(dataDir), 1, 'still one row')
+    assert.equal(harness.requests.length, 1, 'and the model was called once')
+  } finally {
+    fetch.restore()
+  }
+})
+
+test('R2 the turn key distinguishes messages and the tables round-trip', () => {
+  // The integration path is covered by R1. This pins the storage contract directly: a key is a
+  // message id, the watermark advances only when told to, and both survive a reopen.
+  const dataDir = makeDataDir()
+  const db = openDb(dataDir)
+  try {
+    assert.equal(hasExtractedTurn(db, 'm1'), false, 'nothing recorded yet')
+    recordExtractedTurn(db, 'm1', 'session-r2', 1000)
+    assert.equal(hasExtractedTurn(db, 'm1'), true)
+    assert.equal(hasExtractedTurn(db, 'm3'), false, 'a different message is a different turn')
+
+    assert.equal(watermarkOf(db, 'session-r2'), undefined)
+    setWatermark(db, 'session-r2', 'm1', 1000)
+    assert.equal(watermarkOf(db, 'session-r2'), 'm1')
+    setWatermark(db, 'session-r2', 'm3', 2000)
+    assert.equal(watermarkOf(db, 'session-r2'), 'm3', 'the watermark advances')
+
+    // Recording the same turn twice is a no-op, not an error.
+    recordExtractedTurn(db, 'm1', 'session-r2', 3000)
+    assert.equal(hasExtractedTurn(db, 'm1'), true)
+  } finally {
+    db.close()
+  }
+  // Both tables are plain rows, so a reopen sees them.
+  const again = openDb(dataDir)
+  try {
+    assert.equal(hasExtractedTurn(again, 'm1'), true)
+    assert.equal(watermarkOf(again, 'session-r2'), 'm3')
+  } finally {
+    again.close()
   }
 })

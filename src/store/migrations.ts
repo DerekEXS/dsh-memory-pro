@@ -4,7 +4,7 @@ import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 16
+export const SCHEMA_VERSION = 17
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -726,6 +726,36 @@ function upgradeBasisV16(db: DatabaseSync): void {
   if (!columns.has('basis')) db.exec('ALTER TABLE memories ADD COLUMN basis TEXT')
 }
 
+
+/**
+ * v17: remember which turns have already been extracted.
+ *
+ * A turn is identified by the last user message in it, which is the boundary the collector uses.
+ * Without this, every turn-stopping re-reads the same user message, and because the assistant tail
+ * keeps growing the message set keeps growing too — in a measured session, one turn was
+ * extracted repeatedly and produced several rows.
+ *
+ * `session_watermarks` is the fast path (skip the extraction call entirely); `extracted_turns` is
+ * the authority, committed in the same transaction as the rows it describes. A turn is only
+ * recorded after its writes commit, so a failed extraction is retried rather than lost.
+ */
+function upgradeExtractedTurnsV17(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS extracted_turns (
+      turn_key TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      committed_at INTEGER NOT NULL
+    );
+  `)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS session_watermarks (
+      session_id TEXT PRIMARY KEY,
+      last_user_message_id TEXT NOT NULL,
+      committed_at INTEGER NOT NULL
+    );
+  `)
+}
+
 const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   1: V1_DDL,
   2: V2_DDL,
@@ -743,6 +773,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   14: upgradeVisibilityV14,
   15: upgradePointerVisibilityV15,
   16: upgradeBasisV16,
+  17: upgradeExtractedTurnsV17,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {

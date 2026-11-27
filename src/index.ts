@@ -58,6 +58,7 @@ import { recordAudit } from './store/audit.ts'
 import { openDb, resolveDataDir } from './store/db.ts'
 import { searchFts } from './store/fts.ts'
 import { loadMemoriesByIds } from './store/hits.ts'
+import { hasExtractedTurn, recordExtractedTurn, setWatermark, watermarkOf } from './store/turns.ts'
 import {
   addMemoryLink,
   applyMerge,
@@ -816,6 +817,27 @@ function provenanceOf(candidate: Candidate, payload: TurnPayload): Record<string
     ...(candidate.grounding === undefined ? {} : { grounding: candidate.grounding }),
     ...(candidate.basis === undefined ? {} : { speaker: candidate.basis }),
   }
+}
+
+/**
+ * Identity of the turn an extraction covers: the last user message in it.
+ *
+ * The collector reads a turn from its last user message onwards, so that id is what distinguishes
+ * one extraction from the next. Turn-stopping fires repeatedly within a turn and the assistant
+ * tail grows each time, which allowed one sentence to be extracted repeatedly.
+ *
+ * @param payload The flushed turn.
+ * @returns The message id, or `undefined` when the host supplied none.
+ */
+function turnKeyOf(payload: TurnPayload): string | undefined {
+  for (let index = payload.messages.length - 1; index >= 0; index -= 1) {
+    const message = payload.messages[index]
+    if (message?.role !== 'user') continue
+    const id = typeof message.id === 'string' ? message.id : ''
+    if (id !== '') return id
+    break
+  }
+  return undefined
 }
 
 /**
@@ -2214,6 +2236,23 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
             )
           }
         }
+        // A turn is extracted once. Turn-stopping fires repeatedly within one turn and the
+        // assistant tail grows each time, so without this the same user message is read again
+        // under a longer message set and the same sentence becomes several rows.
+        const turnKey = turnKeyOf(payload)
+        if (turnKey !== undefined && hasExtractedTurn(db, turnKey)) {
+          pluginLogger?.info('extraction turn skipped: already extracted', {
+            sessionId: payload.sessionId,
+          })
+          return
+        }
+        const watermark =
+          turnKey !== undefined ? watermarkOf(db, payload.sessionId) : undefined
+        if (turnKey !== undefined && watermark === turnKey) {
+          pluginLogger?.info('extraction turn skipped: watermark', { sessionId: payload.sessionId })
+          return
+        }
+
         const candidates = await extractor.extract({
           text: sanitized.text,
           sessionId: payload.sessionId,
@@ -2230,6 +2269,17 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           generate,
           writePolicy: config.write,
         })
+
+        // Recorded only after the rows committed. A failed extraction leaves no turn
+        // record, so the next turn-stopping retries instead of losing the turn.
+        if (turnKey !== undefined && candidates.length > 0) {
+          try {
+            recordExtractedTurn(db, turnKey, payload.sessionId, nowMs())
+            setWatermark(db, payload.sessionId, turnKey, nowMs())
+          } catch (error) {
+            warnExtraction(ctx, `turn record failed: ${String(error)}`)
+          }
+        }
         pluginLogger?.info('extraction turn persisted', {
           sessionId: payload.sessionId,
           messages: payload.messageIds.length,
