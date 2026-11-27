@@ -335,9 +335,12 @@ export function admissionRefusal(
   ) {
     return `a ${candidate.kind} cannot rest on the assistant's own words`
   }
-  // Only `decision` carries an authorization meaning; a question that states a constraint
-  // becomes a `fact`, where it is harmless.
-  if (candidate.kind !== 'decision') return null
+  // The refusal check applies to every kind that claims something about reality, not only to
+  // `decision`. "I do not want journald" was refused as a decision and admitted as a `preference`
+  // reading "the user prefers journald" — the same sentence, the opposite meaning, and the
+  // inverse claim is the more durable one. `event` and `pattern` are exempt because recording
+  // that a refusal happened is itself true.
+  if (!REFUSAL_SENSITIVE_KINDS.has(candidate.kind)) return null
   // Run the refusal check on the user's own message, not on whichever message came first: if the
   // assistant proposed the thing and the user answered "I do not want that", the sentence that
   // matters is the user's. The last user hit wins — a later "yes" overrides an earlier "no", and a
@@ -352,7 +355,7 @@ export function admissionRefusal(
   const offending = offender.find(
     (sentence) => isNonConsentClause(sentence) || isNegatedAfter(sentence, quote) || isNegatedBeforeQuote(sentence, quote),
   )
-  if (offending !== undefined) return `not a decision: "${offending.slice(0, 40)}"`
+  if (offending !== undefined) return `refused: "${offending.slice(0, 40)}"`
   return null
 }
 
@@ -434,6 +437,16 @@ const REALITY_KINDS: ReadonlySet<string> = new Set([
   // An assistant-authored lesson is the failure shape exactly.
   'lesson',
 ])
+
+/**
+ * Kinds whose text is a statement of what the user wants or settled.
+ *
+ * The refusal check applies to these because the inverse of a refusal is a claim of the same
+ * shape and the same durability: "I do not want journald" admitted as "the user prefers journald"
+ * is the same sentence meaning the opposite. A `fact` and a `lesson` are excluded — a question can
+ * state a constraint that belongs in a fact, and refusing it would lose real knowledge.
+ */
+const REFUSAL_SENSITIVE_KINDS: ReadonlySet<string> = new Set(['decision', 'preference'])
 
 /**
  * Drop candidates that describe a hypothetical as though it were real.

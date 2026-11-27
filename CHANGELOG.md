@@ -5,6 +5,22 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.7.1 — 2026-11-27
+
+### Fixed
+
+- **A refusal now blocks `preference` as well as `decision`.** "我不要 journald" was refused as a
+  decision and admitted as a `preference` reading "the user prefers journald" — one sentence, the
+  opposite meaning, and the inverted claim is the more durable of the two. `fact` and `lesson` stay
+  exempt: a question can state a constraint that belongs in one of them, and refusing it would lose
+  real knowledge.
+- **A turn that found nothing is recorded as extracted.** A response of `{"memories":[]}` is a
+  finished turn, not a failure, and leaving it unrecorded made every subsequent turn-stopping call
+  the model again for the rest of that turn. A thrown error still leaves no record, so it is retried
+  rather than lost.
+- **An import that only corrects `basis` is no longer skipped as identical.** The content comparison
+  did not include the column, so a document whose only change was the verdict was judged unchanged
+  and discarded.
 ## 0.7.0 — 2026-11-27
 
 ### Fixed

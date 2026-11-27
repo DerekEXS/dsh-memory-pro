@@ -1749,6 +1749,9 @@ function sameContent(memory: ExportMemory, existing: ExportMemory): boolean {
       lastHitAt: value.lastHitAt,
       lastInjectedAt: value.lastInjectedAt,
       summarizedAt: value.summarizedAt,
+    // Without this a document that only corrects `basis` is judged identical and skipped,
+    // leaving the verdict as it was on the machine that imported it.
+    basis: value.basis,
     })
   return canonical(memory) === canonical(existing)
 }

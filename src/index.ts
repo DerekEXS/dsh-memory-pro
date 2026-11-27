@@ -2270,9 +2270,11 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           writePolicy: config.write,
         })
 
-        // Recorded only after the rows committed. A failed extraction leaves no turn
-        // record, so the next turn-stopping retries instead of losing the turn.
-        if (turnKey !== undefined && candidates.length > 0) {
+  // Recorded after the extraction returned, whether or not it found anything. A response of
+  // `{"memories":[]}` means "nothing worth remembering", and treating it as a failure to retry
+  // would re-call the model on every turn-stopping for the rest of the turn. A thrown error is
+  // different: it leaves no record, so the turn is retried rather than lost.
+        if (turnKey !== undefined) {
           try {
             recordExtractedTurn(db, turnKey, payload.sessionId, nowMs())
             setWatermark(db, payload.sessionId, turnKey, nowMs())

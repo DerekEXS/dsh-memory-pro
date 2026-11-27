@@ -72,7 +72,7 @@ test('the failure: a question never becomes a decision', () => {
     candidate({ kind: 'decision', grounding: '要我现在回滚吗' }),
     messages,
   )
-  assert.match(String(refusal), /not a decision/)
+  assert.match(String(refusal), /refused|not a decision/)
 })
 
 test('a refusal is not consent, even when the quote is a fragment of it', () => {
@@ -83,7 +83,7 @@ test('a refusal is not consent, even when the quote is a fragment of it', () => 
     candidate({ kind: 'decision', grounding: '删除 visibility' }),
     messages,
   )
-  assert.match(String(refusal), /not a decision/)
+  assert.match(String(refusal), /refused|not a decision/)
 })
 
 test('quoting the assistant in order to reject it is not consent', () => {
@@ -92,7 +92,7 @@ test('quoting the assistant in order to reject it is not consent', () => {
     candidate({ kind: 'decision', grounding: '决定删除该列' }),
     messages,
   )
-  assert.match(String(refusal), /not a decision/)
+  assert.match(String(refusal), /refused|not a decision/)
 })
 
 test('a statement of consent survives the veto', () => {
@@ -150,7 +150,7 @@ test('a bare question mark is a question, not consent', () => {
     candidate({ kind: 'decision', grounding: '删除该列' }),
     messages,
   )
-  assert.match(String(refusal), /not a decision/)
+  assert.match(String(refusal), /refused|not a decision/)
   // A statement with no question mark still passes.
   assert.equal(
     admissionRefusal(candidate({ kind: 'decision', grounding: '就按 B 来' }), [userTurn('就按 B 来')]),
@@ -162,7 +162,7 @@ test('a trailing quote does not hide the question mark', () => {
   const messages = [userTurn('你说「删除该列」？')]
   assert.match(
     String(admissionRefusal(candidate({ kind: 'decision', grounding: '删除该列' }), messages)),
-    /not a decision/,
+    /refused|not a decision/,
   )
 })
 
@@ -331,7 +331,7 @@ test('V3 a withdrawal in the user turn is still refused', () => {
     importance: 0.8, confidence: 0.8, tags: [], keep: true,
     grounding: '用 journald', register: 'real' as const,
   }
-  assert.match(String(admissionRefusal(candidate, messages)), /not a decision|negat/)
+  assert.match(String(admissionRefusal(candidate, messages)), /refused|negat/)
 })
 
 test('V4 a candidate whose quote is in neither message has no speaker', () => {
@@ -424,7 +424,7 @@ test('V8 two user hits: the last one decides', () => {
   ]
   assert.match(
     String(admissionRefusal(decision, noAfterYes)),
-    /not a decision/,
+    /refused|not a decision/,
     'a later no withdraws an earlier yes',
   )
 })
@@ -440,7 +440,7 @@ test('V9 a refusal word before the quote in the same clause is caught', () => {
     }
     assert.match(
       String(admissionRefusal(candidate, [{ role: 'user', text }])),
-      /not a decision/,
+      /refused|not a decision/,
       `should refuse: ${text}`,
     )
   }
@@ -470,7 +470,7 @@ test('V10 an assent that mentions how to deploy is not a question', () => {
   )
   assert.match(
     String(admissionRefusal(candidate, [{ role: 'user', text: '怎么用 journald？' }])),
-    /not a decision/,
+    /refused|not a decision/,
     'but a clause that opens with it is a question',
   )
 })
