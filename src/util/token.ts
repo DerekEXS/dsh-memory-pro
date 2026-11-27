@@ -1,5 +1,5 @@
 /**
- * CJK-aware tokenization for the `unicode61` FTS5 index (design §19.1-4).
+ * CJK-aware tokenization for the `unicode61` FTS5 index.
  *
  * SQLite's `unicode61` tokenizer treats a whole run of Han characters as one
  * token, so a query for a word inside a Chinese sentence finds nothing. Indexing

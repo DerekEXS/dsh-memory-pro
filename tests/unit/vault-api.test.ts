@@ -1,5 +1,5 @@
 ﻿/**
- * Vault API tests (T15): schema v6, the entry store, placeholder resolution,
+ * Vault API tests: schema v6, the entry store, placeholder resolution,
  * automatic capture, HTTP-only `vault_use`, reveal approval, export/import and
  * the eight vault tools.
  *
@@ -85,7 +85,7 @@ function tableColumns(db: DatabaseSync, table: string): string[] {
   )
 }
 
-/** AAD of one vault entry, as specified by the T14 handoff. */
+/** AAD of one vault entry, as specified by the handoff. */
 function aadOf(id: string): Buffer {
   return Buffer.from(`${AAD_PREFIX}${id}:v1`, 'utf8')
 }
@@ -1912,7 +1912,7 @@ test('vault_reveal goes through the approval service on every call', async () =>
     assert.equal(requests[0].toolName, 'vault_reveal')
     assert.equal(requests[0].callId, 'call-7')
 
-    // R17d: the tool execution signal is forwarded to the approval request.
+    // the tool execution signal is forwarded to the approval request.
     const controller = new AbortController()
     await vaultTool(harness, 'vault_reveal').execute(
       { id: 'entry-1' },
@@ -2064,7 +2064,7 @@ test('vault_delete refuses without approval and keeps the entry (R17a)', async (
       )) as { ok: boolean; error: string },
       { ok: false, error: 'approval-denied' },
     )
-    // R17d: an aborted call withdraws the prompt and reports cancelled.
+    // an aborted call withdraws the prompt and reports cancelled.
     const aborted = new AbortController()
     aborted.abort()
     assert.deepEqual(

@@ -210,7 +210,7 @@ test('saveMemory maintains search_text and the FTS index', () => {
     })
     const row = getMemory(db, id)
     assert.ok(row)
-    // Task 2 tokenizes search_text: Latin runs are lowercased and the trailing
+    //  tokenizes search_text: Latin runs are lowercased and the trailing
     // period is dropped as punctuation.
     assert.equal(
       row.searchText,

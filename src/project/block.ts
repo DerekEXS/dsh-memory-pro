@@ -1,5 +1,5 @@
 /**
- * The injected `<project-context>` block (design §10, T13).
+ * The injected `<project-context>` block.
  *
  * The project knowledge index is only useful if the agent can find it at the
  * moment it starts working in a repository. The block therefore carries three

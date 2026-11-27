@@ -1,5 +1,5 @@
 ﻿/**
- * The three-tier memory state machine (design §7).
+ * The three-tier memory state machine.
  *
  * Every memory sits in one of three tiers:
  *
@@ -8,13 +8,13 @@
  * - **L3** is the cold pool consulted only when L2 has no relevant result.
  *
  * Transitions are evaluated in batch by the dream task instead of on every
- * request (design §7.3), so this module is pure state arithmetic over the rows
+ * request, so this module is pure state arithmetic over the rows
  * of one database: {@link evaluateTiers} reads and decides, and
  * {@link applyTierChanges} writes the decision plus one audit row per change.
  * Neither function opens a transaction — the caller (the mechanical dream run)
  * owns the transaction so a batch commits or rolls back as a unit.
  *
- * "Last activity" is `last_hit_at ?? updated_at` (design §7.1). Hits are the
+ * "Last activity" is `last_hit_at ?? updated_at`. Hits are the
  * only evidence that matters: a memory that was never hit ages from its last
  * content update, which keeps a freshly written memory in its tier until the
  * configured idle window has passed. Background maintenance never counts as a
@@ -41,7 +41,7 @@ import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { recordAudit } from './store/audit.ts'
 import { nowMs } from './util/time.ts'
 
-/** Tier transition thresholds, all resolved from `config.tiers` (design §7.2). */
+/** Tier transition thresholds, all resolved from `config.tiers`. */
 export interface TierConfig {
   /** Days without a hit after which an L1 memory drops to L2. */
   l1IdleDays: number
@@ -117,7 +117,7 @@ function windowStart(now: number, days: number): number {
 }
 
 /**
- * Summarize the last activity of a memory (design §7.1).
+ * Summarize the last activity of a memory.
  *
  * @param lastHitAt Raw `last_hit_at` column value.
  * @param updatedAt Raw `updated_at` column value.
@@ -134,10 +134,10 @@ function lastActivityOf(lastHitAt: SQLOutputValue, updatedAt: SQLOutputValue): n
  *
  * `pool` and `tier` are two columns describing one thing — where a memory lives —
  * and every previous writer changed only one of them. That produced two exclusive
- * dead states, observed in stored data: `pool='cold', tier=2` (from revive
- * writing only the tier) and `pool='active', tier=3` (22 rows, from the cold pass
- * writing only the pool). Both search predicates require the pair in agreement, so
- * those rows were unreachable through any tool.
+ * dead states: `pool='cold', tier=2` (revive writing only the tier) and
+ * `pool='active', tier=3` (the cold pass writing only the pool). Both search
+ * predicates require the pair in agreement, so those rows were unreachable
+ * through any tool.
  *
  * Returning the fragment rather than performing the write keeps each caller's
  * guards (`status`, `pinned`) intact while forcing the pair to move as one.
@@ -287,7 +287,7 @@ export function evaluateTiers(db: DatabaseSync, now: number, cfg: TierConfig): T
  * batch). Each statement re-checks `status`/`pinned` so a memory pinned or
  * archived between evaluation and application is skipped rather than moved
  * against the user's decision; a skipped change writes no audit row. Forgetting
- * archives the row, which is reversible per design §7.3.
+ * archives the row, which is reversible.
  *
  * @param db Open database.
  * @param changes Transitions to apply, normally from {@link evaluateTiers}.
@@ -338,7 +338,7 @@ export function applyTierChanges(db: DatabaseSync, changes: readonly TierChange[
  * Promote the L3 memories a search just revived back to L2.
  *
  * The retrieval pipeline records the hit and reports the cold-pool ids it
- * answered with (design §7.1/R10); revival is immediate rather than waiting for
+ * answered with. Revival is immediate rather than waiting for
  * the next dream run. `tier = 2` is written only for an active, unpinned L3 row,
  * which makes the call idempotent and safe when a row moved meanwhile.
  *

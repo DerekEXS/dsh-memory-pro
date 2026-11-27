@@ -1,5 +1,5 @@
 /**
- * Import/export tests (Task 18): the JSON document, its optional passphrase
+ * Import/export tests: the JSON document, its optional passphrase
  * envelope, the merge/replace strategies, vault metadata and the two tools.
  *
  * Every test runs against a real temporary SQLite database and real
@@ -1414,7 +1414,7 @@ test('exported vault metadata stays listable and never includes the secret', asy
 })
 
 // ---------------------------------------------------------------------------
-// Fix round 2 (R18f): export bounds, legacy documents, realpath confinement
+// export bounds, legacy documents, realpath confinement
 // ---------------------------------------------------------------------------
 
 test('export clamps vault metadata to the import bounds so its own document imports', async () => {
@@ -1578,7 +1578,7 @@ test('importJson enforces its byte cap before parsing', async () => {
 })
 
 // ---------------------------------------------------------------------------
-// Fix round 1 (R18a-R18e)
+//  (-)
 // ---------------------------------------------------------------------------
 
 test('summarized_at survives a round trip and a second merge is a no-op', async () => {

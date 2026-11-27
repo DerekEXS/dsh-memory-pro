@@ -441,7 +441,7 @@ test('replaceSecrets leaves text without hits untouched', async () => {
   assert.equal(called, 0)
 })
 
-test('the entropy rule ignores vault placeholders and canonical UUIDs (R16e)', () => {
+test('the entropy rule ignores vault placeholders and canonical UUIDs', () => {
   const uuid = '0190a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b'
   const text = [
     `captured as {{vault:${ENTROPY_SECRET}}}`,

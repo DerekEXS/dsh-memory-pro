@@ -1,6 +1,5 @@
 /**
- * Key protectors: the pluggable device boundary of the vault (design §11.2,
- * §19.1-1).
+ * Key protectors: the pluggable device boundary of the vault.
  *
  * A key protector wraps the random recovery key `R` (and unwraps it later) so
  * the vault key file never contains `R` in the clear. Implementations exist for
@@ -374,8 +373,7 @@ async function runDpapi(
  * stdin and returns base64 on stdout; the raw key never appears in argv or in an
  * error message. Off Windows, or when neither host can load the DPAPI type, both
  * methods reject with `VaultProtectorError('unavailable')` so `createVault` can
- * fall back to the passphrase protector and expose that degradation (design
- * §19.1-1).
+ * fall back to the passphrase protector and expose that degradation.
  *
  * @param options Platform and runner overrides, used by the unit tests.
  * @returns A DPAPI-backed key protector.

@@ -1,10 +1,10 @@
 /**
- * Vault entry persistence (design §11.2/§11.3, T15).
+ * Vault entry persistence.
  *
  * The database stores one AES-256-GCM ciphertext per entry — ciphertext, nonce
  * and tag — together with its user-visible name and the metadata the tools and
  * the UI need. The plaintext secret never enters this table and none of the
- * functions here logs or returns it: §11.3 deliberately keeps the store ignorant
+ * functions here logs or returns it: the store deliberately stays ignorant
  * of decryption.
  *
  * `meta` and `allowlist` are JSON columns. Reads are tolerant: a corrupt or
@@ -347,9 +347,9 @@ function normalizeAllowlist(hosts: readonly string[]): string[] {
 }
 
 /**
- * Set the host allowlist of one entry as the **user** (T16 UI API).
+ * Set the host allowlist of one entry as the **user** (UI API).
  *
- * Nothing a model can call reaches this function (R17b): a model-created entry
+ * Nothing a model can call reaches this function: a model-created entry
  * always starts with `[]`, which refuses every host until the user adds one via
  * the settings UI. Hosts are canonicalized exactly like `vault_use` compares
  * them (trimmed, lowercased, deduplicated, no blanks).

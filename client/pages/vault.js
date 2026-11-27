@@ -163,7 +163,7 @@ function VaultPage(props) {
   const [allowlistEditId, setAllowlistEditId] = React.useState(null)
   const [allowlistDraft, setAllowlistDraft] = React.useState('')
   const [toast, setToast] = React.useState(null)
-  // Minimal backup controls (Task 18): one passphrase field shared by export
+  // Minimal backup controls: one passphrase field shared by export
   // and import, a vault-secrets opt-in and an import strategy.
   const [backupPassphrase, setBackupPassphrase] = React.useState('')
   const [backupIncludeVault, setBackupIncludeVault] = React.useState(false)

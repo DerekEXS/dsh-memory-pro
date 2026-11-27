@@ -1,5 +1,5 @@
 /**
- * Maximal Marginal Relevance reranking (design §9/§19.1-3).
+ * Maximal Marginal Relevance reranking.
  *
  * Decayed scores rank candidates one by one; MMR then picks a *set* that is
  * both relevant and non-redundant. It runs greedily: every step selects the

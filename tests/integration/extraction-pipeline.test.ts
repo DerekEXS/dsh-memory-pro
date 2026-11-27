@@ -1417,7 +1417,7 @@ test('an unavailable embedder degrades to creation without a vector', async () =
 })
 
 // ── v0.5.1 acceptance ──────────────────────────────────────────────────────────────────
-// These are the rows from the design's §7 that the mechanism above makes true. Each names the
+// These are the rows from the design's that the mechanism above makes true. Each names the
 // code whose removal must turn it red.
 
 test('A1 failure: a question never becomes a memory', async () => {
@@ -1837,7 +1837,7 @@ test('R1 stopping the same turn twice extracts it once', async () => {
 })
 
 test('R2 the turn key distinguishes messages and the tables round-trip', () => {
-  // The integration path is covered by R1. This pins the storage contract directly: a key is a
+  // The integration path is covered by. This pins the storage contract directly: a key is a
   // message id, the watermark advances only when told to, and both survive a reopen.
   const dataDir = makeDataDir()
   const db = openDb(dataDir)

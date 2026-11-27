@@ -1,5 +1,5 @@
 /**
- * Remote service (Task 16): the `memory` wire namespace that the settings page
+ * Remote service: the `memory` wire namespace that the settings page
  * and the memory browser call.
  *
  * The tests use a real Cordis root context (a `TypertRemoteService` registers
@@ -929,7 +929,7 @@ test('client halves parse, locale copy is complete and the manifest exports the 
     assert.ok(settingsSource.includes(marker), `settings.js renders ${marker}`)
   }
 
-  // T17 surfaces: the role board reads the role columns and drives pin/unpin,
+  //  surfaces: the role board reads the role columns and drives pin/unpin,
   // the vault page never reads a secret/ciphertext field from a response and
   // masks its input, and the dream page uses the health/history/run methods.
   const rolesSource = readFileSync(join(root, 'client', 'pages', 'roles.js'), 'utf8')
@@ -1623,7 +1623,7 @@ test('shared table rows activate from the keyboard with Enter and Space', async 
 })
 
 // ---------------------------------------------------------------------------
-// Task 17: tier board, vault session, dream control and health
+// tier board, vault session, dream control and health
 // ---------------------------------------------------------------------------
 
 /** Save one memory and return its id. */
@@ -2678,7 +2678,7 @@ test('dreamHistory projects the merge-candidate report and defaults old runs to 
         warningsTruncated: 0,
       },
     }
-    // A run written by this build carries the count; a run stored before Task 7
+    // A run written by this build carries the count; a run stored before
     // has no such field and must still project.
     fixture.db
       .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger, stats) VALUES (?, ?, ?, ?)')

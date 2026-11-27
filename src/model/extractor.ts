@@ -1,6 +1,6 @@
 /**
  * LLM extraction of memory candidates from one conversation fragment
- * (design §8.1, M3).
+ *
  *
  * The module owns exactly one job: turn a JSON response from a model into a
  * validated, bounded list of {@link Candidate}s. Transport, routing, prompting
@@ -23,7 +23,7 @@
 import { estimateTokens } from '../util/token.ts'
 import { buildExtractionSystemPrompt } from './prompts.ts'
 
-/** The six memory kinds extraction may produce (design §6). */
+/** The six memory kinds extraction may produce. */
 export const EXTRACTED_MEMORY_KINDS = [
   'fact',
   'preference',

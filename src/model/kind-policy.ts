@@ -11,8 +11,8 @@
  *   change itself is the information.
  *
  * MERGE rewrites the target's text in place, so applying it to the first class silently
- * rewrites history. That is exactly how the failure propagated: a incorrect `decision` was
- * merged into, and its rewritten text kept the old row's authority (`cross-audit` F1).
+ * rewrites history. That is exactly the failure MERGE reintroduces: an invented `decision`
+ * was merged into, and its rewritten text kept the old row's authority.
  *
  * SUPERSEDE is different: it appends a new row and marks the old one as replaced, keeping the
  * whole chain readable. That is legitimate for both classes — a reversal is a new event.

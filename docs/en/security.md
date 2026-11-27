@@ -207,18 +207,16 @@ reports the referenced ids without touching the vault.
 - Provider URLs, key references and keys are never written to `memory.db`, the UI or the model
   context.
 
-## 10. OCR review gate
+## 10. Code review
 
-Every feature branch and milestone is reviewed before merge with the code review
-workflow:
+Every feature branch and milestone is reviewed by a human before merge:
 
-1. `diff preview` selects the reviewable changed files and their rules.
-2. `review rules` resolves the applicable rules per file.
-3. The reviewer model reviews each selected file, writes findings, and fixes are applied and recorded
-   with the branch.
-4. A release repeats the review over the release range.
+1. The review covers the changed files against their purpose: correctness, security (vault,
+   redaction, approvals, SQL, path handling), test honesty and documentation accuracy.
+2. Findings are fixed, or rejected with a recorded reason.
+3. A release repeats the review over the release range.
 
-A branch that has not passed the gate is not merged and a release is not cut.
+A branch that has not passed the review is not merged and a release is not cut.
 
 ## 11. Residual risks
 

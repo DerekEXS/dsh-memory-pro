@@ -1,8 +1,8 @@
 /**
- * Project file scanner (design §6, §10, T13).
+ * Project file scanner.
  *
  * The project knowledge index is a list of pointers, not a copy of the
- * repository (design §8.2): every file that passes the allowlist becomes one
+ * repository: every file that passes the allowlist becomes one
  * `project_index` memory whose `l0` is `path — title` and whose `provenance`
  * carries the content hash. Reading the file itself is always delegated to the
  * agent's own `read`/`glob` tools, so this module only has to answer three

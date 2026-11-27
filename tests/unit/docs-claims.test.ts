@@ -1,5 +1,5 @@
 /**
- * Documentation/implementation consistency tests (R18d).
+ * Documentation/implementation consistency tests.
  *
  * These read the shipped user documentation and assert the claims that earlier
  * rounds got wrong: no keychain/secret-tool protector that does not exist, no
@@ -99,7 +99,7 @@ test('user docs describe the backup controls that the Vault page actually has', 
   assert.match(changelog, /Vault (tab|page)/)
 })
 
-test('the Vault backup import refuses an oversized file before reading it (R18f)', () => {
+test('the Vault backup import refuses an oversized file before reading it', () => {
   const page = read('client/pages/vault.js')
   assert.match(page, /MAX_BACKUP_FILE_BYTES = 50 \* 1024 \* 1024/, 'the 50 MiB guard exists')
   assert.match(page, /file\.size > MAX_BACKUP_FILE_BYTES/, 'the chosen file is checked before file.text()')
@@ -131,14 +131,14 @@ test('user docs document the optional cold mirror and the dependency-free instal
   }
 })
 
-test('the changelog does not deny the shipped optional cold mirror (M8)', () => {
+test('the changelog does not deny the shipped optional cold mirror', () => {
   const changelog = read('CHANGELOG.md')
   assert.doesNotMatch(
     changelog,
-    /cold-pool vector index \(M8\) is not part of this release/i,
+    /cold-pool vector index is not part of this release/i,
     'the cold mirror is wired and documented, just disabled by default',
   )
-  assert.match(changelog, /M8[^\n]*wired|wired[^\n]*M8/i)
+  assert.match(changelog, /cold-pool vector index[^\n]*wired|wired[^\n]*cold-pool vector index/i)
   assert.match(changelog, /disabled by default/i)
   assert.match(changelog, /@lancedb\/lancedb/)
 })
@@ -149,7 +149,7 @@ test('the configuration docs describe the real l3FallbackThreshold and batchSize
     const threshold = text.split('\n').find((line) => line.includes('`l3FallbackThreshold`'))
     assert.ok(threshold, `${file} documents l3FallbackThreshold`)
     assert.match(threshold, /L2/, `${file} says l3FallbackThreshold cuts L2`)
-    assert.match(threshold, /R8\/R10|绝对信号门|absolute/i, `${file} says L3 uses an absolute gate`)
+    assert.match(threshold, /absolute signal|绝对信号门|绝对信号/i, `${file} says L3 uses an absolute gate`)
     assert.doesNotMatch(
       threshold,
       /低于该值时视为"没有相关结果"并回退 L3。\s*\|$/,
@@ -209,7 +209,7 @@ test('CI installs without the optional native stack', () => {
 test('package metadata excludes internal design docs from the published tarball', () => {
   const manifest = JSON.parse(read('package.json')) as { files?: string[] }
   const files = manifest.files ?? []
-  assert.equal(files.includes('docs'), false, '"docs" would publish docs/scratch')
+  assert.equal(files.includes('docs'), false, '"docs" would publish the whole docs tree')
   assert.ok(files.includes('docs/en'))
   assert.ok(files.includes('docs/zh'))
 })

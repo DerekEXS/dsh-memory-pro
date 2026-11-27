@@ -1,5 +1,5 @@
 /**
- * Brute-force vector index over the `memories.vector` BLOB column (design §8/§9).
+ * Brute-force vector index over the `memories.vector` BLOB column.
  *
  * Vectors are stored as little-endian float32 and the model that produced them
  * is recorded in `memories.embedding_signature`. Storing the signature next to

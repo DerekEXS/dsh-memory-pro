@@ -53,7 +53,7 @@ Web 设置页可以把**白名单子集**持久化为数据库覆盖值。它们
 | `promoteWindowDays` | `30` | 统计命中的窗口。 |
 | `l3ReviveWindowDays` | `30` | L3 命中被视作有效复活信号的时间窗口。 |
 | `forgetAfterDays` | `90` | 冷记忆多少天后归档/遗忘。 |
-| `l3FallbackThreshold` | `0.35` | L2 相关性门槛：归一化（decay 前）融合分达到该值才算 L2 有相关结果；没有任何 L2 结果达到时才回退 L3。它**不**用于 L3 判定——冷池使用绝对信号门（R8/R10：`retrieval.minVectorSimilarity` 的余弦下限 + 关键词证据），因为归一化分会永远让最好的 L3 候选看起来"相关"。 |
+| `l3FallbackThreshold` | `0.35` | L2 相关性门槛：归一化（decay 前）融合分达到该值才算 L2 有相关结果；没有任何 L2 结果达到时才回退 L3。它**不**用于 L3 判定——冷池使用绝对信号门（`retrieval.minVectorSimilarity` 的余弦下限 + 关键词证据），因为归一化分会永远让最好的 L3 候选看起来"相关"。 |
 | `hitDedupWindowMinutes` | `30` | 同一记忆同类型命中在该窗口内只计一次。 |
 
 这些值保留为迁移版本的旧数字分层视图；检索角色由「pin 期限与角色生命周期」一节描述的行为驱动

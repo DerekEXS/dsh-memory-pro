@@ -3,9 +3,9 @@
  *
  * Two needs make this necessary rather than convenient:
  *
- * 1. The extractor can be wrong about `kind`. A session produced many `decision` rows,
- *    most of them the assistant's own technical choices; once the extraction rule
- *    narrows, the existing rows still need correcting, and `delete` + re-save would
+ * 1. The extractor can be wrong about `kind`: it will write a `decision` from a technical
+ *    choice or a question. Once the extraction rule narrows, the existing rows still need
+ *    correcting, and `delete` + re-save would
  *    break `memory_links` and lose `created_at` and hit history.
  * 2. `scope`/`visibility` decide who can see a memory. When one is wrong the only
  *    other route was deleting it.

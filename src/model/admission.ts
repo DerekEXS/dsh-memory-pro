@@ -39,7 +39,7 @@ const SENTENCE_FINAL: readonly string[] = ['。', '！', '？', '!', '?', '；',
  *
  * A closed set means this is a filter, not a consent detector. Anything outside it passes:
  * rhetorical questions, indirect speech acts, negation mid-clause, languages not listed.
- * That limit is stated in the design (§6) rather than papered over.
+ * That limit is stated in the design () rather than papered over.
  */
 export const QUESTION_MARKERS: readonly string[] = [
   '吗', '呢', '要不要', '是不是', '能不能', '好不好', '可不可以', '是否',
@@ -364,7 +364,7 @@ export function admissionRefusal(
  *
  * The collector filters these by `source.kind` now, which is the real fix. This list is the second
  * line: if a host ever delivers scaffolding without a producer tag, a quote from it still cannot
- * become a memory. Before the fix, these phrases accounted for junk
+ * become a memory. Observed in a store before the fix, these phrases accounted for 14 junk
  * memories and one active `decision` written from a skill description.
  *
  * Only templates that are unambiguously machine-generated belong here. A phrase that a person could

@@ -271,7 +271,7 @@ test('search degrades when reranking fails but still returns the fused results',
   }
 })
 
-test('R8: a weak absolute signal triggers an L3 search and revives its hits', async () => {
+test('a weak absolute signal triggers an L3 search and revives its hits', async () => {
   const db = openDb(makeTempDir())
   try {
     const index = createBruteForceIndex({ signature: SIGNATURE })
@@ -304,7 +304,7 @@ test('R8: a weak absolute signal triggers an L3 search and revives its hits', as
   }
 })
 
-test('R8: a vector cosine above minVectorSimilarity keeps the L2 answer', async () => {
+test('a vector cosine above minVectorSimilarity keeps the L2 answer', async () => {
   const db = openDb(makeTempDir())
   try {
     const index = createBruteForceIndex({ signature: SIGNATURE })
@@ -510,7 +510,7 @@ test('L2: the relevance threshold is applied before decay', async () => {
   }
 })
 
-test('kind is filtered in the candidate pools, so the R8 signal can reach L3', async () => {
+test('kind is filtered in the candidate pools, so the absolute signal can reach L3', async () => {
   const db = openDb(makeTempDir())
   try {
     const index = createBruteForceIndex({ signature: SIGNATURE })

@@ -336,9 +336,9 @@ npm pack --dry-run              # 查看发布文件清单
   stripping（测试套件是 `.ts`），且该版本的 `node:sqlite` 仍需 `--experimental-sqlite`。因此 CI
   中 22.5 job 设为 `continue-on-error: true` 作为最低版本探针，门禁是 Node 24。声明的最低运行时
   仍为 `>= 22.5` 且需启用 `node:sqlite`。
-- **OCR 审查门禁（强制）**：每个功能分支/里程碑合并前必须走 code review 流程：
-  `diff preview` 选择改动文件，`review rules` 取出适用规则，由宿主模型逐文件审查，修复记录随分支保存；
-  发版前对发布范围再完整审查一次。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- **代码审查（强制）**：每个功能分支/里程碑合并前必须由人工审查，覆盖正确性、安全（保险库、脱敏、
+  审批、SQL、路径处理）、测试诚实性与文档准确性；发现的问题要么修复，要么记录理由随分支保存。
+  发版前对本次发布范围再完整审查一次。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 0.1.0 功能集见 [CHANGELOG.md](CHANGELOG.md)，完整安装与排错见
 [docs/zh/installation.md](docs/zh/installation.md)。

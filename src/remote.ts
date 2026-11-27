@@ -1,5 +1,5 @@
 /**
- * Host Remote surface of the memory plugin (Task 16, design §13).
+ * Host Remote surface of the memory plugin.
  *
  * The class is the single business entry point behind the wire namespace
  * `memory`: the Web settings page and the memory browser call these methods
@@ -18,7 +18,7 @@
  *
  * The plugin config row stays authoritative for every read-only field. The
  * mutable subset a settings page may change is persisted as JSON under the
- * `meta.settings_overrides` key; Task 16 reports those saved values back from
+ * `meta.settings_overrides` key; reports those saved values back from
  * `getSettings` and applies them to the running plugin only after a reload.
  */
 import type { DatabaseSync } from 'node:sqlite'
@@ -146,7 +146,7 @@ export interface VaultSealedBlob {
 
 /**
  * The vault session shared by the Remote, the tools and automatic capture
- * (Task 17).
+ *
  *
  * The plugin passes the one runtime it already uses for `vault_*`, so unlocking
  * from the settings page makes automatic capture and the tools work, and
@@ -172,7 +172,7 @@ export interface VaultSession {
   fingerprint?(secret: string): string | null
 }
 
-/** Scheduler control the Remote exposes to the UI (Task 17). */
+/** Scheduler control the Remote exposes to the UI. */
 export interface DreamSchedulerLike {
   /** Run one manual dream; `null` means "refused or failed". */
   runNow(): Promise<DreamStats | null>
@@ -260,7 +260,7 @@ export interface DreamRunStatsView {
   warnings: string[]
   semantic?: {
     merges: number
-    /** Near-duplicate pairs a lower merge threshold would have merged (Task 7). */
+    /** Near-duplicate pairs a lower merge threshold would have merged. */
     mergeCandidates: number
     superseded: number
     summarized: number
@@ -336,7 +336,7 @@ export interface MemoryHealthView {
   alerts: MemoryHealthAlert[]
   recentHits: MemoryHealthHit[]
   /**
-   * State of the optional L3 cold vector mirror (Task 19/M8). `unavailable` is
+   * State of the optional L3 cold vector mirror. `unavailable` is
    * the normal state of a disabled/absent mirror, not a failure that blocks
    * retrieval; the L3 pool then uses the SQLite brute-force scan.
    */
@@ -357,7 +357,7 @@ export interface RemoteDeps {
   /** Append one audit entry; defaults to {@link recordAudit} on `db`. */
   audit?(entry: AuditEntry): void
   /**
-   * Shared vault session (Task 17). Omitted only by a test double that wants
+   * Shared vault session. Omitted only by a test double that wants
    * the read-only settings projection; every mutating vault method then
    * reports `vault-protector-failed`.
    */
@@ -369,12 +369,12 @@ export interface RemoteDeps {
    * fallback for tests and UI-only hosts.
    */
   vaultRuntime?: VaultRuntime
-  /** Dream scheduler control (Task 17); omitted means manual runs are unavailable. */
+  /** Dream scheduler control; omitted means manual runs are unavailable. */
   scheduler?: DreamSchedulerLike
   /** Test-only scrypt cost override for encrypted backup export/import. */
   scrypt?: Pick<ScryptParams, 'N' | 'r' | 'p'>
   /**
-   * Optional L3 cold vector mirror (Task 19/M8). Omitted when the mirror is
+   * Optional L3 cold vector mirror. Omitted when the mirror is
    * disabled or unavailable; `health` then reports `kind: 'unavailable'`.
    */
   coldIndex?: ColdVectorIndex
@@ -923,7 +923,7 @@ function requiredPassphrase(value: unknown): string {
 /**
  * Canonicalize a user-authorized vault host allowlist.
  *
- * R17b: only the user reaches this path (`vaultSetAllowlist` is a Remote
+ * Only the user reaches this path (`vaultSetAllowlist` is a Remote
  * method, never a model tool). Each entry is parsed as an HTTPS authority so
  * `Example.COM:443`, `example.com/path` and `example.com` collapse to the same
  * lowercase `host` (with an explicit port preserved), blanks are dropped and
@@ -1223,7 +1223,7 @@ export interface EffectiveSettings {
 /**
  * Layer the persisted settings overrides onto the Loader configuration.
  *
- * The settings page stores one dotted path per accepted field (Task 16) while
+ * The settings page stores one dotted path per accepted field while
  * the Loader config is a nested object, so the merge walks each path, validates
  * the stored value through the same parser `setSettings` used, writes it into a
  * cloned config and then re-validates the complete object through the shared
@@ -2602,7 +2602,7 @@ export class MemoryRemote extends TypertRemoteService {
   }
 
   /**
-   * Replace the host allowlist of one entry as the user (R17b).
+   * Replace the host allowlist of one entry as the user.
    *
    * This is a user-authorized Remote action, never a model tool: a
    * model-created entry starts with `[]`, which refuses every host until the
@@ -2696,7 +2696,7 @@ export class MemoryRemote extends TypertRemoteService {
   }
 
   /**
-   * Export the store as one downloadable backup document (Task 18).
+   * Export the store as one downloadable backup document.
    *
    * The document carries memory text, which is the point of a backup, so the
    * page must treat the returned text as user data: it is shown to the user for
@@ -2761,7 +2761,7 @@ export class MemoryRemote extends TypertRemoteService {
   }
 
   /**
-   * Restore a backup produced by {@link exportBackup} (Task 18).
+   * Restore a backup produced by {@link exportBackup}.
    *
    * The document is validated before anything is written. `merge` upserts by id
    * and leaves unrelated local rows alone; `replace` clears memories, links and

@@ -2954,7 +2954,7 @@ window.__ModuleLoader__.load({
           const [allowlistEditId, setAllowlistEditId] = React.useState(null)
           const [allowlistDraft, setAllowlistDraft] = React.useState('')
           const [toast, setToast] = React.useState(null)
-          // Minimal backup controls (Task 18): one passphrase field shared by export
+          // Minimal backup controls: one passphrase field shared by export
           // and import, a vault-secrets opt-in and an import strategy.
           const [backupPassphrase, setBackupPassphrase] = React.useState('')
           const [backupIncludeVault, setBackupIncludeVault] = React.useState(false)
@@ -3644,7 +3644,7 @@ window.__ModuleLoader__.load({
                 stats.semantic.superseded,
               )}/${formatCount(stats.semantic.summarized)}`,
             )
-            // Task 7's report: pairs a lower threshold would have merged. It is counted
+            // The near-duplicate report: pairs a lower threshold would have merged. It is counted
             // even when nothing is merged, so it belongs next to the merge counts.
             parts.push(`${t('dreamStatMergeCandidates')}: ${formatCount(stats.semantic.mergeCandidates)}`)
             // The stored route is optional history: a run from before it existed simply

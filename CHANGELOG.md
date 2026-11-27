@@ -48,8 +48,7 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 - **A turn is extracted once.** Turn-stopping fires repeatedly within a single turn, and each time the
   assistant tail has grown, so the same user message was read again under a longer message set.
-  Repeated extraction under a growing message set could turn one user sentence into several
-  rows. The store now records the turn (schema v17) and skips it.
+  Repeated extraction under a growing message set could turn one user sentence into several rows. The store now records the turn (schema v17) and skips it.
 - The watermark advances only after a turn's rows commit, so a failed extraction is retried rather
   than lost. A turn whose extraction returned nothing at all is not recorded either: an empty
   response from the model is a failure, not a finished turn with nothing to remember.
@@ -100,41 +99,39 @@ The project follows [Semantic Versioning](https://semver.org/) and
   from its project's active rows, and the early-exit branch only prevented *creating* one below two
   rows — an existing digest fell through and was rebuilt from a near-empty source. That left an
   empty row in the injection path: a block every turn pays for and nobody can act on. It is now
-  archived, so the state stays honest and `memory_restore` can bring it back.
+  archived, so the state stays honest and a restore can bring it back.
 ## 0.5.3 — 2026-11-26
 
 ### Fixed
 
 - **The extractor was reading the host's own scaffolding as if the user had typed it.** The collector
-  filtered incoming messages by `role` alone, excluding only this plugin's injected blocks. On this
-  host every producer tags itself in `source.kind`, and they all arrive as `role: 'user'`: timestamps,
-  the skill catalogue, runtime context, subagent notices, compaction checkpoints, model selection.
-  Host scaffolding can arrive with the user role, so filtering by role alone is insufficient.
+  filtered incoming messages by `role` alone, excluding only this plugin's injected blocks. Every
+  producer on this host tags itself in `source.kind` while still arriving as `role: 'user'`:
+  timestamps, the skill catalogue, runtime context, subagent notices, compaction checkpoints, model
+  selection. Filtering by role therefore handed the extractor the host's text, and because that text
+  arrived as the user's own turn, it passed the verbatim-quote check added in 0.5.1 — the input
+  narrowing worked, it simply trusted a field that does not distinguish the two.
 
-
-  The consequence was visible in the store: 14 `fact`/`preference`/`event` rows recording the current
-  time, plus four `preference` rows and one active `decision` whose text was a skill description
-  rewritten as "the user requires". Because the scaffolding arrived as the user's own turn, it passed
-  the quote check that v0.5.1 added — the input narrowing was working, it was just trusting a field
-  that does not distinguish the two.
+  The store showed the result: memories recording the current time, and a `decision` whose text was
+  a skill description rewritten as "the user requires".
 
   The collector now accepts a user turn only when its producer tag is `user`, and an assistant turn
   only when it is `model`. A message carrying no tag is still accepted, so test doubles and older
-  hosts keep working.
+  hosts keep working, and a malformed `source` degrades to "no tag" for that message instead of
+  emptying the whole turn.
 
-- **A second line behind that filter.** A quote opening with a known host template
-  (`Time sampled while preparing turn…`, `Browser time zone for this request…`,
-  `Elapsed since the preceding…`) is refused at admission even if it reaches it. Only unambiguous
-  machine-generated phrasing is listed: rejecting a real memory is worse than keeping noise.
+- **A second line behind that filter.** A quote beginning with a known host template is refused at
+  admission even if it reaches it. Only unambiguous machine-generated phrasing is listed — rejecting
+  a real memory is worse than keeping noise — and the match is anchored at the start of the quote,
+  because a person can legitimately write a sentence that mentions one of those phrases.
 ## 0.5.2 — 2026-11-25
 
 ### Changed
 
 - **A decision or an event is append-only.** MERGE rewrites the target's text in place, which for a
-  kind that records what happened silently rewrites history — and that is exactly how the failure
-  propagated: a incorrect `decision` was merged into and its rewritten text kept the old row's
-  authority. Two rows saying similar things is recoverable; one row whose text no longer matches the
-  record is not. SUPERSEDE stays allowed: it appends the replacement and marks the old row, so a
+  kind that records what happened silently rewrites history: a merged row's text no longer matches
+  the record while keeping the old row's authority. Two rows saying similar things is recoverable;
+  one row whose text no longer matches the record is not. SUPERSEDE stays allowed: it appends the replacement and marks the old row, so a
   reversal is recorded rather than overwritten.
 - The supersede path now creates the replacement before retiring the old row. The batch is one
   transaction, so the old order was not a data-loss bug — the window it opened could only matter if
@@ -153,9 +150,9 @@ The project follows [Semantic Versioning](https://semver.org/) and
   the hypothetical is constructed", and an unclear case counts as constructed. A `fact`, `preference`
   or `decision` marked constructed is discarded; `event` and `pattern` are exempt, because recording
   "the user explored a hypothetical" is itself true.
-- This closes the last variant of the failure that the previous release left open. Narrowing the
-  extractor to user turns removed the assistant's guesses, but a user's own "假如我是…" carried valid
-  grounding and landed as a fact, where the next turn would read it as one.
+- This closes the last known variant of that failure mode. Narrowing the extractor to user turns
+  removed the assistant's guesses, but a user's own "假如我是…" carried valid grounding and landed
+  as a fact, where the next turn would read it as one.
 ## 0.5.1 — 2026-11-25
 
 ### Changed
@@ -170,8 +167,8 @@ The project follows [Semantic Versioning](https://semver.org/) and
   could be defeated — a label quoted inside a turn, a label cut off by the length budget, an
   unlabelled turn assumed to be the user — cannot occur without text to parse.
 - `decision` gains a bounded veto: a candidate whose quote sits in a question or a clause-initial
-  refusal is dropped. It covers the two shapes that produced actual failures; it is a filter, not a
-  consent detector, and §6 of the design says so.
+  refusal is dropped. It covers the two shapes that have produced wrong rows; it is a filter, not a
+  consent detector.
 - "Remember this" opens the assistant turn **for that turn only**. It does not bypass the quote check,
   it does not survive a merge into a later turn, and "不要记住" does not open anything.
 - `forceKeep` no longer overrides grounding: an instruction to remember is not permission to remember
@@ -187,10 +184,9 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 ### Added
 
-- `prep/legacy-triage.mjs`, which archives the failure session's decisions and nothing else. The
-  first version of this classified legacy rows by "has no grounding"; measurement showed that is
-  exactly backwards — none of the 21 ungrounded decisions belong to the failure session, and they are
-  file imports of real owner rulings. The script pins the known session id instead of guessing.
+- `prep/legacy-triage.mjs`, a one-off migration that archives the decisions one known
+  extraction-error session produced and nothing else. It pins that session id instead of guessing at
+  speakers, and leaves rows that arrived through an import, the UI or a tool untouched.
 
 ### Removed
 
@@ -210,7 +206,7 @@ The project follows [Semantic Versioning](https://semver.org/) and
   user has actually decided) and `core` cannot be set (that is what pinning is). Content is out of scope:
   it is re-derived from extraction, so editing it would make "when did this change" unanswerable.
 - `memory_search` accepts `status: active | archived | all`. The tool previously claimed `pool:"cold"`
-  searched the archive; archived rows are 619 `pool='active'` and 44 `pool='cold'`, so the claim never
+  searched the archive; archived rows keep their pool, so the claim never
   held. Pool and status are now two separate questions.
 
 ### Fixed
@@ -220,10 +216,9 @@ The project follows [Semantic Versioning](https://semver.org/) and
   create one is the extraction flush, behind the guard below. Extraction is told that a decision may only be
   grounded in a user turn, and the guard demotes any decision whose `grounding`
   comes from an assistant turn or is empty, prefixing `l0` with `[unconfirmed]` (`l0` is what the block
-  renders, so the marker is visible where it matters). Prompt wording alone had
-  already failed once: one session produced 60 `decision` rows, most of them the assistant's own
-  technical choices, and one of them — "decided to delete the half-built visibility column", extracted
-  from a question — was later read as the owner's approval and acted on.
+  renders, so the marker is visible where it matters). Prompt wording alone is not enough: the model
+  will write a decision from a technical choice or a question, and such a row is later read as the
+  user's approval.
 - `visibility` is decided at write time instead of defaulting to `project`, which had silently excluded
   user-scope knowledge from the shared channel it belongs in.
 - The relevance gate is now absolute. The retrieval score is min-max normalised, so its top candidate is
@@ -238,8 +233,8 @@ The project follows [Semantic Versioning](https://semver.org/) and
   `shared`/`global` rows travel, `project` rows reach only their own repository. v0.3.5 made every
   repository's project rows reachable everywhere, which solved visibility by removing isolation.
   `scope` keeps its other job (subagent isolation) and is no longer a visibility predicate.
-- `role='broad'` rows with `visibility='project'` (534 of them) become `shared`: the role's meaning is
-  "meant to travel", and those rows are v7 backfill products rather than anyone's decision.
+- `role='broad'` rows with `visibility='project'` become `shared`: the role's meaning is
+  "meant to travel", and those rows are backfill products rather than anyone's decision.
 - The injected block is declared `form: 'recall'` rather than `'instructions'` — DSH's own category for
   material lifted out of another session's log.
 
@@ -253,9 +248,8 @@ The project follows [Semantic Versioning](https://semver.org/) and
 ### Fixed
 
 - **Two exclusive dead states are gone.** `pool` and `tier` describe one fact — where a memory
-  lives — and every writer changed only one of them. Measured on production: 3 rows in
-  `(cold, 2)` from revive writing only the tier, 22 rows in `(active, 3)` from the cold pass writing
-  only the pool. Every search predicate requires the pair in agreement, so those 25 memories matched
+  lives — and every writer changed only one of them, so rows could sit in `(cold, 2)` or
+  `(active, 3)`. Every search predicate requires the pair in agreement, so those memories matched
   nothing through any tool. All writers now move the pair together (`lifecycleStateSet`), the
   migration normalises the historical rows, and database triggers refuse the states outright.
 - `memory_restore` no longer keeps a cold tier on an active row, which was the same defect on a third
@@ -263,11 +257,11 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 ### Changed
 
-- **File pointers leave the full-text index.** `project_index` rows are a large share of the
-  the indexed characters, so an unrelated query ("how is the weather") matched many rows, 14 of them
-  file pointers. They are still stored — their `l2` holds a copy of the source text and is, for files
-  deleted from disk, the only remaining copy — but they are no longer searchable through `memory_search`.
-  Reading a file is `read`/`grep`/`glob` work.
+- **File pointers leave the full-text index.** `project_index` rows take up most of the table and of
+  the indexed characters, so an unrelated query ("how is the weather") could match file pointers
+  instead of memories. They are still stored — their `l2` holds a copy of the source text and is,
+  for files deleted from disk, the only remaining copy — but they are no longer searchable through
+  `memory_search`. Reading a file is `read`/`grep`/`glob` work.
 
 ### Fixed (same release)
 
@@ -286,21 +280,14 @@ The project follows [Semantic Versioning](https://semver.org/) and
   not a finished feature. Whether to finish or remove them belongs with the retrieval change that
   would use them.
 
-### Errata
-
-- The design document's claim that the 22 `(active, 3)` rows matched no search path was wrong: the
-  L3 predicate accepts `pool IN ('cold','active')`, so only the three `(cold, 2)` rows were truly
-  unreachable. Its rebuild SQL never matched the real schema, and the `delete-all` "defect" that
-  v11 was written against does not reproduce. All recorded in the document's 勘误 section.
-
 ### Notes
 
 - The migration runs with the invariant guards dropped and rebuilds them afterwards: a migration
   legitimately passes through states the guards forbid, and re-running an older step on a current
   database would otherwise deadlock against guards it installed itself.
-- Between v10 and v11 a mid-release build cleared the index with
+- An earlier build cleared the index with
   `INSERT INTO memories_fts(memories_fts) VALUES('delete-all')`, which does not clear an
-  external-content FTS5 table. v11 recreates the table instead, which is the only reliable reset.
+  external-content FTS5 table. The table is now recreated instead, which is the only reliable reset.
 ## 0.3.6 — 2026-11-23
 
 ### Changed
@@ -322,8 +309,8 @@ The project follows [Semantic Versioning](https://semver.org/) and
   consistent, so nothing failed — but any reader that trusted the naming would have resolved a superseded
   memory to the stale row and injected it. Supersede links are now named `superseded_by` and every relation
   points `from = replaced, to = replacement`, so a reader asks one question in one direction
-  (`WHERE from_id = ?` → has this been replaced, and by what). The nine existing production rows were
-  migrated and verified to point archived → active.
+  (`WHERE from_id = ?` → has this been replaced, and by what). Existing rows are migrated and
+  verified to point archived → active.
 
 ### Notes
 
@@ -335,9 +322,9 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 - **Cross-scope recall no longer filters by scope ownership.** Scope records the working directory that
   was active when a memory was written, not who the knowledge belongs to, so operating knowledge
-  accumulates under whichever repository happened to be open. Measured: 94 of the build-host and
-  deployment memories were `scope='project'`, every one keyed to a single repository, and therefore
-  unreachable from any other project. v0.3.4's channel filtered on `scope IN ('global','user')` and so
+  accumulates under whichever repository happened to be open, so operating knowledge written in one
+  repository stays unreachable from any other project. v0.3.4's channel filtered on
+  `scope IN ('global','user')` and so
   missed exactly those rows — the `broad` role was a real gap, but the scope was the binding
   constraint. The channel now reads every active semantic memory the caller may read and lets the
   stricter relevance threshold (0.55) decide. The project channel still runs first at the looser
@@ -357,9 +344,9 @@ The project follows [Semantic Versioning](https://semver.org/) and
 - **Cross-scope recall.** A second, stricter retrieval channel over `global`/`user` operating
   knowledge plus the current project. Before this release a session opened in a project with no
   memories of its own received nothing at all: the project channel filters by `project_key`, so a
-  measured session in another workspace had zero injected rows while 151 high-importance
-  cross-project memories sat in the store unreachable — every one of them `role='broad'`, which has
-  no automatic channel. Thresholds: 0.55 (stricter than the project channel's 0.35), 2 rows, 400
+  working session could start with zero injected rows while high-importance cross-project memories
+  sat in the store unreachable — every one of them `role='broad'`, which has no automatic channel.
+  Thresholds: 0.55 (stricter than the project channel's 0.35), 2 rows, 400
   tokens, rendered under `[L2 shared]`.
 - **Adaptive gating.** Greetings, slash commands, bare acknowledgements and emoji-only turns skip
   automatic injection; a memory keyword anywhere in the message overrides the skip, so "继续上次那个"
@@ -380,9 +367,9 @@ The project follows [Semantic Versioning](https://semver.org/) and
 ### Added
 
 - **Standing knowledge slot.** A second project channel that ignores query relevance and rotates
-  through the eligible pool, so cross-topic operating knowledge is not permanently invisible. Before
-  this release 221 of 415 `role='project'` memories had never been injected once: a "how to publish"
-  memory scores below any relevance threshold unless you happen to ask about publishing. The slot
+  through the eligible pool, so cross-topic operating knowledge is not permanently invisible. A
+  "how to publish" memory scores below any relevance threshold unless you happen to ask about
+  publishing, so without this slot it would never surface. The slot
   takes one row per turn (350 tokens, carved out of the project budget — the automatic total does not
   grow) and orders candidates by never-injected first, then importance, then age. Rows render under
   `[L2 standing]` rather than `[L2 project]`, because the model should weigh background differently
@@ -395,8 +382,8 @@ The project follows [Semantic Versioning](https://semver.org/) and
 - The rotation ordered on `last_injected_at IS NOT NULL`, a boolean. Once every eligible memory had
   been injected once, the ordering collapsed to `importance DESC` and the slot would have repeated the
   single highest-importance memory forever. It now orders on `COALESCE(last_injected_at, 0)`, so the
-  least-recently-shown row goes next. Caught by an independent review on another machine before
-  release, and pinned by a regression test that seeds three rows all already injected.
+  least-recently-shown row goes next. Fixed before release and pinned by a regression test that seeds
+  three rows all already injected.
 
 ### Notes
 
@@ -592,12 +579,13 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 ## 0.1.0 — 2026-11-05
 
-First functional milestone: a complete local memory system for DeepSeek Harness (M0–M6 plus Web UI,
-import/export and release preparation).
+First functional milestone: a complete local memory system for DeepSeek Harness: storage and
+retrieval, injection, extraction, lifecycle and dream, the project index, the encrypted vault, the
+Web UI, import/export and release preparation.
 
 ### Added
 
-**Storage and retrieval (M0–M1)**
+**Storage and retrieval**
 
 - SQLite store via `node:sqlite` with WAL, a 5 s busy timeout and schema migrations up to v6.
 - `memory_save`, `memory_get`, `memory_delete`, `memory_pin`, `memory_unpin`, `memory_search`,
@@ -606,14 +594,14 @@ import/export and release preparation).
   decay/importance/MMR post-processing, optional provider rerank, and keyword-only degradation when a
   model provider is missing or failing.
 
-**Injection (M2)**
+**Injection**
 
 - Automatic L1 memory block prepended to a user message inside
   `<memory-context trust="untrusted">`, with a token/item budget.
 - A static usage section in the system prompt that marks memory and project blocks as reference data.
 - Project-scope memories for registered workspaces, global-only memories for subagents by default.
 
-**Extraction (M3)**
+**Extraction**
 
 - Turn-stopping collection with a debounce queue; dedicated provider/model route or the active
   session model.
@@ -621,21 +609,21 @@ import/export and release preparation).
   merge and supersede with provenance.
 - Secret redaction before storage; credentials are moved to the vault first when it is enabled.
 
-**Tiers and dream (M4)**
+**Tiers and dream**
 
 - L1/L2/L3 state machine with hit recording, promotion, demotion, revival and forgetting; pinned
   memories are exempt.
 - Dream scheduler (daily, idle, manual) with a mechanical phase and a budgeted semantic phase
   (dedupe merge, supersede, summary rewrite, project re-index) and a stored run report.
 
-**Project knowledge index (M5)**
+**Project knowledge index**
 
 - Bounded incremental scan of text/code files with a `.gitignore` subset and configurable ignore
   directories.
 - `project_index` memories per file, a `<project-context trust="untrusted">` block, automatic
   background refresh and `/memory project`.
 
-**Encrypted vault (M6)**
+**Encrypted vault**
 
 - AES-256-GCM entry encryption under a random master key; key wrapping by
   `HKDF-SHA256(R || scrypt(passphrase))` with machine binding, a DPAPI protector on Windows and a
@@ -655,7 +643,7 @@ import/export and release preparation).
 - Remote namespace `memory` covering settings, memory browsing, tier board, vault maintenance and
   dream control.
 
-**Import/export (T18)**
+**Import/export**
 
 - `memory_export` writes the store to a JSON file under `<dataDir>/exports` (atomic temp+rename,
   `0600` where supported) and returns only the path, counts and truncation warnings. `path` is a file
@@ -721,6 +709,6 @@ import/export and release preparation).
   run the `.ts` test suite without an external type-stripping step; CI treats 22.5 as a
   `continue-on-error` minimum-version probe and gates on Node 24.
 - Symbol-level code intelligence is out of scope; pair the plugin with a codebase-memory MCP server.
-- The optional LanceDB cold-pool vector index (M8) is wired but disabled by default
+- The optional LanceDB cold-pool vector index is wired but disabled by default
   (`retrieval.cold.enabled: false`). It requires the optional `@lancedb/lancedb` dependency; without
   it retrieval keeps using the exact SQLite L3 scan, and SQLite is authoritative in every case.

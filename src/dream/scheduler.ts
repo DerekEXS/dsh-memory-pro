@@ -1,5 +1,5 @@
 /**
- * Dream scheduling (design §12.1): the daily run, the idle run and the manual
+ * Dream scheduling: the daily run, the idle run and the manual
  * run, plus the single-run bookkeeping that wraps every trigger.
  *
  * The scheduler owns three concerns:
@@ -389,7 +389,7 @@ export interface DreamRunnerDeps {
   /** Mechanical phase override (tests and the future semantic pipeline). */
   mechanical?: typeof runMechanical
   /**
-   * Optional cold vector mirror (Task 19/M8) refreshed by the mechanical phase;
+   * Optional cold vector mirror refreshed by the mechanical phase;
    * omitted when `retrieval.cold.enabled` is off. Its failures are warnings on
    * the run, never a failed dream.
    */
@@ -400,7 +400,7 @@ export interface DreamRunnerDeps {
   coldLimit?: number
   /**
    * Semantic (LLM) phase, run after the mechanical phase inside the same lock,
-   * heartbeat and `dream_runs` row (T12). The signal is cancelled when the
+   * heartbeat and `dream_runs` row. The signal is cancelled when the
    * heartbeat sees the lock reclaimed by another process, so a run that lost
    * the lock stops spending model calls; a thrown failure is recorded as a
    * warning and does not fail the run.

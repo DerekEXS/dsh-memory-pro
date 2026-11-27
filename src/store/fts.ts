@@ -274,7 +274,7 @@ export function rebuildFts(db: DatabaseSync): void {
       const l0 = typeof row.l0 === 'string' ? row.l0 : ''
       const l1 = typeof row.l1 === 'string' ? row.l1 : ''
       const tags = decodeTags(row.tags)
-      // Project index rows index their body too (T13), so a repair keeps the
+      // Project index rows index their body too, so a repair keeps the
       // same retrieval coverage the writer established.
       const body =
         row.kind === 'project_index' && typeof row.l2 === 'string' ? row.l2 : undefined

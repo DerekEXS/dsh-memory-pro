@@ -8,7 +8,7 @@ export const RERANK_PROTOCOLS = ['dashscope', 'jina', 'cohere', 'tei', 'generic'
 const VAULT_KEY_PROTECTORS = ['auto', 'dpapi', 'passphrase'] as const
 
 /**
- * Plugin configuration (design §13). Every field carries a default so a bare
+ * Plugin configuration. Every field carries a default so a bare
  * `config: {}` row is valid; unimplemented milestones still expose their
  * documented defaults so upgrades do not change behaviour silently.
  */
@@ -170,14 +170,14 @@ export const Config = z.object({
       importanceWeight: z.percent().default(0.2),
       /** MMR relevance/diversity trade-off; 1 = relevance only, 0 = diversity only. */
       mmrLambda: z.percent().default(0.7),
-      /** Absolute vector-cosine floor that counts as a relevant signal (R8 gate). */
+      /** Absolute vector-cosine floor that counts as a relevant signal ( gate). */
       minVectorSimilarity: z.percent().default(0.2),
       /** Candidates requested from each pool before decay/MMR cut them down. */
       candidateLimit: z.natural().default(50),
       /** Results a search returns when the caller gives no limit. */
       topK: z.natural().default(20),
       /**
-       * Optional L3 vector mirror (M8). SQLite stays authoritative; the mirror
+       * Optional L3 vector mirror. SQLite stays authoritative; the mirror
        * only accelerates the cold pool and falls back to the brute-force scan
        * when it is missing, stale or disabled.
        */
@@ -342,7 +342,7 @@ export const Config = z.object({
       /** Days between two VACUUM runs; 0 vacuums on every dream run. */
       vacuumEveryDays: z.natural().default(7),
       /**
-       * Hard cap on model calls in one semantic phase (T12). Shared by dream
+       * Hard cap on model calls in one semantic phase. Shared by dream
        * semantic work so the budget does not need a second pair of knobs.
        * `0` means unlimited.
        */
@@ -387,7 +387,7 @@ export const Config = z.object({
 
   project: z
     .object({
-      /** Master switch of the project knowledge index (T13). */
+      /** Master switch of the project knowledge index. */
       enabled: z.boolean().default(true),
       /** Most project files one index refresh reads; the rest is truncated. */
       maxFiles: z.natural().default(500),

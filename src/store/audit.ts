@@ -1,5 +1,5 @@
 /**
- * Append-only audit trail (design §7.3/§11.5).
+ * Append-only audit trail.
  *
  * The extraction pipeline records every automatic write decision here — create,
  * merge, skip or supersede — so the UI can show what the plugin did and why. The

@@ -1,5 +1,5 @@
 /**
- * Configurable embedding adapter (design §13).
+ * Configurable embedding adapter.
  *
  * Every provider is described by configuration alone — protocol, base URL,
  * model, dimensions and optional query/passage prefixes — so switching models

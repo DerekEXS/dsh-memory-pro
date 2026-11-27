@@ -1,5 +1,5 @@
 /**
- * `{{vault:<id>}}` placeholders (design §11.4).
+ * `{{vault:<id>}}` placeholders.
  *
  * Memory text and project index entries reference vault entries by id instead of
  * copying the secret. Injection and tool results keep the placeholder verbatim;

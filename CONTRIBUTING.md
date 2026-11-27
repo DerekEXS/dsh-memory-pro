@@ -70,28 +70,24 @@ refactor: split retrieval scoring
 ```
 
 - One logical change per commit; keep the subject imperative and under ~72 characters.
-- Do not commit `node_modules/`, `dist/`, `.scratch/`, `tools/`, `vault-key.json`, database files,
+- Do not commit `node_modules/`, `dist/`, `vault-key.json`, database files,
   exported backup files or any credential. Check `git status` before committing.
 - Update `CHANGELOG.md` for user-visible changes.
 - Documentation is English-first with a Chinese counterpart (`README.md` + `README.zh-CN.md`,
-  `docs/en/**` + `docs/zh/**`). Design documents under `docs/scratch/` stay in Chinese.
+  `docs/en/**` + `docs/zh/**`).
 
-## OCR review gate
+## Code review
 
-Every feature branch and milestone must be reviewed with the code review workflow before
-merge. The gate is part of the definition of done, not an optional nicety.
+Every feature branch and milestone is reviewed by a human before merge. The review is part of the
+definition of done, not an optional nicety.
 
-1. `diff preview` — select the reviewable changed files for the branch/commit range. This does not call
-   a model.
-2. `review rules` — resolve the applicable review rules for the selected files.
-3. **Review** — with the `code-review` skill loaded, review each selected file as the reviewer model.
-   Focus on correctness, security (vault, redaction, approvals, SQL, path handling), test honesty and
-   documentation accuracy.
-4. **Fix and record** — fix the findings (or record a reasoned rejection), re-run the gate and keep the
-   outcome with the branch/PR.
-5. **Release** — repeat the review over the full release range before tagging.
+1. **Review** — read the changed files against their purpose. Focus on correctness, security (vault,
+   redaction, approvals, SQL, path handling), test honesty and documentation accuracy.
+2. **Fix and record** — fix the findings, or record a reasoned rejection, and keep the outcome with
+   the branch or pull request.
+3. **Release** — repeat the review over the full release range before tagging.
 
-A branch without a recorded gate result is not merged; a release without one is not cut.
+A branch without a recorded review is not merged; a release without one is not cut.
 
 ## Release checklist
 
@@ -99,10 +95,10 @@ A branch without a recorded gate result is not merged; a release without one is 
 - [ ] `npm run typecheck` and `npm run build` clean.
 - [ ] `npm pack --dry-run` lists only the published files: `dist/`, `client/`, `cordis.patch.yml`,
       `README*`, `docs/`, `CHANGELOG.md`, `CONTRIBUTING.md`, `LICENSE` (no `tests/`, no
-      `.scratch/`, no `node_modules/`, no database or vault key files).
+      `node_modules/`, no database or vault key files).
 - [ ] Version bumped in `package.json` and `CHANGELOG.md` updated with a dated entry.
 - [ ] README and both language documentation sets updated for any behavior/configuration change.
-- [ ] OCR review gate passed over the release range.
+- [ ] Code review passed over the release range.
 - [ ] Browser verification done in DSH Web: settings section, all four Memory tabs, vault unlock/lock,
       dream run.
 - [ ] No secrets, user data, session content or machine paths in the repository.

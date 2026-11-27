@@ -1,6 +1,5 @@
 /**
- * Vault key lifecycle: initialization, unlock, auto-lock and key-file format
- * (design §11.2, Q1=B "machine binding + passphrase"; R15b/R15d/R15e).
+ * Vault key lifecycle: initialization, unlock, auto-lock and key-file format.
  *
  * Key hierarchy (key-file format `scrypt-hkdf-v1`):
  *
@@ -89,10 +88,10 @@ export const VAULT_KEY_LOCK_FILE = 'vault-key.lock'
 /** On-disk format version of `vault-key.json`. */
 const KEY_FILE_VERSION = 1
 
-/** KDF construction written to the key file (R15b). */
+/** KDF construction written to the key file. */
 const KDF_NAME = 'scrypt-hkdf-v1'
 
-/** HKDF domain separation label of the wrapping key (design §11.2, R15b). */
+/** HKDF domain separation label of the wrapping key. */
 const KDF_INFO = 'dsh-memory-pro/v1'
 
 /** AAD that binds the wrapped master key to its purpose. */
@@ -193,7 +192,7 @@ export interface VaultLogger {
 /**
  * The unlocked vault facade.
  *
- * `sealEntry`/`openEntry` are the convenience layer T15 uses to encrypt stored
+ * `sealEntry`/`openEntry` are the convenience layer that encrypts stored
  * entries while `MK` never leaves this closure; when locked they throw
  * {@link VaultError} `locked` instead of touching a zeroized key.
  */
@@ -508,7 +507,7 @@ function bindingBytes(source: DeviceBindingSource, id: string): Buffer {
  * Wrap the master key under the wrapping key (internal use only).
  *
  * Thin, named wrapper around the AEAD call so the key-file formula is readable
- * and reviewable. T15 needs only `Vault.sealEntry/openEntry`; this export exists
+ * and reviewable. The vault needs only `Vault.sealEntry/openEntry`; this export exists
  * to match the task interface and to make the wrapping step testable.
  *
  * @param wrappingKey 32-byte `KW` derived from the passphrase, `R` and binding.
@@ -577,7 +576,7 @@ export function openEntry(mk: Buffer, blob: SealedBlob, aad: Buffer): string {
 /**
  * Validate one secret against the configured size ceiling.
  *
- * T15 calls this before `sealEntry` so an oversized `vault_add` fails with a
+ * The vault calls this before `sealEntry` so an oversized `vault_add` fails with a
  * readable error instead of filling a row with an unbounded blob.
  *
  * @param secret Secret text or bytes about to be sealed.

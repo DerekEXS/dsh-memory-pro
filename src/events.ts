@@ -1,5 +1,5 @@
 /**
- * Turn assembly and the debounced extraction queue (design §8.1, M3).
+ * Turn assembly and the debounced extraction queue.
  *
  * `agent/turn-stopping` fires once per finished turn, but a session produces
  * many turns per minute and a user/assistant exchange usually spans a couple of
@@ -486,7 +486,7 @@ export function readAgentMessages(agent: unknown): CollectedMessage[] {
       const role = message.role
       if (role !== 'user' && role !== 'assistant') continue
       // The host delivers its own scaffolding as `role: 'user'` messages: timestamps, the skill
-      // catalogue, runtime context, subagent notices, compaction checkpoints. Measured on a live
+      // catalogue, runtime context, subagent notices, compaction checkpoints. Observed in a
       // session log, many user-role messages were host scaffolding rather than person-authored text — the
       // rest were producers, each tagging itself in `source.kind`.
       //
@@ -605,7 +605,7 @@ export function createTurnCollector(deps: TurnCollectorDeps): {
       const agentId = nonEmptyString(agent.id)
       // The header cwd is the platform's native spelling; the turn carries the
       // canonical project key so extraction, injection and retrieval all address
-      // the same project (R14a).
+      // the same project.
       const rawCwd = nonEmptyString(header?.cwd)
       let projectKey: string | undefined
       if (rawCwd !== undefined) {

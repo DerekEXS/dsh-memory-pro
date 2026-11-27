@@ -380,11 +380,10 @@ Requirements for contributors:
   `--experimental-sqlite` there. CI therefore runs the 22.5 job with `continue-on-error: true` as a
   minimum-version probe and gates on Node 24. The declared runtime floor remains `>= 22.5` with
   `node:sqlite` enabled.
-- **OCR review gate (mandatory)**: every feature branch / milestone must be reviewed with the
-  code review workflow before merge — `diff preview` selects the changed files,
-  `review rules` resolves the applicable rules, and the reviewer model performs the per-file review; fixes
-  are recorded with the branch. Releases repeat the review over the release range. See
-  [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Code review (mandatory)**: every feature branch / milestone is reviewed by a human before merge.
+  The review covers correctness, security (vault, redaction, approvals, SQL, path handling), test
+  honesty and documentation accuracy; findings are fixed or recorded with the branch. Releases
+  repeat the review over the release range. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 See [CHANGELOG.md](CHANGELOG.md) for the 0.1.0 feature set and
 [docs/en/installation.md](docs/en/installation.md) for the full install/troubleshooting guide.

@@ -301,7 +301,7 @@ interface RetrievalRuntime {
  * @param db Open memory database.
  * @param config Validated plugin configuration.
  * @param ctx Plugin context used to resolve credentials lazily.
- * @param coldIndex Optional L3 vector mirror (Task 19/M8); omitted when the
+ * @param coldIndex Optional L3 vector mirror; omitted when the
  *   feature is disabled.
  * @returns The pipeline, embedder and vector index every reader shares.
  */
@@ -452,7 +452,7 @@ function warnExtraction(ctx: Context, message: string, error?: unknown): void {
 let pluginLogger: RuntimeLogger | undefined
 
 /**
- * Structural view of one host slash-command registration (design §7 UI, M4).
+ * Structural view of one host slash-command registration.
  *
  * The commands service belongs to the interactive host and is not one of this
  * plugin's required injections, so it is discovered through `ctx.get` and its
@@ -558,7 +558,7 @@ function countOf(value: unknown): number {
 }
 
 /**
- * One-line store summary printed by `/memory` (design §7.3 report surface).
+ * One-line store summary printed by `/memory`.
  *
  * @param db Open memory database.
  * @returns Active memory totals by tier plus the latest dream run.
@@ -1268,7 +1268,7 @@ function applyPreparedWrites(
 /**
  * Run the admission/dedupe/write pipeline of one finished turn.
  *
- * Order matters and mirrors design §8.1: the caller has already replaced
+ * Order matters and mirrors: the caller has already replaced
  * secrets, the extractor has returned candidates, admission drops the weak ones,
  * every admitted candidate is embedded and compared with the same scope, the
  * dedupe model classifies it, and only then does one transaction write the
@@ -1433,9 +1433,9 @@ export interface ApplyDeps {
   /** Vault capture used to store detected secrets before extraction sees them. */
   autoCaptureHook?: AutoCaptureHook
   /**
-   * Vault runtime built by the host (T16 after unlock, or a test double). Omitted
+   * Vault runtime built by the host ( after unlock, or a test double). Omitted
    * means the plugin creates its own lazy keyguard-backed runtime, which starts
-   * locked (R16a).
+   * locked.
    */
   vaultRuntime?: VaultRuntime
   /** Fetch implementation for `vault_use`; tests inject a fake. */
@@ -1507,7 +1507,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     l1MaxTokens: config.injection.l1MaxTokens,
   })
 
-  // Optional L3 vector mirror (Task 19/M8). `retrieval.cold.enabled` is off by
+  // Optional L3 vector mirror. `retrieval.cold.enabled` is off by
   // default, so a bare install never imports the native dependency and never
   // writes a mirror. Only LanceDB is served by retrieval: the pipeline keeps the
   // exact SQLite L3 scan for every other backend, so `auto` without the package
@@ -1555,9 +1555,9 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     coldIndex = createLazyColdIndex('lancedb', () => load)
   }
 
-  // Encrypted vault (design §11, T15). The keyguard instance is created on first
+  // Encrypted vault. The keyguard instance is created on first
   // use: loading the plugin never reads `vault-key.json` or spawns a protector,
-  // and the vault starts locked (R16a). T16's unlock UI calls into this runtime;
+  // and the vault starts locked. 's unlock UI calls into this runtime;
   // `deps.vaultRuntime` lets the UI (and tests) inject an unlocked one.
   const vaultEnabled = config.vault.enabled !== false
   const vaultConfig: VaultConfig = {
@@ -1603,7 +1603,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
    * The service may be mounted after this plugin applies; a value captured once
    * here would make `vault_reveal`/`vault_export`/`vault_delete` permanently
    * report `approval-unavailable`. A throwing lookup fails closed like an absent
-   * service (R17a).
+   * service.
    */
   const approvalService = (): VaultApproval | undefined => {
     try {
@@ -1624,7 +1624,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     : { runtime: null }
 
   /**
-   * Public vault state for the Host Remote settings view (T16).
+   * Public vault state for the Host Remote settings view.
    *
    * Only status flags and the protector kind travel: no key material, no
    * passphrase, no key-file path. A status read never instantiates the keyguard,
@@ -1651,7 +1651,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   }
 
   /**
-   * The one vault session every path shares (T17).
+   * The one vault session every path shares.
    *
    * The Remote's unlock/lock calls, the `vault_*` tools and automatic capture
    * all delegate to the same `vaultRuntime` (the lazily created keyguard in
@@ -1693,7 +1693,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       fingerprintVaultSecret(vaultRuntime, secret),
   }
 
-  // Project knowledge index (T13, design §10/§19.1-7). Root registration,
+  // Project knowledge index (). Root registration,
   // background refresh and block rendering live beside the injector because both
   // the pre-step and `/memory project` need them; none of it touches a model.
   const projectConfig = config.project
@@ -1725,7 +1725,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
    * @returns The block, or `null` when disabled, keyless or unindexed.
    */
   const projectBlockFor = async (agent: unknown): Promise<ProjectBlock | null> => {
-    // R14c: the injection master switch covers both blocks. A disabled injector
+    // the injection master switch covers both blocks. A disabled injector
     // must not still append a project segment to the step.
     if (config.injection.enabled === false) return null
     if (!projectEnabled || config.injection.includeProjectIndex === false) return null
@@ -1820,7 +1820,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     (runtime ??= createRetrievalRuntime(db, config, ctx, coldIndex))
   const search = async (input: SearchInput): Promise<SearchOutput> => {
     const output = await retrieval().pipeline.search(input)
-    // An L3 answer revives its memories immediately (design §7.1/R10): the
+    // An L3 answer revives its memories immediately: the
     // pipeline already recorded the hit, this moves the tier back to L2. The
     // answer exists by now, so a failed revival is a warning, never a failure.
     if (output.diagnostics.revivedFromL3.length > 0) {
@@ -1874,9 +1874,9 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     )
   }
 
-  // R17e: plugin unload zeroizes the vault master key. The internally created
+  // plugin unload zeroizes the vault master key. The internally created
   // keyguard is locked directly — never instantiated just to be locked — and an
-  // injected runtime (T16 UI after unlock) is locked through its own facade so
+  // injected runtime ( UI after unlock) is locked through its own facade so
   // the key does not outlive the tools that could use it. Disposal is
   // last-registered-first, so this runs before the database closes.
   ctx.effect(
@@ -1915,13 +1915,13 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   )
 
   // The host owns the listener's lifetime once the fiber unloads; keeping the
-  // disposer in an effect makes that explicit (R11).
+  // disposer in an effect makes that explicit.
   ctx.effect(
     () => ctx.on('agent/pre-step', injector.handlePreStep),
     'dsh-memory-pro: inject l1 memories',
   )
 
-  // Dream maintenance (M4, design §12): the mechanical phase runs behind a
+  // Dream maintenance (): the mechanical phase runs behind a
   // cross-process lock, triggered daily, after an idle window, or manually via
   // `/memory dream`. The semantic (LLM) phase follows it in the same run. The
   // scheduler only arms timers when the host exposes a timer service (or a test
@@ -2032,7 +2032,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   ctx.effect(() => () => dreamScheduler.stop(), 'dsh-memory-pro: stop the dream scheduler')
   if (config.dream.enabled && dreamTimer !== undefined) dreamScheduler.start()
 
-  // Host Remote surface of the client UI (T16/T17): the `memory` namespace backs
+  // Host Remote surface of the client UI: the `memory` namespace backs
   // the settings, memory browser, tier board, vault and dream pages. Structural
   // test contexts implement only the services a test uses and have no Cordis
   // service registry, so the service is mounted only where a real context can
@@ -2184,7 +2184,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     }
   }
 
-  // Extraction (M3): collect the last exchange of a finished turn, debounce it
+  // Extraction: collect the last exchange of a finished turn, debounce it
   // per session, redact secrets before the model sees the fragment, ask the
   // configured model for JSON candidates and run the admission/dedupe/write
   // pipeline. Every failure below degrades to one log line so a turn never
@@ -2196,7 +2196,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     // Capture needs both switches: `vault.enabled` turns the vault feature off,
     // `autoCapture` opts out of hooking extraction only. A capture against the
     // locked default runtime throws `locked`, which the pipeline turns into a
-    // `[REDACTED:<pattern>]` marker (R16a/R16f).
+    // `[REDACTED:<pattern>]` marker.
     const captureEnabled = vaultEnabled && config.vault.autoCapture
     const realAutoCapture = captureEnabled
       ? createAutoCapture({
@@ -2220,12 +2220,12 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         : { embedder: shared.embedder, vectorIndex: shared.vectorIndex }
     }
     // A disabled vault is a deliberate configuration, not a failure, so it is
-    // reported once per plugin instance (design §11.5.4 health note) instead of
+    // reported once per plugin instance instead of
     // on every turn that happens to quote a credential.
     let warnedVaultDisabled = false
     const flushTurn = async (payload: TurnPayload): Promise<void> => {
       try {
-        // Order is a hard constraint (design §8.1/§11.5): the extractor must
+        // Order is a hard constraint: the extractor must
         // only ever receive the sanitized text.
         // Redact per message, not per blob: admission compares a candidate's quote against
         // the messages the model saw, and the model saw redacted text. Comparing against the
@@ -2380,7 +2380,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
 
   // Static usage instructions only: they describe the tools and the untrusted
   // contract of the injected block, so they need no agent or session and stay
-  // valid across compaction (R11 item 1).
+  // valid across compaction ( item 1).
   ctx.systemPrompt.section({
     name: 'memory:usage',
     order: config.injection.order,

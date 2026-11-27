@@ -56,7 +56,7 @@ matters.
 | `promoteWindowDays` | `30` | Window used to count those hits. |
 | `l3ReviveWindowDays` | `30` | Window in which an L3 hit counts as a relevant revival signal. |
 | `forgetAfterDays` | `90` | Days before a cold memory is archived/forgotten. |
-| `l3FallbackThreshold` | `0.35` | L2 relevance cut: the minimum normalized pre-decay blended score for an L2 result to count as a relevant match. When no L2 result reaches it the search falls back to L3. It does **not** gate L3 — cold results are judged by the absolute signal (R8/R10: the absolute vector-cosine floor `retrieval.minVectorSimilarity` plus keyword evidence), because a normalized score would always make the best L3 candidate look relevant. |
+| `l3FallbackThreshold` | `0.35` | L2 relevance cut: the minimum normalized pre-decay blended score for an L2 result to count as a relevant match. When no L2 result reaches it the search falls back to L3. It does **not** gate L3 — cold results are judged by the absolute signal (the absolute vector-cosine floor `retrieval.minVectorSimilarity` plus keyword evidence), because a normalized score would always make the best L3 candidate look relevant. |
 | `hitDedupWindowMinutes` | `30` | Same-kind hits for one memory inside this window count once. |
 
 These values remain the legacy numeric-tier view kept for the migration release; retrieval roles are

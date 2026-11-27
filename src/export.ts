@@ -1,5 +1,5 @@
 /**
- * Whole-store import/export (design §14.7, Task 18).
+ * Whole-store import/export.
  *
  * Two directions, one self-describing JSON document:
  *
@@ -896,7 +896,7 @@ function readVaultMeta(db: DatabaseSync): ExportVault {
 /** A normalized passphrase, or `undefined` when none was supplied. */
 function passphraseOf(value: string | undefined): string | undefined {
   if (value === undefined) return undefined
-  // R18b: an explicit empty passphrase is a caller error, never a silent
+  // an explicit empty passphrase is a caller error, never a silent
   // downgrade to an unencrypted export.
   if (typeof value !== 'string' || value === '') throw new ExportError('invalid-passphrase')
   return value
@@ -988,7 +988,7 @@ function clampTags(tags: readonly string[]): { tags: string[]; changed: boolean 
 }
 
 /**
- * Apply every import bound to one exported memory (R18c).
+ * Apply every import bound to one exported memory.
  *
  * Text is truncated, an over-long provenance is dropped and the counters record
  * what changed so the caller can report a warning. The result is guaranteed to
@@ -1165,7 +1165,7 @@ function clampAllowlistForExport(hosts: readonly string[]): {
 }
 
 /**
- * Apply every import bound to one exported vault metadata entry (R18f).
+ * Apply every import bound to one exported vault metadata entry.
  *
  * The vault table accepts labels and allowlists the model wrote without a size
  * bound, and an imported secrets blob can carry arbitrary metadata. Exporting
@@ -1351,7 +1351,7 @@ export async function exportJson(
   const passphrase = passphraseOf(opts.passphrase)
   const counts = noTruncation()
 
-  // R18c: apply the import bounds before writing, so a document this module
+  // apply the import bounds before writing, so a document this module
   // produces is always importable. Truncations are reported, never silent.
   let memories = readMemories(db)
   if (memories.length > MAX_MEMORIES) {
@@ -1430,7 +1430,7 @@ export async function exportJson(
       : MAX_IMPORT_BYTES
   let text = render()
 
-  // R18c follow-up: field-by-field import bounds are not enough, the *whole*
+  //  follow-up: field-by-field import bounds are not enough, the *whole*
   // document must respect the same byte cap `importJson` enforces, or the
   // backup it just wrote would be rejected by its own importer. Reduction is
   // staged from the least- to the most-destructive: full text first, then the

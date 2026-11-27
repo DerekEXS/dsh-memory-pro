@@ -4,11 +4,11 @@ import { newId } from '../util/ids.ts'
 import { nowMs } from '../util/time.ts'
 import { cjkBigram } from '../util/token.ts'
 
-/** Scopes a memory can belong to (design §6). */
+/** Scopes a memory can belong to. */
 export const MEMORY_SCOPES = ['global', 'user', 'project'] as const
 export type MemoryScope = (typeof MEMORY_SCOPES)[number]
 
-/** Memory kinds produced by extraction or by hand (design §6). */
+/** Memory kinds produced by extraction or by hand. */
 export const MEMORY_KINDS = [
   'fact',
   'preference',
@@ -38,7 +38,7 @@ export interface SaveMemoryInput {
   l0: string
   /** Structured overview used by `memory_get` and detail views. */
   l1: string
-  /** Optional full text; defaults to NULL (design §8.2). */
+  /** Optional full text; defaults to NULL. */
   l2?: string | null
   /** Required when `scope` is `project`. */
   projectKey?: string | null
@@ -67,7 +67,7 @@ export interface SaveMemoryInput {
   /** v0.2 writer source: desktop/acp/wechat/... */
   source?: string | null
   /**
-   * Include `l2` in the FTS source text. Project index rows opt in (T13): their
+   * Include `l2` in the FTS source text. Project index rows opt in: their
    * `l1` is only a structural overview, so a searchable body is the difference
    * between "FTS finds the file" and "FTS finds the headings".
    */
@@ -132,7 +132,7 @@ export interface MemoryRow {
   lastUsedAt: number | null
   /** v0.2 time the row entered the cold pool. */
   coldSince: number | null
-  /** Manually pinned: exempt from automatic tier transitions (design §7.3). */
+  /** Manually pinned: exempt from automatic tier transitions. */
   pinned: boolean
   /** v9 pin lifetime mode; `null` when the row has no pin semantics. */
   pinMode: 'permanent' | 'decaying' | null
@@ -142,7 +142,7 @@ export interface MemoryRow {
    * Who may see this memory: `project` / `shared` / `global`.
    *
    * Distinct from `scope`, which records the environment it was learned in. Retrieval
-   * keys on this; see v0.5.0 design §4.
+   * keys on this; see v0.5.0
    */
   visibility: string
   l0: string
@@ -202,7 +202,7 @@ export function saveMemory(db: DatabaseSync, input: SaveMemoryInput): string {
  * Insert one memory together with its embedding.
  *
  * The vector and its signature land in the same `INSERT`, so a reader can never
- * observe a row whose bytes belong to another model (design §8.2). The caller
+ * observe a row whose bytes belong to another model. The caller
  * normally runs inside the extraction transaction; this function never opens a
  * transaction of its own.
  *
@@ -658,7 +658,7 @@ export function applyMerge(db: DatabaseSync, id: string, patch: MergePatch): boo
 }
 
 /**
- * Archive one memory without deleting it (design §7.3: forgetting is reversible).
+ * Archive one memory without deleting it.
  *
  * Only an active row is archived, so a repeated call reports `false` and cannot
  * move the `updated_at` timestamp of an already archived memory.

@@ -471,9 +471,9 @@ export interface MemorySearchService {
 
 /** Static facts `memory_stats` reports alongside the row counts. */
 export interface MemoryToolProviders {
-  /** Whether embedding is configured (R8/health reporting). */
+  /** Whether embedding is configured (health reporting). */
   embeddingConfigured?: boolean
-  /** Whether reranking is configured (R8/health reporting). */
+  /** Whether reranking is configured (health reporting). */
   rerankConfigured?: boolean
 }
 
@@ -503,7 +503,7 @@ export interface MemoryToolsOptions {
    * DSH approval service for `memory_export({includeVault: true})`.
    *
    * A backup that carries every vault secret is the same disclosure
-   * `vault_export` gates (R17a), so the model-callable path asks on every call.
+   * `vault_export` gates, so the model-callable path asks on every call.
    * Production passes the resolver used by the vault tools (`() => ctx.get(...)`)
    * so a service mounted after apply is noticed; absent resolves to fail closed.
    * The user-driven `exportBackup` Remote method never goes through this.
@@ -520,7 +520,7 @@ export interface MemoryToolsOptions {
 /** A fixed approval service or a resolver read at every call. */
 export type VaultApprovalSource = VaultApproval | (() => VaultApproval | undefined)
 
-/** Collaborators of the eight vault tools (T15). */
+/** Collaborators of the eight vault tools. */
 export interface VaultToolsOptions {
   /** Unlocked runtime, or `null` when the vault feature is disabled. */
   runtime: VaultRuntime | null
@@ -530,7 +530,7 @@ export interface VaultToolsOptions {
    * Production passes a resolver (`() => ctx.get('approval')`) so the service is
    * looked up at call time: a host may mount `approval` after this plugin
    * applied, and a value captured once at apply would be permanently missing
-   * (R17a). Absent resolves to fail closed.
+   * Absent resolves to fail closed.
    */
   approval?: VaultApprovalSource
   /** Fetch implementation for `vault_use`; tests inject a fake. */
@@ -624,7 +624,7 @@ function parseSearchArgs(args: unknown): SearchInput {
   }
   const project = optionalString(record, 'project')
   // The filter is compared against stored project keys, so it goes through the
-  // same canonicalizer every writer uses (R14a).
+  // same canonicalizer every writer uses.
   if (project !== undefined) filter.projectKey = normalizeProjectKey(project)
   const pool = optionalString(record, 'pool')
   if (pool !== undefined) {
@@ -775,7 +775,7 @@ function parseSaveArgs(args: unknown): SaveMemoryInput {
   if (l2 !== undefined) input.l2 = l2
   const projectKey = optionalString(record, 'projectKey')
   // A manual save derives its key from model input; canonicalizing here keeps it
-  // visible to the injector, which only ever compares the canonical form (R14a).
+  // visible to the injector, which only ever compares the canonical form.
   if (projectKey !== undefined) input.projectKey = normalizeProjectKey(projectKey)
   if (tags !== undefined) input.tags = tags
   const importance = optionalScore(record, 'importance')
@@ -879,7 +879,7 @@ function text(value: unknown): Array<{ type: 'text'; text: string }> {
 }
 
 // ---------------------------------------------------------------------------
-// Import/export tools (T18)
+// Import/export tools
 // ---------------------------------------------------------------------------
 
 /** Largest file path the data tools accept, in characters. */
@@ -1012,7 +1012,7 @@ const MEMORY_IMPORT_OUTPUT = dataToolOutput(
   ['imported', 'updated', 'skipped', 'links', 'vaultImported', 'warnings'],
 )
 
-/** Thrown when an import source escapes `<dataDir>/exports` (R18a). */
+/** Thrown when an import source escapes `<dataDir>/exports`. */
 class ImportPathError extends Error {
   constructor(message: string) {
     super(message)
@@ -1028,7 +1028,7 @@ class ImportMissingError extends Error {
   }
 }
 
-/** Thrown when an export destination escapes `<dataDir>/exports` (R18a). */
+/** Thrown when an export destination escapes `<dataDir>/exports`. */
 class ExportPathError extends Error {
   constructor(message: string) {
     super(message)
@@ -1055,7 +1055,7 @@ function samePath(left: string, right: string): boolean {
 /**
  * Create `<dataDir>/exports` and return its real (link-resolved) path.
  *
- * R18f: the confinement check has to happen on the filesystem, not only on the
+ * the confinement check has to happen on the filesystem, not only on the
  * string. Creating the directory first and resolving it means a `..`-free path
  * can still be rejected when the directory it names is a junction to somewhere
  * else.
@@ -1115,12 +1115,12 @@ function isLocationPath(value: string): boolean {
 /**
  * Resolve one `memory_export` destination inside `<dataDir>/exports`.
  *
- * R18a: the model may name a file, never a location. Absolute paths, `~`
+ * the model may name a file, never a location. Absolute paths, `~`
  * expansion and any `..` escape are refused, so one tool call can never
  * overwrite `memory.db`, `vault-key.json` or an arbitrary user file. The
  * default path uses the same directory.
  *
- * R18f: the lexical check is not enough. The export directory is created and
+ * the lexical check is not enough. The export directory is created and
  * resolved with `realpathSync`, existing symlink/junction components under it
  * are refused, and the parent's real location is required to stay inside the
  * resolved root before the final path is returned.
@@ -1166,7 +1166,7 @@ function exportPathOf(dataDir: string, requested: string): string {
 /**
  * Resolve one `memory_import` source inside `<dataDir>/exports`.
  *
- * The import half of R18a: a tool may only read a document the export half
+ * The import half of: a tool may only read a document the export half
  * could have written under `<dataDir>/exports`, so a prompt-injected
  * `memory_import({path})` cannot read `~/.ssh/id_rsa`, a UNC share (which would
  * start an SMB connection) or an arbitrary local file. Absolute, `~`, drive and
@@ -1407,7 +1407,7 @@ function activeSignatureOf(embedder: Embedder | null): string | null {
 /**
  * Embed active memories whose vector is missing or belongs to another model.
  *
- * R18f: the selection is signature-aware. After a model or dimension change,
+ * the selection is signature-aware. After a model or dimension change,
  * rows still carry a vector from the previous provider; selecting only
  * `vector IS NULL` left them permanently unusable (the index filters by the
  * active signature). Such rows are re-embedded and overwritten here.
@@ -1515,7 +1515,7 @@ function vaultSeamsOf(options: MemoryToolsOptions): ExportSeams {
 }
 
 // ---------------------------------------------------------------------------
-// Vault tools (T15)
+// Vault tools
 // ---------------------------------------------------------------------------
 
 /** JSON shape every vault tool returns on failure. */
@@ -1835,7 +1835,7 @@ export function createVaultTools(
    * Resolve the approval service for one call.
    *
    * A resolver is re-run on every execution so a service mounted after this
-   * plugin applied is still found (R17a). A throwing lookup fails closed, which
+   * plugin applied is still found. A throwing lookup fails closed, which
    * is the same result as a host without the service.
    *
    * @returns The approval service, or `undefined`.
@@ -1855,7 +1855,7 @@ export function createVaultTools(
     if (runtime === null) return { ok: false, error: 'vault-disabled' }
     try {
       // One check for every vault tool: a locked vault must report the same
-      // code no matter which entry point the model used (R16a).
+      // code no matter which entry point the model used.
       if (!runtime.isUnlocked()) throw new VaultError('locked')
       return await body(runtime)
     } catch (error) {
@@ -1868,7 +1868,7 @@ export function createVaultTools(
    *
    * `vault_export` reveals every stored secret and `vault_delete` destroys one;
    * both are model-callable, so both ask on every call exactly like reveal
-   * (R17a). Both the grant and the refusal are audited without a secret; the
+   * Both the grant and the refusal are audited without a secret; the
    * operation itself writes its own audit row after a grant.
    *
    * @param action Audit/tool name (`vault_export` or `vault_delete`).
@@ -1933,7 +1933,7 @@ export function createVaultTools(
       async execute(args: unknown): Promise<unknown> {
         return guard(async (vault) => {
           const record = vaultArgs(args)
-          // R17b: the allowlist is user-authoritative. The model cannot create
+          // the allowlist is user-authoritative. The model cannot create
           // an entry that already authorizes a host; a model-created (or
           // auto-captured) entry always starts with `[]` and refuses vault_use
           // until the user adds a host in the settings UI.
@@ -2051,8 +2051,8 @@ export function createVaultTools(
       async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         return guard(async () => {
           const id = vaultStringArg(vaultArgs(args), 'id')
-          // R17a: deletion destroys data, so the model-callable path asks every
-          // time; `removeVaultEntry` is the no-prompt operation the T16 UI uses.
+          // deletion destroys data, so the model-callable path asks every
+          // time; `removeVaultEntry` is the no-prompt operation the UI uses.
           const denied = await approvedOrFailure(
             'vault_delete',
             exec,
@@ -2142,7 +2142,7 @@ export function createVaultTools(
       async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         return guard(async (vault) => {
           const passphrase = vaultStringArg(vaultArgs(args), 'passphrase')
-          // R17a: an export blob is every secret under an offline-crackable
+          // an export blob is every secret under an offline-crackable
           // passphrase, so the model-callable path asks on every call.
           const denied = await approvedOrFailure(
             'vault_export',
@@ -2233,7 +2233,7 @@ export function createMemoryTools(
   /**
    * Ask for approval of one `memory_export` that carries vault secrets.
    *
-   * Mirrors the vault tools' `approvedOrFailure` (R17a): exactly one
+   * Mirrors the vault tools' `approvedOrFailure`: exactly one
    * `allowed-once` grant, a resolver read at call time, the caller's signal
    * forwarded and both outcomes audited without a secret. A missing service
    * fails closed, and the export never starts before the grant.
@@ -2603,7 +2603,7 @@ export function createMemoryTools(
           if (includeVault !== undefined && typeof includeVault !== 'boolean') {
             throw new Error('argument "includeVault" must be a boolean')
           }
-          // R17a: a backup that carries the vault secrets is the same
+          // a backup that carries the vault secrets is the same
           // disclosure `vault_export` gates. The user-driven exportBackup
           // method stays prompt-free because this is the model-callable path.
           if (includeVault === true) {
@@ -2612,7 +2612,7 @@ export function createMemoryTools(
           }
           let target: string
           try {
-            // R18a: the model chooses a file name, never a location.
+            // the model chooses a file name, never a location.
             target =
               requested === undefined ? defaultExportPath(dataDir) : exportPathOf(dataDir, requested)
           } catch (error) {
@@ -2674,7 +2674,7 @@ export function createMemoryTools(
             throw new Error('argument "strategy" must be "merge" or "replace"')
           }
           const strategy: 'merge' | 'replace' = strategyValue === 'replace' ? 'replace' : 'merge'
-          // R18a: the model chooses a backup file inside <dataDir>/exports,
+          // the model chooses a backup file inside <dataDir>/exports,
           // never a location. Every guard runs before the content is read.
           let source: string
           try {

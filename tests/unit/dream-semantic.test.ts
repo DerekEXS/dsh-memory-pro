@@ -1,5 +1,5 @@
 /**
- * Dream semantic (T12, fix round 1) and its runner composition.
+ * Dream semantic (fix round 1) and its runner composition.
  *
  * Every test runs against a real SQLite database and fake model/embedding
  * clients, so the suite never opens a socket. The fake generator records each

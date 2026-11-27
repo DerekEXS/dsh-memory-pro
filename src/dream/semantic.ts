@@ -1,10 +1,10 @@
 /**
- * The semantic (LLM) phase of the dream maintenance task (design §12.2, T12).
+ * The semantic (LLM) phase of the dream maintenance task.
  *
  * It runs after the mechanical phase, inside the same dream run: same file lock,
  * same heartbeat and one `dream_runs` row. That placement is deliberate: the
  * tier state machine has already settled in the mechanical phase, so this module
- * never evaluates or applies tier changes (R12/R13) and only consolidates text.
+ * never evaluates or applies tier changes () and only consolidates text.
  *
  * The phase performs three bounded jobs:
  *
@@ -24,9 +24,9 @@
  *    identical output writes no text but still marks the row summarized, so a
  *    repeat run does not spend another call. The write does not touch
  *    `updated_at`, which keeps the tier idle clock stable.
- * 3. **Project refresh (T13).** An injected refresher is called once — it costs
+ * 3. **Project refresh.** An injected refresher is called once — it costs
  *    no model call, so the model budget never gates it — and its indexed/error
- *    counts are recorded. Until T13 wires one, the absence is a warning.
+ *  counts are recorded. Until wires one, the absence is a warning.
  *
  * A rewritten memory must never keep the vector of its obsolete text: the merge
  * and summary batches re-embed the new `l0+"\n"+l1` before the transaction and
@@ -122,7 +122,7 @@ export interface SemanticDeps {
    * an embedder clears the row's vector instead of leaving a stale one.
    */
   embedder?: SemanticEmbedder | null
-  /** Project-index refresher injected by T13. */
+  /** Project-index refresher injected by. */
   projectRefresher?: (signal?: AbortSignal) => Promise<{ indexed: number; errors: string[] }>
   /** Clock override for tests; defaults to `Date.now`. */
   now?: () => number
@@ -203,7 +203,7 @@ const MAX_WARNINGS = 50
 /**
  * Kinds the semantic jobs never touch.
  *
- * `project_index` rows are generated from the repository by T13: they are
+ * `project_index` rows are generated from the repository by: they are
  * rewritten as a whole on every refresh, so merging or summarizing one would
  * fight that writer and spend model calls on generated text.
  */

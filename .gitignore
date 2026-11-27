@@ -1,28 +1,20 @@
-# 本地工具二进制，不入库
-tools/
-# 下载的第三方源码快照，不入库
-prep/scratch/
-prep/review/
+# Archives
 *.zip
 *.7z
 *.tgz
-# Node / Python 产物
+
+# Node / Python artifacts
 node_modules/
 __pycache__/
 *.pyc
-# 索引/缓存
-.cache/
-.ignore
 
-# scratch workspace
-.scratch/
-
-# 本地代理配置（仅本机），不入库
-.local-tool/
+# Editor / OS / logs
+*.log
+.DS_Store
 
 dist/
 
-# 本地运行时数据：数据库、Vault 密钥文件与导出文档，不入库
+# Local runtime data: database, vault key file and exported documents, not committed
 memory.db*
 vault-key.json
 exports/

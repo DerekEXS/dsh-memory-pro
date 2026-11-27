@@ -1,5 +1,5 @@
 ﻿/**
- * The mechanical (LLM-free) phase of the dream maintenance task (design §12.2).
+ * The mechanical (LLM-free) phase of the dream maintenance task.
  *
  * One run performs the cheap, deterministic upkeep of the memory database:
  *
@@ -9,7 +9,7 @@
  *    extractions;
  * 3. prune `memory_hits` rows older than `dream.hitRetentionDays`, because hit
  *    history exists to evaluate the tier windows, not as a permanent log;
- * 4. evaluate and apply the three-tier transitions of design §7 in one
+ * 4. evaluate and apply the three-tier transitions in one
  *    transaction, so a batch is atomic and one failure cannot leave half the
  *    memories moved;
  * 5. run `EXPLAIN QUERY PLAN` over the tier/status scans the plugin depends on
@@ -19,12 +19,12 @@
  *    table so the schedule survives restarts. A failed vacuum (another writer
  *    holds the file) is a warning, not a failure: the rest of the run has
  *    already committed and the vacuum is retried next time;
- * 7. mirror the L3 pool into the optional cold vector index (M8) when one is
+ * 7. mirror the L3 pool into the optional cold vector index when one is
  *    wired. The mirror is a cache of `{id, vector, signature}` beside the
  *    authoritative SQLite rows; a sync or staleness problem is a warning, not a
  *    failed run, and the L3 pool keeps working without it.
  *
- * The semantic phase (dedupe, supersede, rewriting — T12) is layered on top of
+ * The semantic phase (dedupe, supersede, rewriting) is layered on top of
  * this by the caller; this module never calls a model and never needs a network.
  * Errors are thrown: the dream runner records them on the `dream_runs` row and
  * releases the cross-process lock.
@@ -95,7 +95,7 @@ export interface DreamStats {
   /** Non-fatal findings, chiefly query-plan self-check warnings. */
   warnings: string[]
   /**
-   * Cold-mirror state after the run (Task 19/M8), when one was wired. The
+   * Cold-mirror state after the run, when one was wired. The
    * mirror is optional and its sync may fail; that is a warning above, never a
    * failed run.
    */
@@ -109,7 +109,7 @@ export interface DreamStats {
   }
   /**
    * Report of the semantic (LLM) phase that runs after this one, when the
-   * runner was given one (T12). Absent when the phase is disabled, not wired,
+   * runner was given one. Absent when the phase is disabled, not wired,
    * or failed as a whole; a failure is reported in {@link warnings}.
    */
   semantic?: SemanticStats
@@ -124,7 +124,7 @@ export interface MechanicalConfig {
   /** Event time override; defaults to now. */
   now?: number
   /**
-   * Optional cold vector mirror (Task 19/M8). Wired only when
+   * Optional cold vector mirror. Wired only when
    * `retrieval.cold.enabled`; after the tier batch the run mirrors the L3 pool
    * into it. A failure is a warning and never fails the run.
    */
@@ -141,10 +141,10 @@ export interface MechanicalConfig {
 /** Milliseconds in one day; the database stores epoch milliseconds. */
 const DAY_MS = 86_400_000
 
-/** Default hit retention from design §7.2. */
+/** Default hit retention in days. */
 const DEFAULT_HIT_RETENTION_DAYS = 180
 
-/** Default vacuum interval from design §12.2. */
+/** Default vacuum interval in days. */
 const DEFAULT_VACUUM_EVERY_DAYS = 7
 
 /** Default decay window of the role lifecycle, in days. */

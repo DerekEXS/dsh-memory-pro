@@ -204,7 +204,7 @@ test('save three memories, search one, record hits and report stats', async () =
     assert.equal(
       found.diagnostics.maxVectorScore,
       0,
-      'the R8 evidence is visible even when the vector path is degraded',
+      'the absolute evidence is visible even when the vector path is degraded',
     )
     assert.equal(found.diagnostics.l3Consulted, false)
     assert.equal(found.diagnostics.l3HasRelevantSignal, false)

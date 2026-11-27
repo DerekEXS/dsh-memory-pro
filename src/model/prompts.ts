@@ -1,5 +1,5 @@
 ﻿/**
- * Prompts of the extraction model (design §8).
+ * Prompts of the extraction model.
  *
  * The extractor is a one-shot JSON producer: one system prompt describes the
  * candidate schema and the admission rules, and the user turn carries the

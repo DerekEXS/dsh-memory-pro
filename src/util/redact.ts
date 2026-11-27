@@ -1,5 +1,5 @@
 /**
- * Secret detection and redaction for the extraction write path (design §8.1/§11.5).
+ * Secret detection and redaction for the extraction write path.
  *
  * The extractor must never see a credential: a conversation fragment is scanned
  * before it reaches the model, every hit is offered to the vault (when one is
@@ -17,7 +17,7 @@
  *    reports how many captures fell back (`degraded`), never why or with what
  *    value, so a vault outage costs one value-free warning per batch.
  *
- * Detection is regex-first plus two bounded heuristics (design §11.5.1): a few
+ * Detection is regex-first plus two bounded heuristics: a few
  * contextual rules for credentials that carry no recognizable prefix, a
  * Shannon-entropy rule for base64-ish tokens, and a bounded span for a PEM
  * header whose END line never arrives. The heuristics are intentionally
@@ -44,7 +44,7 @@ export interface SecretHit {
 }
 
 /**
- * Automatic vault capture, supplied by the vault milestone (T15).
+ * Automatic vault capture, supplied by the vault milestone.
  *
  * Implementations resolve with a placeholder such as `{{vault:<id>}}`. Rejecting
  * (or resolving with something unusable) makes {@link replaceSecrets} fall back
@@ -182,7 +182,7 @@ const ENTROPY_TOKEN = /[A-Za-z0-9+/=_-]{20,}/g
  *
  * Memory ids are UUID v7, so a conversation routinely quotes a value whose
  * entropy alone looks random. It is an identifier, not a credential, and the
- * entropy rule must leave it alone (R16e); the prefixed credential patterns
+ * entropy rule must leave it alone; the prefixed credential patterns
  * above are still free to match text that really is a secret.
  */
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -197,7 +197,7 @@ interface ProtectedSpan {
  * Spans occupied by `{{vault:<id>}}` placeholders.
  *
  * A stored placeholder is already the safe form of a secret: replacing it again
- * would corrupt the reference (R16e), so every rule skipped by
+ * would corrupt the reference, so every rule skipped by
  * {@link scanSecrets} and by the entropy heuristic ignores a candidate that
  * overlaps one of these spans. The placeholder syntax is matched with the exact
  * documented id alphabet.
@@ -240,7 +240,7 @@ function shannonEntropy(value: string): number {
 }
 
 /**
- * Find random-looking credential candidates (design §11.5.1 entropy rule).
+ * Find random-looking credential candidates.
  *
  * The text is scanned in bounded windows so one enormous input cannot make the
  * heuristic quadratic; the windows overlap by more than the minimum token
@@ -273,7 +273,7 @@ function entropyHits(text: string): SecretHit[] {
       if (shannonEntropy(value) < ENTROPY_MIN_BITS) continue
       const start = windowStart + match.index
       const end = start + value.length
-      // R16e: a placeholder already stands for a vaulted secret and a canonical
+      // a placeholder already stands for a vaulted secret and a canonical
       // UUID is an identifier, so neither may be redacted by this heuristic.
       if (CANONICAL_UUID.test(value)) continue
       if (protectedSpans.some((span) => start < span.end && span.start < end)) continue
@@ -333,7 +333,7 @@ function unterminatedPemHits(text: string, found: readonly SecretHit[]): SecretH
 export function scanSecrets(text: string): SecretHit[] {
   if (typeof text !== 'string' || text === '') return []
 
-  // R16e: a `{{vault:<id>}}` placeholder is already the safe form of a secret.
+  // a `{{vault:<id>}}` placeholder is already the safe form of a secret.
   // No rule may match inside one, not just the entropy heuristic (whose ids can
   // look like a prefixed credential), so the spans are hoisted out of the rule
   // loop and every candidate that overlaps one is dropped.

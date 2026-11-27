@@ -1,5 +1,5 @@
 /**
- * Hit recording for the three-tier memory state machine (design §7.2, R9).
+ * Hit recording for the three-tier memory state machine.
  *
  * A "hit" is the event that moves a memory around the tiers, so the recording
  * must be exactly one row in `memory_hits` plus the counters on the memory row.

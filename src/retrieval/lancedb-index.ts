@@ -1,5 +1,5 @@
 /**
- * Optional LanceDB cold mirror (Task 19, M8).
+ * Optional LanceDB cold mirror.
  *
  * `@lancedb/lancedb` is an **optional** native dependency (declared in
  * `optionalDependencies`, never required by the package, the test suite or CI)
@@ -23,7 +23,7 @@
  * instead of looking empty; if the table cannot be opened or counted, the
  * persisted count is reported with `ok: false` and a fixed reason.
  *
- * The `_distance` LanceDB returns is used for candidate *ordering only*. R10's
+ * The `_distance` LanceDB returns is used for candidate *ordering only*. The
  * absolute L3 gate is computed by the pipeline from the exact vectors stored in
  * SQLite, so an API/metric difference in a future LanceDB release cannot change
  * whether a memory is judged relevant.

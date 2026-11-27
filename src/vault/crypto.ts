@@ -1,5 +1,5 @@
 /**
- * Cryptographic primitives of the memory vault (design §11.2, §19.1-1).
+ * Cryptographic primitives of the memory vault.
  *
  * The vault keeps a random 32-byte master key (`MK`) that encrypts every entry
  * with AES-256-GCM. `MK` is wrapped by a key-encryption key derived from the
@@ -37,7 +37,7 @@ const NONCE_BYTES = 12
 const TAG_BYTES = 16
 
 /**
- * Default scrypt cost parameter (2^17, design §11.2) when a key file does not
+ * Default scrypt cost parameter (2^17) when a key file does not
  * say otherwise. The cost is persisted per key file, so changing this constant
  * never makes an existing vault unreadable.
  */

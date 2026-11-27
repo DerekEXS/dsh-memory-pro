@@ -118,7 +118,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
  * Schema v2: `memories.pinned`.
  *
  * A pinned memory is exempt from every automatic tier transition and is
- * reported by the UI as manually promoted to L1 (design §7.3). The column is
+ * reported by the UI as manually promoted to L1. The column is
  * added with a constant default, which is what lets `ALTER TABLE` fill existing
  * rows without a table rewrite on SQLite.
  */
@@ -142,7 +142,7 @@ ALTER TABLE memories ADD COLUMN summarized_at INTEGER;
 
 /**
  * Schema v4: bring rows written by the first project-index build up to the
- * current contract (R14a, R14b, R14d, T13 FTS body).
+ * current contract ( FTS body).
  *
  * Three data rewrites run in one migration:
  *
@@ -225,7 +225,7 @@ function normalizeProjectKeysV4(db: DatabaseSync): void {
 type MigrationStep = string | ((db: DatabaseSync) => void)
 
 /**
- * Schema v5: the final `vault_entries` shape (design §11.2/§11.3, T14).
+ * Schema v5: the final `vault_entries` shape.
  *
  * The vault ships with this migration: the AES-256-GCM ciphertext, its nonce and
  * tag live in SQLite, while the wrapped master key lives in `vault-key.json`.
@@ -284,7 +284,7 @@ SELECT id, COALESCE(label, ''), ciphertext, nonce, tag, created_at,
 }
 
 /**
- * Schema v6: vault entry metadata for automatic capture (design §11.5, T15).
+ * Schema v6: vault entry metadata for automatic capture.
  *
  * - `fingerprint`: keyed HMAC of the secret (never the secret), so the same
  *   credential detected twice reuses one entry and `vault_add`/auto-capture
@@ -409,7 +409,7 @@ function upgradeProjectIndexRoleV8(db: DatabaseSync): void {
  * v7's `WHEN pinned = 1 THEN 'core'` means every user pin in a database
  * upgraded from <= v6 carries `core`, so any predicate here would archive the
  * user's own pins. The constitution rows on this machine are cleaned once, by
- * id, as a rollout step (spec §6.3) — not by a rule that ships to other
+ * id, as a rollout step — not by a rule that ships to other
  * databases.
  *
  * Index rows (`kind = 'project_index'`) are pinned as a dream exemption, not as
@@ -438,8 +438,8 @@ const SQL_DROP_INVARIANT_GUARDS = `
 /**
  * Recreates the full-text index only over knowledge rows.
  *
- * `project_index` rows are file pointers: a large share of the indexed
- * characters, which is why an unrelated query matched them. They stay in
+ * `project_index` rows are file pointers and can dominate indexed text, which is why
+ * an unrelated query could match them. They stay in
  * `memories` (their `l2` is the only copy of files already deleted from disk) but
  * they must not be searchable.
  */
@@ -519,8 +519,8 @@ const SQL_CREATE_INVARIANT_GUARDS = `
  * repository.
  *
  * The full-text index stops indexing `project_index` rows. They are file pointers
- * whose `l2` holds a copy of the source text; they are a large share of the
- * the indexed characters, which is why an unrelated query still matched many rows.
+ * whose `l2` holds a copy of the source text; they can dominate the indexed
+ * characters, which is why an unrelated query could match many rows.
  * Their archive copies are the only remaining copy of files already deleted from
  * disk, so nothing here removes them.
  *
@@ -570,11 +570,11 @@ const SQL_CREATE_INVARIANT_GUARDS = `
  * File pointers are excluded. They are also `role='broad'`, but that role is written by
  * the project scanner (deliberately, per v0.2.1), not derived by the v7 backfill — and
  * they never travelled on the crossScope channel anyway, since the injection path filters
- * the kind out. Sweeping them  gave inert rows a cross-project meaning the
+ * the kind out. Sweeping them gave inert rows a cross-project meaning the
  * scanner then contradicted on its next run, because it recreates them as
  * `role='broad'` + `visibility='project'`.
  *
- * `relevance_calibration` is dropped for the reason recorded in the v0.5.0 design: the
+ * `relevance_calibration` is dropped for the reason recorded in the: the
  * relevance floor is now a coverage anchor OR a deliberately conservative constant
  * cosine floor, so a per-signature calibrated table is unnecessary — and its absence
  * removes the "signature changed but nobody recalibrated" failure mode.
@@ -601,7 +601,7 @@ function upgradePointerVisibilityV15(db: DatabaseSync): void {
 function upgradeVisibilityV14(db: DatabaseSync): void {
   // File pointers are excluded on purpose. They are also `role='broad'`, but their
   // visibility is inert — retrieval filters the kind out entirely — and sweeping them
-  //  gives them a cross-project meaning nobody asked for, which the next
+  // gives them a cross-project meaning nobody asked for, which the next
   // consumer to trust `visibility` would inherit. The scanner also re-creates them as
   // `broad`+`project` on every run, so including them made "broad implies shared" a
   // rule that the code violates by design.
@@ -732,7 +732,7 @@ function upgradeBasisV16(db: DatabaseSync): void {
  *
  * A turn is identified by the last user message in it, which is the boundary the collector uses.
  * Without this, every turn-stopping re-reads the same user message, and because the assistant tail
- * keeps growing the message set keeps growing too — in a measured session, one turn was
+ * keeps growing the message set keeps growing too — observed in a session, one turn was
  * extracted repeatedly and produced several rows.
  *
  * `session_watermarks` is the fast path (skip the extraction call entirely); `extracted_turns` is
@@ -789,7 +789,7 @@ function readSchemaVersion(db: DatabaseSync): number {
 /**
  * Bring the database schema up to `to`, applying every pending migration in a
  * single transaction. Calling it on an already-current database is a no-op, so
- * opening the store repeatedly is safe (design §6).
+ * opening the store repeatedly is safe.
  *
  * The version is read only after `BEGIN IMMEDIATE` acquires the write lock, and
  * the newer-than-supported check runs under that same lock. Two concurrent opens

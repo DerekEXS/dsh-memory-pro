@@ -18,7 +18,7 @@ function expandHome(value: string): string {
 
 /**
  * Resolve the configured data directory. An empty value falls back to
- * `<DSH_HOME>/memory-pro` (design §5.3); `DSH_HOME` comes from the environment
+ * `<DSH_HOME>/memory-pro`; `DSH_HOME` comes from the environment
  * and otherwise defaults to `~/.dsh`.
  *
  * @param configured Configured directory, possibly empty.

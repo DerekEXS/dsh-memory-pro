@@ -1,5 +1,5 @@
 /**
- * Vault entry operations (design sections 11.3-11.5, T15).
+ * Vault entry operations.
  *
  * This module is the only writer of `{{vault:<id>}}` placeholders and the only
  * place a plaintext secret leaves the vault:
@@ -13,13 +13,13 @@
  *   returns plaintext for the exact `allowed-once` grant;
  * - `exportVault`/`importVault` move entries between machines under a fresh
  *   passphrase-derived key; the model-callable export and delete tools are
- *   approval-gated exactly like reveal (R17a), while the settings UI calls the
+ *   approval-gated exactly like reveal, while the settings UI calls the
  *   internal operations of this module directly (the user is acting).
  *
  * Plaintext values are kept in local variables only: no function here logs a
  * secret, puts one into an audit row, an error message or a returned summary.
  * `resolvePlaceholders` never expands anything: injection and tool results keep
- * the placeholder verbatim (R16d).
+ * the placeholder verbatim.
  */
 import type { DatabaseSync } from 'node:sqlite'
 import { recordAudit } from '../store/audit.ts'
@@ -56,13 +56,13 @@ import { findPlaceholders, makePlaceholder } from './placeholders.ts'
 
 export { fingerprintOf }
 // The user-authoritative allowlist writer lives in the store; re-exported here so
-// the T16 UI (and the tests) can reach it beside the rest of the vault API (R17b).
+// the UI (and the tests) can reach it beside the rest of the vault API.
 export { setVaultAllowlist }
 
-/** Default request timeout of `vault_use`, in milliseconds (R16b). */
+/** Default request timeout of `vault_use`, in milliseconds. */
 export const VAULT_USE_TIMEOUT_MS = 10_000
 
-/** Largest response body snippet `vault_use` reads, in bytes (R16b). */
+/** Largest response body snippet `vault_use` reads, in bytes. */
 export const VAULT_USE_BODY_LIMIT = 64 * 1024
 
 /** HTTP methods `vault_use` may send. */
@@ -82,7 +82,7 @@ export function vaultEntryAad(id: string): Buffer {
   return Buffer.from(`vault:${id}:v1`, 'utf8')
 }
 
-/** AAD of the encrypted export envelope (design section 11.2 export form). */
+/** AAD of the encrypted export envelope (export form). */
 const EXPORT_AAD = Buffer.from('vault-export:v1', 'utf8')
 
 /** Version of the plaintext document inside an export blob. */
@@ -226,12 +226,12 @@ export interface VaultApprovalAsk {
 }
 
 /**
- * Ask the DSH approval service exactly once (R17a/R17d).
+ * Ask the DSH approval service exactly once.
  *
  * A grant is the single exact value `allowed-once`; a missing service or agent,
  * a throwing service, any other answer, and an already-aborted signal all fail
  * closed. The signal is forwarded so an aborted tool call withdraws the prompt
- * instead of leaving it pending (R17d).
+ * instead of leaving it pending.
  *
  * @param ask Approval service, agent, tool identity, reason and signal.
  * @returns The grant (`allowed-once`).
@@ -366,7 +366,7 @@ export function fingerprintVaultSecret(
 // Automatic capture
 // ---------------------------------------------------------------------------
 
-/** Automatic vault capture handed to the T10 extraction pipeline. */
+/** Automatic vault capture handed to the extraction pipeline. */
 export interface AutoCapture {
   capture(secret: { value: string; pattern: string; context?: string }): Promise<string>
 }
@@ -384,7 +384,7 @@ export interface AutoCaptureDeps {
 }
 
 /**
- * Build the automatic capture hook (R16f).
+ * Build the automatic capture hook.
  *
  * A captured secret is stored once: the same value (by keyed fingerprint, or by
  * plaintext comparison when the runtime cannot fingerprint) reuses its entry and
@@ -656,7 +656,7 @@ function redactResponseBody(body: string, secret: string): string {
  * (including its port) must be listed on the entry. The secret is substituted
  * into the URL and header values in memory only, and the **substituted** URL is
  * parsed again and must keep the same protocol and host, carry no userinfo and
- * match the allowlisted host (R17c). The response excerpt is redacted (exact
+ * match the allowlisted host. The response excerpt is redacted (exact
  * value plus scanner hits) and its content type sanitized, the redirect mode is
  * `manual` (3xx never followed), the timeout is bounded and at most
  * {@link VAULT_USE_BODY_LIMIT} bytes of the body are read. 3xx/4xx/5xx are
@@ -713,7 +713,7 @@ export async function httpVaultUse(
 
   const suppliedHeaders = stringHeaders(input.headers)
   if (suppliedHeaders === null) throw reject({ host }, 'invalid-headers')
-  // An already-aborted call must not prompt a fetch or open a secret (R17d).
+  // An already-aborted call must not prompt a fetch or open a secret.
   if (isAborted(input.signal)) throw reject({ host }, 'cancelled')
 
   let secret: string
@@ -740,7 +740,7 @@ export async function httpVaultUse(
     headers[name] = value.split(SECRET_TOKEN).join(secret)
   }
   const targetUrl = rawUrl.split(SECRET_TOKEN).join(secret)
-  // R17c: a secret may expand into URL syntax (`@`, `/`, `:`), so the template
+  // a secret may expand into URL syntax (`@`, `/`, `:`), so the template
   // that passed the allowlist is not proof of where the request actually goes.
   // Re-parse the substituted URL and require the same protocol and host, no
   // userinfo, and therefore the same allowlisted destination.
@@ -840,7 +840,7 @@ export interface RevealDeps {
   toolName: string
   /** Exact tool call, when the caller has one. */
   callId?: string
-  /** Tool execution signal; aborts the pending prompt (R17d). */
+  /** Tool execution signal; aborts the pending prompt. */
   signal?: AbortSignal
   /** Clock override. */
   now?: () => number
@@ -849,7 +849,7 @@ export interface RevealDeps {
 }
 
 /**
- * Reveal one secret after a fresh DSH approval (R16c/R17d).
+ * Reveal one secret after a fresh DSH approval.
  *
  * Every call asks again - an entry's allowlist or automatic marker never skips
  * the prompt. The plaintext is opened only after an exact `allowed-once` answer;
@@ -919,7 +919,7 @@ export async function revealVaultEntry(deps: RevealDeps, id: string): Promise<st
 // ---------------------------------------------------------------------------
 
 /**
- * Report the placeholder ids in `text` without ever expanding them (R16d).
+ * Report the placeholder ids in `text` without ever expanding them.
  *
  * Both modes - `inject` for the system prompt and `tool` for tool results - keep `{{vault:<id>}}` verbatim; only `vault_use` substitutes a secret, and only
  * inside its controlled request.
@@ -943,7 +943,7 @@ export function resolvePlaceholders(
 }
 
 // ---------------------------------------------------------------------------
-// Internal (non-tool) entry operations for the T16 UI
+// Internal (non-tool) entry operations for the UI
 // ---------------------------------------------------------------------------
 
 /** Collaborators of {@link removeVaultEntry}. */
@@ -956,10 +956,10 @@ export interface RemoveEntryDeps {
 }
 
 /**
- * Delete one entry as the user, without an approval prompt (T16 UI API).
+ * Delete one entry as the user, without an approval prompt (UI API).
  *
  * The model-callable `vault_delete` tool wraps this **after** its own DSH
- * approval (R17a). A settings page deleting an entry the user explicitly picked
+ * approval. A settings page deleting an entry the user explicitly picked
  * is acting for the user, so asking the user to approve their own action would
  * be a prompt no one can answer; the settings UI calls this directly. The
  * result and the audit row never carry a secret.
@@ -995,7 +995,7 @@ interface ExportSeams {
   now?: () => number
   /** Audit sink override; defaults to `audit_log` with `actor='vault'`. */
   audit?: VaultAuditSink
-  /** Tool execution signal; an aborted call reports `cancelled` (R17d). */
+  /** Tool execution signal; an aborted call reports `cancelled`. */
   signal?: AbortSignal
 }
 
@@ -1075,7 +1075,7 @@ function validScryptFactor(value: unknown): value is number {
  * Export every vault entry under a fresh passphrase-derived key.
  *
  * This is the internal operation: the model-callable `vault_export` tool asks
- * for approval first (R17a), while the T16 settings UI may call this directly
+ * for approval first, while the settings UI may call this directly
  * because the user is exporting their own vault. The document inside the
  * envelope holds plaintext entries in memory only: it is encrypted with
  * AES-256-GCM under `scrypt(passphrase, random salt)`, with the fixed AAD
@@ -1257,7 +1257,7 @@ function parseExportEntry(value: unknown): ExportEntry {
  *
  * This is the internal operation: the model-callable `vault_import` tool calls
  * it directly (import cannot disclose a secret, so it needs no approval) and
- * the T16 settings UI may call it for the user. The blob is decrypted with the
+ * the settings UI may call it for the user. The blob is decrypted with the
  * passphrase recorded in its envelope, then each entry is sealed with this
  * vault's master key and inserted with its allowlist, `auto` marker and
  * metadata. An entry is skipped when its id or its keyed fingerprint already

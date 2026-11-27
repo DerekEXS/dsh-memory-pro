@@ -586,7 +586,7 @@ test('readAgentMessages tolerates a session that cannot be read', () => {
 })
 
 test('only messages the user actually sent reach the extractor', () => {
-  // The host delivers its scaffolding as role:'user' with a producer tag: measured on a live
+  // The host delivers its scaffolding as role:'user' with a producer tag: observed in a
   // session, many user-role messages were host scaffolding rather than person-authored text. Filtering by
   // role alone fed the extractor the host's own text, and one skill description became an
   // active decision.

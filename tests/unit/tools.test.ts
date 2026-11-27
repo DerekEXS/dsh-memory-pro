@@ -933,7 +933,7 @@ test('injection.enabled=false suppresses the project block as well as the memory
     assert.equal(
       projectBlockText(results),
       undefined,
-      'the injection master switch covers the project block (R14c)',
+      'the injection master switch covers the project block',
     )
     assert.ok(
       !injectedTexts(results).some((text) => text.includes('<memory-context')),

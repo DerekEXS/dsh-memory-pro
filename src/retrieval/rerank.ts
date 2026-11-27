@@ -1,5 +1,5 @@
 /**
- * Rerank score blending and degradation (design §9/§19.1-3, Review Focus #5).
+ * Rerank score blending and degradation.
  *
  * Hybrid retrieval hands over fused candidates whose scores are already
  * normalized onto `[0, 1]`. The rerank provider re-scores the best `topN` of

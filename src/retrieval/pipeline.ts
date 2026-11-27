@@ -1,5 +1,5 @@
 /**
- * The memory retrieval pipeline (design §9, R8, R10): the one path every search
+ * The memory retrieval pipeline: the one path every search
  * takes, from query to ranked, hit-recorded memories.
  *
  * Order is fixed and each stage owns one decision:
@@ -24,12 +24,12 @@
  *    therefore survives; only its reported score is decayed and its rank moves.
  *
  * L2 → L3 fallback is gated by an **absolute** signal, not by the normalized
- * fused score (R8): the normalized best candidate is always 1, so a threshold
+ * fused score: the normalized best candidate is always 1, so a threshold
  * on it can never recognise "nothing matched". A search consults L3 when L2
  * produced no result *or* when neither the FTS pool had any hit nor the best
  * raw vector cosine reached `retrieval.minVectorSimilarity`.
  *
- * L3 is a cold pool with different semantics (R10): cold memories are neither
+ * L3 is a cold pool with different semantics: cold memories are neither
  * decayed nor judged by the normalized threshold. They are candidates when an
  * absolute signal exists — an FTS hit or a raw cosine at/above
  * `minVectorSimilarity` — then reranked/blended, MMR-ranked and cut by `limit`.
@@ -42,12 +42,12 @@
  * configured dedupe window (`tiers.hitDedupWindowMinutes`), including L3
  * revivals.
  *
- * Optional cold mirror (Task 19/M8): when a working LanceDB mirror is wired
+ * Optional cold mirror: when a working LanceDB mirror is wired
  * (`deps.coldIndex`), the L3 vector *candidate ids* come from the mirror. Before
  * fusion the ids are re-checked against SQLite with the **same** scope/project/
  * kind/status/tier predicate as the L3 pool, and their score is the exact cosine
  * of the stored vector — the mirror's own distance is never a relevance gate
- * (R10). A mirror that is empty, stale, unhealthy, mismatched or failing hands
+ * A mirror that is empty, stale, unhealthy, mismatched or failing hands
  * the pool back to the hybrid L3 scan and is reported through
  * `diagnostics.cold`; an empty mirror before the first dream is `cold-empty`,
  * not a fallback. L1/L2 never use the mirror, and the SQLite rows are still the
@@ -88,7 +88,7 @@ export interface PipelineConfig {
   importanceWeight: number
   /** MMR relevance/diversity trade-off, in `[0, 1]`. */
   mmrLambda: number
-  /** Absolute vector cosine that counts as a relevant signal (R8 gate). */
+  /** Absolute vector cosine that counts as a relevant signal. */
   minVectorSimilarity: number
   /** Rerank share of the blended score, in `[0, 1]`. */
   blendWeight: number
@@ -108,7 +108,7 @@ export interface PipelineDeps {
   /** Vector index, normally `createBruteForceIndex({ signature })`. */
   vectorIndex: VectorIndex
   /**
-   * Optional L3 vector mirror (Task 19/M8). When it is a working `lancedb`
+   * Optional L3 vector mirror. When it is a working `lancedb`
    * index, the L3 pool ranks its vector candidates through the mirror and
    * fuses them with the L3 FTS pool; every failure or empty answer falls back
    * to the existing hybrid L3 scan. L1/L2 never use it.
@@ -209,7 +209,7 @@ export interface SearchDiagnostics {
   /** Returned L3 ids of a signalled fallback; candidates for promotion back to L2. */
   revivedFromL3: string[]
   /**
-   * Which cold-mirror path shaped the vector candidates (Task 19/M8):
+   * Which cold-mirror path shaped the vector candidates:
    * `lancedb` served them, `fallback` was attempted and the hybrid L3 scan took
    * over, `empty` means the mirror is wired but holds no entries yet,
    * `bruteforce` is the dependency-free adapter (not served by retrieval), and
@@ -428,7 +428,7 @@ function normOf(vector: Float32Array): number {
 /**
  * Cosine similarity between a query and one stored vector.
  *
- * Used instead of a mirror adapter's own distance/score so the R10 absolute
+ * Used instead of a mirror adapter's own distance/score so the absolute
  * signal is measured on authoritative SQLite vectors.
  *
  * @param query Query vector.
@@ -663,7 +663,7 @@ export function createPipeline(
    *
    * 1. a search filter can never be bypassed by a mirror row from another scope
    *    or project (the mirror may be stale or simply broader than the filter);
-   * 2. the R10 absolute signal is measured on the authoritative vectors, not on
+   * 2. the absolute signal is measured on the authoritative vectors, not on
    *    LanceDB's unverified `_distance` approximation;
    * 3. an archived/promoted/deleted row never reaches fusion, so it cannot
    *    consume the caller's result quota.
@@ -1122,7 +1122,7 @@ export function createPipeline(
     }
 
     // The absolute-signal gate is the only relevance judgment L3 receives
-    // (R10): without it the search answers nothing rather than returning weak
+    // without it the search answers nothing rather than returning weak
     // L2 candidates, and no hit or revival is recorded.
     let items: SearchItem[] = []
     let revivedFromL3: string[] = []
@@ -1148,7 +1148,7 @@ export function createPipeline(
       if (!reasons.includes(HIT_RECORD_FAILED)) reasons.push(HIT_RECORD_FAILED)
     }
 
-    // `l2 ?? l3`: when L2 was searched its signal is the R8 evidence, even if
+    // `l2 ?? l3`: when L2 was searched its signal is the absolute evidence, even if
     // L3 ended up answering; an explicit L3 search reports L3's own signal.
     const primary = l2 ?? l3
 

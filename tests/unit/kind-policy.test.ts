@@ -5,7 +5,7 @@
  * because that destroys the record of what was believed at the time. A kind that records what
  * is true now can, because the change itself is the information.
  *
- * The failure propagated through exactly the operation this forbids — a incorrect `decision`
+ * The failure propagated through exactly the operation this forbids — an invented `decision`
  * whose text was merged into and kept the old row's authority.
  */
 import { test } from 'node:test'

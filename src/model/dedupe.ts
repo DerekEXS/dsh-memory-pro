@@ -1,5 +1,5 @@
 /**
- * Dedupe and admission decisions for the extraction write path (design §8.1).
+ * Dedupe and admission decisions for the extraction write path.
  *
  * One extracted candidate can be new, a restatement of something already
  * stored, a richer version of it, or a correction that replaces it. The vector

@@ -314,7 +314,7 @@ test('syncProjectIndex inserts one searchable project_index row per file', async
       assert.equal(row.scope, 'project')
       assert.equal(row.tier, 2)
       assert.equal(row.status, 'active')
-      assert.equal(row.pinned, 1, 'a project pointer is pinned so dream never demotes it (R14b)')
+      assert.equal(row.pinned, 1, 'a project pointer is pinned so dream never demotes it')
       assert.equal(row.importance, 0.4)
       assert.equal(row.confidence, 0.9)
       assert.deepEqual(JSON.parse(row.tags), ['project'])
@@ -785,7 +785,7 @@ test('readProjectRoots normalizes and dedupes a registry written by an older bui
 })
 
 test('the v4 migration makes a legacy raw-cwd project row visible to the injector', async () => {
-  // A T9-style row: the key is the session cwd exactly as Windows reports it.
+  // A project-index row: the key is the session cwd exactly as Windows reports it.
   // Spell the path with a drive letter rather than converting the host's temp
   // dir: on POSIX a backslashed absolute path is a *relative* name, so resolving
   // it would prepend the cwd instead of matching the slash spelling.
