@@ -5,6 +5,81 @@ All notable changes to `dsh-memory-pro` are documented in this file.
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
+## 0.8.0 — 2026-11-29
+
+### Added
+
+- **Actor access control.** Model tools and injection derive scope, project and capability policy
+  from the live agent. Desktop roots are trusted; ACP workers, subagents and `write.projectOnly`
+  actors are restricted, with import/export disabled by default. `memory_import` is UI/internal-only
+  and refuses every model actor, including trusted roots; `memory_export` remains root/UI-only.
+  Stats reports actor-visible rows; whole-store reindex is root/UI-only.
+- **Two-layer evidence and summary model.** Original evidence (`l2`, grounding, session/message ids)
+  is immutable and searchable but never automatically injected. Automatic injection renders only
+  `l0`; `l1` detail is available through `memory_get` and detail views. Summaries can be revised with
+  an audit trail. Important decisions receive one-to-one `DEC-<uuid7>` / `EVD-<uuid7>` identifiers.
+- **Evidence-aware tools and UI.** `memory_get({ includeEvidence: true })` returns original evidence;
+  `memory_search` returns `evidenceMatch`, a bounded `evidenceSnippet`, and available DEC/EVD ids.
+  The Web UI can inspect evidence explicitly.
+- **Vault network and import policy.** `vault.use` supports explicit private-network/CIDR exceptions,
+  and `vault.importLimits` caps blob size, entry count, plaintext size and scrypt cost.
+- **Windows and native LanceDB CI jobs.** Workflow coverage is configured; this entry does not claim
+  that remote CI has run successfully.
+
+### Changed
+
+- Busy extraction sessions merge later turns in arrival order instead of overwriting a single parked
+  payload; `forceKeep` authorization is scoped to the message that requested it.
+- Injection deduplication uses host message identity; a new message with the same text is a new turn.
+- Decision injection remains forcibly disabled in v0.8.0, even when a persisted override asks for it.
+- `captureAssistant` and unused Vault/config switches are removed; explicit remember requests remain
+  the supported path for assistant evidence.
+- Restricted actors default to project-only reads/writes with delete/update/import/export off; an
+  explicit `access` block fails closed for omitted capability flags.
+- Machine rows (`project_index` / `thread_digest`) keep `pin_mode` NULL across import, so repeated
+  merges are no-ops; ordinary legacy pinned rows still land as `decaying`.
+- A redacted backup restore reports a value-free rewrite count, keeps stored original evidence when
+  only redaction differed, and recomputes `search_text` from the retained evidence.
+- Builds clean `dist/` before compilation, and `prepack` runs typecheck, tests, build and client check.
+
+### Fixed
+
+- Cross-process turn claims happen before memory writes inside the same transaction, preventing
+  duplicate batches; merged empty extractions claim every covered turn.
+- Unload drains extraction, Dream and project refresh work for at most five seconds, then defers
+  SQLite close instead of closing it under a writer.
+- Schema v18 removes `project_index` from FTS while preserving pointer rows and their `l2` bodies;
+  semantic evidence remains searchable.
+- MERGE re-embeds the final summary or clears the stale vector; visibility-only backup updates are
+  no longer skipped.
+- Model writes cannot create machine-managed kinds/roles, mutate pinned or machine rows, set
+  `visibility: "global"`, or cross into decision/event history with new evidence.
+- UI writes redact secrets and preserve evidence identity across kind-family changes; the UI cannot
+  create or promote a decision or set a machine-managed kind.
+- Vault auto-capture serializes duplicate checks and writes; `vault_use` rejects private, loopback
+  and link-local destinations by default; imports reject oversized or expensive envelopes early.
+- Project scans use `open -> fstat -> bounded read`; project refresh deduplicates per root; Dream
+  accounts for actual output and embedding budgets.
+- Anonymous root/subagent injection caches are isolated by ACL identity; decision rendering never
+  includes the original quote.
+- UI evidence is immutable, MERGE preserves evidence history and summary revisions, FTS kind
+  transitions remove stale postings, and an explicit null `basis` clears imported authority.
+- Merged extraction payloads claim every covered turn, mutation authorization runs inside the write
+  transaction, and encrypted imports reject excessive scrypt cost before decryption.
+- Redacted backup restores preserve original `l2`, grounding and evidence history; genuine evidence
+  conflicts roll back and report a value-free conflict count.
+- Project index and thread digest imports no longer rewrite `pin_mode` on every merge.
+
+### Security
+
+- `memory_export` keeps its existing plaintext-by-default behavior and does not gain an approval
+  prompt; whole-store export is root/UI-only.
+- `memory_import` is UI/internal-only: every model actor, including a trusted root, is refused with
+  `access-denied`, closing machine-row and authority forgery through backups.
+- Vault destinations are limited to globally routable unicast by default; NAT64, CGNAT/tailnet,
+  multicast and reserved ranges are rejected with explicit CIDR exceptions available.
+- Redaction is irreversible for detected spans; `project_index` rows are rebuilt by the next project
+  rescan, and redacting `l0`/`l1` can clear a stored vector, so run `memory_reindex` afterwards.
 ## 0.7.2 — 2026-11-27
 
 ### Fixed

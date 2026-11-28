@@ -61,7 +61,7 @@ interface Harness {
   /** Every warning the plugin logged through `ctx.logger`, in order. */
   warnings: string[]
   emitPreStep(payload?: unknown, decision?: unknown): Promise<unknown[]>
-  dispose(): void
+  dispose(): Promise<void>
 }
 
 const createdDirs: string[] = []
@@ -229,8 +229,8 @@ function makeHarness(
       }
       return results
     },
-    dispose() {
-      while (disposers.length > 0) disposers.pop()!()
+    async dispose() {
+      while (disposers.length > 0) await disposers.pop()!()
     },
   }
 }
@@ -336,7 +336,7 @@ test('apply registers all memory tools against a real database', async () => {
     )) as { id: string }
     assert.equal(typeof saved.id, 'string')
 
-    const found = (await get.execute({ id: saved.id }, {})) as {
+    const found = (await get.execute({ id: saved.id, includeEvidence: true }, {})) as {
       found: boolean
       memory: { l0: string; searchText: string }
     }
@@ -377,18 +377,26 @@ test('memory_save redacts secrets before storing a manual memory', async () => {
         l0: `The deploy key is ${secret}`,
         l1: `The credential was used as ${secret}.`,
         l2: `Full log line: key=${secret}`,
+        tags: ['deploy', `key-${secret}`],
+        provenance: {
+          note: `credential ${secret}`,
+          nested: [{ evidence: `sk-proj-MANUAL_SECRET_MARKER_0123456789` }],
+        },
       },
       {},
     )) as { id: string }
 
-    const found = (await get.execute({ id: saved.id }, {})) as {
+    const found = (await get.execute({ id: saved.id, includeEvidence: true }, {})) as {
       found: boolean
-      memory: { l0: string; l1: string; l2: string | null }
+      memory: { l0: string; l1: string; l2: string | null; tags: string[]; provenance: { note: string; nested: Array<{ evidence: string }> } }
     }
     assert.equal(found.found, true)
     assert.match(found.memory.l0, /\[REDACTED:openai-key\]/)
     assert.match(found.memory.l1, /\[REDACTED:openai-key\]/)
     assert.match(String(found.memory.l2), /\[REDACTED:openai-key\]/)
+    assert.match(found.memory.tags[1], /\[REDACTED:openai-key\]/)
+    assert.match(found.memory.provenance.note, /\[REDACTED:openai-key\]/)
+    assert.match(found.memory.provenance.nested[0].evidence, /\[REDACTED:openai-key\]/)
     assert.doesNotMatch(JSON.stringify(found.memory), /MANUAL_SECRET_MARKER/)
   } finally {
     harness.dispose()
@@ -407,16 +415,16 @@ test('tool render always returns text even when JSON cannot serialize the value'
   }
 })
 
-test('disposing the plugin closes the database connection', async () => {
+test('disposing the plugin refuses new tool work before database access', async () => {
   const harness = makeHarness()
   apply(harness.ctx, Config({ dataDir: makeDataDir() }))
   const save = harness.registered.get('memory_save')!
 
-  harness.dispose()
+  await harness.dispose()
 
   await assert.rejects(
     save.execute({ scope: 'user', kind: 'fact', l0: 'a', l1: 'b' }, {}),
-    /database is not open/i,
+    /memory plugin is stopping/i,
   )
 })
 
@@ -466,17 +474,14 @@ test('memory_pin fixes a memory at L1 and memory_unpin releases it', async () =>
 
     // A project index row's pinned flag is a dream exemption, not a user pin;
     // attempting to unpin it must say so instead of rendering "Unpinned".
-    const index = (await save.execute(
-      { scope: 'project', kind: 'project_index', projectKey: 'e:/repo', l0: 'I', l1: 'i' },
-      {},
-    )) as { id: string }
     const raw = openDb(dataDir)
     try {
-      raw.prepare('UPDATE memories SET pinned = 1 WHERE id = ?').run(index.id)
+      const index = saveMemory(raw, { scope: 'project', kind: 'project_index', projectKey: 'e:/repo', l0: 'I', l1: 'i' })
+      raw.prepare('UPDATE memories SET pinned = 1 WHERE id = ?').run(index)
+      await assert.rejects(unpin.execute({ id: index }, {}), /machine-managed/)
     } finally {
       raw.close()
     }
-    await assert.rejects(unpin.execute({ id: index.id }, {}), /cannot be unpinned/)
 
     assert.deepEqual(await pin.execute({ id: 'missing-id' }, {}), {
       pinned: false,
@@ -551,20 +556,24 @@ test('memory_restore refuses an already active memory and names its status', asy
   }
 })
 
-test('memory_restore refuses a project index row with its management reason', async () => {
+test('memory_restore refuses a project index row as machine-managed', async () => {
+  const dataDir = makeDataDir()
   const harness = makeHarness()
-  apply(harness.ctx, Config({ dataDir: makeDataDir() }))
+  apply(harness.ctx, Config({ dataDir }))
   try {
-    const save = harness.registered.get('memory_save')!
     const restore = harness.registered.get('memory_restore')!
-    const index = (await save.execute(
-      { scope: 'project', kind: 'project_index', projectKey: 'e:/repo', l0: 'Index', l1: 'i' },
-      {},
-    )) as { id: string }
+    const raw = openDb(dataDir)
+    let index: string
+    try {
+      index = saveMemory(raw, { scope: 'project', kind: 'project_index', projectKey: 'e:/repo', l0: 'Index', l1: 'i' })
+      raw.prepare("UPDATE memories SET status = 'archived' WHERE id = ?").run(index)
+    } finally {
+      raw.close()
+    }
 
-    await assert.rejects(restore.execute({ id: index.id }, {}), /managed by the scanner/)
+    await assert.rejects(restore.execute({ id: index }, {}), /machine-managed/)
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
@@ -604,11 +613,11 @@ test('memory_save can pin in one call and rejects role core', async () => {
     )
     await assert.rejects(
       save.execute({ scope: 'global', kind: 'project_index', l0: 'x', l1: 'y', pin: true }, {}),
-      /pin/,
+      /model cannot create/,
     )
     await assert.rejects(
       save.execute({ scope: 'global', kind: 'thread_digest', l0: 'x', l1: 'y', pin: true }, {}),
-      /pin/,
+      /model cannot create/,
     )
   } finally {
     harness.dispose()
@@ -933,7 +942,7 @@ test('injection.enabled=false suppresses the project block as well as the memory
     assert.equal(
       projectBlockText(results),
       undefined,
-      'the injection master switch covers the project block',
+      'the injection master switch covers the project block (R14c)',
     )
     assert.ok(
       !injectedTexts(results).some((text) => text.includes('<memory-context')),
@@ -989,15 +998,22 @@ test('a step without a session cwd injects no project block', async () => {
   }
 })
 
-test('memory_search output schema documents every cold-mirror path', () => {
+test('memory_search output schema documents cold paths and omits provenance', () => {
   const harness = makeHarness()
   try {
     apply(harness.ctx, Config({ dataDir: makeDataDir() }))
     const search = harness.registered.get('memory_search')
     assert.ok(search)
     const output = search.output as {
-      schema: { properties: { diagnostics: { properties: { cold: { enum: string[] } } } } }
+      schema: {
+        properties: {
+          items: { items: { properties: Record<string, unknown>; additionalProperties: boolean } }
+          diagnostics: { properties: { cold: { enum: string[] } } }
+        }
+      }
     }
+    assert.equal('provenance' in output.schema.properties.items.items.properties, false)
+    assert.equal(output.schema.properties.items.items.additionalProperties, false)
     assert.deepEqual(output.schema.properties.diagnostics.properties.cold.enum, [
       'lancedb',
       'bruteforce',

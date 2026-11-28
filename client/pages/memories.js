@@ -29,6 +29,8 @@ const {
   NumberInput,
   Select,
   Badge,
+  EvidenceIds,
+  evidenceIdsOf,
   DataTable,
   Pagination,
   Modal,
@@ -123,8 +125,63 @@ function orNone(t, value) {
   return value === undefined || value === null || value === '' ? t('none') : String(value)
 }
 
+/** Bound a Host-supplied evidence snippet without splitting a surrogate pair. */
+function evidenceSnippetText(value) {
+  if (typeof value !== 'string') return ''
+  const text = value.replace(/\s+/g, ' ').trim()
+  const limit = 200
+  if (text.length <= limit) return text
+  const code = text.charCodeAt(limit - 1)
+  return `${text.slice(0, code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit)}…`
+}
+
 /**
- * Detail dialog of one memory: full text, provenance, hits, edit and delete.
+ * Keep evidence bodies out of the default provenance view. Source pointers and
+ * summary revision metadata remain visible; only known original-text fields
+ * are removed until the reader explicitly opens the evidence pane.
+ */
+function summaryProvenance(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return {}
+  const omitted = new Set(['grounding', 'speakerEvidence', 'evidence', 'originalEvidence'])
+  const summary = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (!omitted.has(key)) summary[key] = entry
+  }
+  return summary
+}
+
+/** Extract original text from the Remote detail shape, with forward-compatible fallbacks. */
+function evidenceTextOf(response) {
+  const source = response !== null && typeof response === 'object' ? response : {}
+  const memory = source.memory !== null && typeof source.memory === 'object' ? source.memory : source
+  if (typeof memory.l2 === 'string') return memory.l2
+  if (typeof memory.evidence === 'string') return memory.evidence
+  if (typeof memory.evidence?.text === 'string') return memory.evidence.text
+  const provenance =
+    memory.provenance !== null && typeof memory.provenance === 'object' ? memory.provenance : {}
+  return typeof provenance.grounding === 'string' ? provenance.grounding : null
+}
+
+/** Summary cell with optional DEC/EVD identifiers and a bounded evidence snippet. */
+function MemoryResultCell(props) {
+  const row = props.row
+  const ids = evidenceIdsOf(row)
+  const snippet = evidenceSnippetText(row.evidenceSnippet)
+  return h(
+    'div',
+    { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+    h('div', null, row.l0, row.pinned ? h(Badge, { tone: 'on' }, props.t('pinned')) : null),
+    ids.decisionId === undefined && ids.evidenceId === undefined
+      ? null
+      : h('div', { style: styles.cardMeta }, h(EvidenceIds, { t: props.t, item: row })),
+    snippet === ''
+      ? null
+      : h('p', { style: styles.hint }, `${props.t('evidenceSnippetLabel')}: ${snippet}`),
+  )
+}
+
+/**
+ * Detail dialog of one memory: summary, provenance, evidence, hits, edit and delete.
  */
 function MemoryDetail(props) {
   const t = props.t
@@ -148,19 +205,64 @@ function MemoryDetail(props) {
   const [confirmingPin, setConfirmingPin] = React.useState(false)
   const [pinning, setPinning] = React.useState(false)
   const [pinMode, setPinMode] = React.useState('decaying')
+  const [evidenceOpen, setEvidenceOpen] = React.useState(false)
+  const [evidenceLoading, setEvidenceLoading] = React.useState(false)
+  const [evidenceFailure, setEvidenceFailure] = React.useState(null)
+  const [evidenceText, setEvidenceText] = React.useState(null)
+  const evidenceRequest = React.useRef(0)
+
+  // The selected memory can change while this dialog stays mounted. Never
+  // carry a previously opened evidence body into the next memory's detail.
+  React.useEffect(() => {
+    evidenceRequest.current += 1
+    setEvidenceOpen(false)
+    setEvidenceLoading(false)
+    setEvidenceFailure(null)
+    setEvidenceText(null)
+    return () => {
+      evidenceRequest.current += 1
+    }
+  }, [id])
 
   React.useEffect(() => {
     if (data === undefined) return
     setDraft({
       l0: data.l0,
       l1: data.l1,
-      l2: data.l2 === null ? '' : data.l2,
       tags: tagsText(data.tags),
       importance: data.importance,
       kind: data.kind,
     })
     setEditing(false)
   }, [data])
+
+  /** Fetch the immutable original only after an explicit reader action. */
+  const loadEvidence = async () => {
+    const request = evidenceRequest.current + 1
+    evidenceRequest.current = request
+    setEvidenceOpen(true)
+    setEvidenceLoading(true)
+    setEvidenceFailure(null)
+    try {
+      const response = await callRemote(remote, ready, 'getMemory', [{ id, includeEvidence: true }], t)
+      if (request !== evidenceRequest.current) return
+      setEvidenceText(evidenceTextOf(response))
+    } catch (failure) {
+      if (request === evidenceRequest.current) setEvidenceFailure(failure)
+    } finally {
+      if (request === evidenceRequest.current) setEvidenceLoading(false)
+    }
+  }
+
+  const toggleEvidence = () => {
+    if (!evidenceOpen) {
+      void loadEvidence()
+      return
+    }
+    evidenceRequest.current += 1
+    setEvidenceLoading(false)
+    setEvidenceOpen(false)
+  }
 
   const startEdit = () => {
     setNotice(null)
@@ -186,8 +288,6 @@ function MemoryDetail(props) {
       const patch = { id }
       if (draft.l0 !== data.l0) patch.l0 = draft.l0
       if (draft.l1 !== data.l1) patch.l1 = draft.l1
-      const fullText = draft.l2 === '' ? null : draft.l2
-      if (fullText !== data.l2) patch.l2 = fullText
       if (parseTags(draft.tags).join(',') !== (data.tags || []).join(',')) patch.tags = parseTags(draft.tags)
       if (draft.importance !== data.importance) patch.importance = draft.importance
       if (draft.kind !== data.kind) patch.kind = draft.kind
@@ -351,11 +451,6 @@ function MemoryDetail(props) {
         value: draft.l1,
         onChange: (event) => patch('l1', event.target.value),
       })),
-      h(Field, { label: t('l2Label') }, h('textarea', {
-        style: styles.textarea,
-        value: draft.l2,
-        onChange: (event) => patch('l2', event.target.value),
-      })),
       h(
         'div',
         { style: styles.grid },
@@ -378,6 +473,8 @@ function MemoryDetail(props) {
       ),
     )
   } else {
+    const ids = evidenceIdsOf(data)
+    const provenance = summaryProvenance(data.provenance)
     body = h(
       React.Fragment,
       null,
@@ -388,12 +485,22 @@ function MemoryDetail(props) {
         h('span', null, data.l0),
         h('span', { style: styles.muted }, t('l1Label')),
         h('span', { style: { whiteSpace: 'pre-wrap' } }, data.l1),
-        h('span', { style: styles.muted }, t('l2Label')),
-        h('span', { style: { whiteSpace: 'pre-wrap' } }, orNone(t, data.l2)),
+        ids.decisionId === undefined
+          ? null
+          : h('span', { style: styles.muted }, t('decisionIdLabel')),
+        ids.decisionId === undefined ? null : h('span', null, ids.decisionId),
+        ids.evidenceId === undefined
+          ? null
+          : h('span', { style: styles.muted }, t('evidenceIdLabel')),
+        ids.evidenceId === undefined ? null : h('span', null, ids.evidenceId),
         h('span', { style: styles.muted }, t('tagsLabel')),
         h('span', null, data.tags.length === 0 ? t('none') : data.tags.join(', ')),
         h('span', { style: styles.muted }, t('provenanceLabel')),
-        h('span', null, h('pre', { style: styles.pre }, jsonText(data.provenance))),
+        h(
+          'span',
+          null,
+          h('pre', { style: styles.pre }, Object.keys(provenance).length === 0 ? t('none') : jsonText(provenance)),
+        ),
         h('span', { style: styles.muted }, t('kindLabel')),
         h('span', null, labelled(t, KIND_LABEL, data.kind)),
         h('span', { style: styles.muted }, t('categoryLabel')),
@@ -423,6 +530,33 @@ function MemoryDetail(props) {
           data.hasVector ? `${t('vectorReady')} (${orNone(t, data.embeddingSignature)})` : t('vectorMissing'),
         ),
       ),
+      h(
+        'div',
+        { style: styles.toolbar },
+        h(Button, {
+          label: evidenceLoading ? t('loadingEvidence') : evidenceOpen ? t('hideEvidence') : t('viewEvidence'),
+          disabled: evidenceLoading,
+          onClick: toggleEvidence,
+        }),
+      ),
+      evidenceOpen
+        ? h(
+            'section',
+            { style: styles.section, 'aria-label': t('evidenceTitle') },
+            h('h4', { style: styles.sectionTitle }, t('evidenceTitle')),
+            h('div', { style: styles.warning }, t('evidenceReferenceWarning')),
+            ids.evidenceId === undefined
+              ? null
+              : h('p', { style: styles.hint }, `${t('evidenceIdLabel')}: ${ids.evidenceId}`),
+            evidenceLoading
+              ? h(Loading, { t })
+              : evidenceFailure !== null
+                ? h(ErrorBox, { t, error: evidenceFailure, onRetry: loadEvidence })
+                : evidenceText === null || evidenceText === ''
+                  ? h('p', { style: styles.hint }, t('noEvidence'))
+                  : h('pre', { style: styles.pre }, evidenceText),
+          )
+        : null,
       h('h4', { style: styles.sectionTitle }, `${t('hitsLabel')} (${formatCount(data.hitCount)})`),
       data.recentHits.length === 0
         ? h('p', { style: styles.hint }, t('noHits'))
@@ -609,7 +743,7 @@ function MemoriesPage(props) {
     {
       key: 'l0',
       label: t('colMemory'),
-      render: (row) => h('div', null, row.l0, row.pinned ? h(Badge, { tone: 'on' }, t('pinned')) : null),
+      render: (row) => h(MemoryResultCell, { t, row }),
     },
     {
       key: 'role',
@@ -794,4 +928,4 @@ function MemoriesPage(props) {
   )
 }
 
-module.exports = { MemoriesPage }
+module.exports = { MemoriesPage, MemoryDetail, MemoryResultCell, evidenceSnippetText }

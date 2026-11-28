@@ -184,7 +184,7 @@ test('search ranks relevant L2 memories, returns their metadata and records tool
     assert.equal(result.items[0].l0, 'react alpha notes')
     assert.equal(result.items[0].l1, 'react alpha notes details')
     assert.equal(result.items[0].tier, 2)
-    assert.equal(result.items[0].provenance, null)
+    assert.equal(Object.hasOwn(result.items[0], 'provenance'), false)
     for (let index = 1; index < result.items.length; index += 1) {
       assert.ok(
         result.items[index - 1].score >= result.items[index].score,
@@ -271,7 +271,7 @@ test('search degrades when reranking fails but still returns the fused results',
   }
 })
 
-test('a weak absolute signal triggers an L3 search and revives its hits', async () => {
+test('R8: a weak absolute signal triggers an L3 search and revives its hits', async () => {
   const db = openDb(makeTempDir())
   try {
     const index = createBruteForceIndex({ signature: SIGNATURE })
@@ -304,7 +304,7 @@ test('a weak absolute signal triggers an L3 search and revives its hits', async 
   }
 })
 
-test('a vector cosine above minVectorSimilarity keeps the L2 answer', async () => {
+test('R8: a vector cosine above minVectorSimilarity keeps the L2 answer', async () => {
   const db = openDb(makeTempDir())
   try {
     const index = createBruteForceIndex({ signature: SIGNATURE })
@@ -510,7 +510,7 @@ test('L2: the relevance threshold is applied before decay', async () => {
   }
 })
 
-test('kind is filtered in the candidate pools, so the absolute signal can reach L3', async () => {
+test('kind is filtered in the candidate pools, so the R8 signal can reach L3', async () => {
   const db = openDb(makeTempDir())
   try {
     const index = createBruteForceIndex({ signature: SIGNATURE })
@@ -714,4 +714,52 @@ test('project_index rows are excluded from ordinary search unless the kind is re
   } finally {
     db.close()
   }
+})
+
+test('search returns evidence id and a bounded snippet without full evidence', async () => {
+  const db = openDb(makeTempDir())
+  try {
+    const index = createBruteForceIndex({ signature: SIGNATURE })
+    const id = saveMemory(db, {
+      scope: 'global', kind: 'decision', l0: 'Use journald', l1: 'logging decision', basis: 'user',
+      l2: `${'prefix '.repeat(40)}original journald quotation${' suffix'.repeat(40)}`,
+      provenance: {
+        evidenceId: 'EVD-1',
+        decisionId: 'DEC-1',
+        grounding: 'original journald quotation',
+        evidenceHistory: [{ grounding: 'HISTORY-QUOTE-DO-NOT-RETURN', sessionId: 'private-session' }],
+      },
+    })
+    const result = await makePipeline(db, index).search({ query: 'journald' })
+    const item = result.items.find((entry) => entry.id === id)!
+    assert.equal(item.evidenceId, 'EVD-1')
+    assert.equal(item.decisionId, 'DEC-1')
+    assert.equal(item.evidenceMatch, 'evidence')
+    assert.match(item.evidenceSnippet!, /journald/)
+    assert.ok(item.evidenceSnippet!.length <= 180)
+    assert.equal((item as any).l2, undefined)
+    assert.equal(Object.hasOwn(item, 'provenance'), false)
+    assert.doesNotMatch(JSON.stringify(item), /HISTORY-QUOTE-DO-NOT-RETURN|private-session/)
+
+    const summaryMatch = (await makePipeline(db, index).search({ query: 'Use' })).items[0]!
+    assert.equal(summaryMatch.evidenceMatch, 'summary')
+    assert.equal(Object.hasOwn(summaryMatch, 'provenance'), false)
+    assert.doesNotMatch(JSON.stringify(summaryMatch), /original journald quotation|HISTORY-QUOTE-DO-NOT-RETURN/)
+  } finally { db.close() }
+})
+
+test('pipeline enforces an actor policy after candidate retrieval', async () => {
+  const db = openDb(makeTempDir())
+  try {
+    const index = createBruteForceIndex({ signature: SIGNATURE })
+    const allowed = seedMemory(db, index, { l0: 'scope token', scope: 'project', projectKey: 'e:/allowed' })
+    seedMemory(db, index, { l0: 'scope token', scope: 'project', projectKey: 'e:/other' })
+    const policy = {
+      actor: 'model' as const, scopes: ['project' as const], writeScopes: ['project' as const], projectKeys: ['e:/allowed'],
+      visibilities: ['project', 'shared'], allowDelete: false, allowUpdate: false,
+      allowImport: false, allowExport: false, restricted: true,
+    }
+    const result = await makePipeline(db, index).search({ query: 'token', accessPolicy: policy })
+    assert.deepEqual(ids(result.items), [allowed])
+  } finally { db.close() }
 })

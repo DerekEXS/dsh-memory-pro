@@ -34,7 +34,7 @@ interface RegisteredTool {
 interface Harness {
   ctx: Context
   registered: Map<string, RegisteredTool>
-  dispose(): void
+  dispose(): Promise<void>
 }
 
 const createdDirs: string[] = []
@@ -64,7 +64,7 @@ function makeDataDir(): string {
  */
 function makeHarness(): Harness {
   const registered = new Map<string, RegisteredTool>()
-  const disposers: Array<() => void> = []
+  const disposers: Array<() => void | Promise<void>> = []
   const ctx = {
     effect(effect: () => () => void) {
       disposers.push(effect())
@@ -91,8 +91,8 @@ function makeHarness(): Harness {
   return {
     ctx: ctx as unknown as Context,
     registered,
-    dispose() {
-      while (disposers.length > 0) disposers.pop()!()
+    async dispose() {
+      while (disposers.length > 0) await disposers.pop()!()
     },
   }
 }
@@ -102,7 +102,7 @@ interface Fixture {
   db: DatabaseSync
   config: ReturnType<typeof Config>
   tool(name: string): RegisteredTool
-  close(): void
+  close(): Promise<void>
 }
 
 /** Boot one plugin instance over a fresh temp database and open its store. */
@@ -125,9 +125,9 @@ function makeFixture(): Fixture {
       assert.ok(tool !== undefined, `tool ${name} must be registered`)
       return tool
     },
-    close() {
+    async close() {
       db.close()
-      harness.dispose()
+      await harness.dispose()
     },
   }
 }
@@ -227,7 +227,7 @@ test('a decaying pin expires: A0 demotes to project or broad and clears the pin 
     assertDemoted(fixture, keyless, 'broad')
     assertDemoted(fixture, keyed, 'project')
   } finally {
-    fixture.close()
+    await fixture.close()
   }
 })
 
@@ -258,7 +258,7 @@ test('a permanent pin without untilDays never demotes', async () => {
     assert.equal(after.core_until, null)
     assert.equal(auditRows(fixture.db, id, 'demote').length, 0)
   } finally {
-    fixture.close()
+    await fixture.close()
   }
 })
 
@@ -280,7 +280,7 @@ test('an explicit untilDays expiry still demotes a permanent pin', async () => {
 
     assertDemoted(fixture, id, 'broad')
   } finally {
-    fixture.close()
+    await fixture.close()
   }
 })
 
@@ -325,7 +325,7 @@ test('memory_restore returns an archived project row to project injection', asyn
       'the restored row must be the project candidate of its own project',
     )
   } finally {
-    fixture.close()
+    await fixture.close()
   }
 })
 
@@ -352,6 +352,6 @@ test('memory_unpin on an unpinned broad row is a no-op that keeps the role', asy
     assert.equal(Number(row.pinned), 0)
     assert.equal(auditRows(fixture.db, id, 'unpin').length, 0)
   } finally {
-    fixture.close()
+    await fixture.close()
   }
 })

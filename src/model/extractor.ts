@@ -1,6 +1,6 @@
 /**
  * LLM extraction of memory candidates from one conversation fragment
- *
+ * (design §8.1, M3).
  *
  * The module owns exactly one job: turn a JSON response from a model into a
  * validated, bounded list of {@link Candidate}s. Transport, routing, prompting
@@ -21,9 +21,16 @@
  *    trust the shape it receives.
  */
 import { estimateTokens } from '../util/token.ts'
+import {
+  createDecisionEvidenceIds,
+  resolveEvidence,
+  type DecisionId,
+  type EvidenceId,
+  type EvidenceInput,
+} from './evidence.ts'
 import { buildExtractionSystemPrompt } from './prompts.ts'
 
-/** The six memory kinds extraction may produce. */
+/** The six memory kinds extraction may produce (design §6). */
 export const EXTRACTED_MEMORY_KINDS = [
   'fact',
   'preference',
@@ -46,6 +53,12 @@ export interface Candidate {
   l1: string
   /** Optional full detail (≤ {@link MAX_L2_CHARS} characters). */
   l2?: string
+  /** Original evidence separated from the versioned summary layer. */
+  evidence?: EvidenceInput
+  /** Stable DEC identifier; assigned to important decisions with evidence. */
+  decisionId?: DecisionId
+  /** Stable EVD identifier; one-to-one with an important decision's DEC id. */
+  evidenceId?: EvidenceId
   /** Usefulness in `[0, 1]`. */
   importance: number
   /** Certainty in `[0, 1]`. */
@@ -180,6 +193,9 @@ export const MAX_TAG_CHARS = 40
 
 /** Character cap of `grounding`. */
 export const MAX_GROUNDING_CHARS = 200
+
+/** Character cap of immutable `evidence.text`; mirrors the `l2` storage bound. */
+export const MAX_EVIDENCE_CHARS = MAX_L2_CHARS
 
 /** Score used when the model omits or mis-types a number. */
 const DEFAULT_SCORE = 0.5
@@ -367,8 +383,35 @@ function candidateOf(value: unknown, index: number): Candidate {
   const l2 = typeof value.l2 === 'string' ? value.l2.trim() : ''
   if (l2 !== '') candidate.l2 = truncate(l2, MAX_L2_CHARS)
 
-  const grounding = typeof value.grounding === 'string' ? value.grounding.trim() : ''
-  if (grounding !== '') candidate.grounding = truncate(grounding, MAX_GROUNDING_CHARS)
+  const rawEvidence = isRecord(value.evidence)
+    ? {
+        ...(typeof value.evidence.text === 'string' ? { text: value.evidence.text } : {}),
+        ...(typeof value.evidence.quote === 'string' ? { quote: value.evidence.quote } : {}),
+      }
+    : undefined
+  const resolved = resolveEvidence({
+    ...(rawEvidence === undefined ? {} : { evidence: rawEvidence }),
+    ...(l2 === '' ? {} : { l2 }),
+    ...(typeof value.grounding === 'string' ? { grounding: value.grounding } : {}),
+  })
+  if (resolved !== undefined) {
+    candidate.evidence = {
+      text: truncate(resolved.text, MAX_EVIDENCE_CHARS),
+      quote: truncate(resolved.quote, MAX_GROUNDING_CHARS),
+    }
+    candidate.grounding = candidate.evidence.quote
+    // Evidence is also the immutable l2 body. Legacy l2 remains authoritative
+    // when supplied; a legacy quote-only candidate retains that minimal body.
+    if (l2 === '') candidate.l2 = candidate.evidence.text
+  }
+
+  // The model never invents identifiers. Important decisions admitted by the
+  // parser receive a fresh one-to-one DEC/EVD pair; evidence-less decisions are
+  // left unnumbered and are conservatively rejected by admission.
+  if (candidate.kind === 'decision' && candidate.keep && candidate.evidence !== undefined) {
+    Object.assign(candidate, createDecisionEvidenceIds())
+  }
+
   // Absent means the model did not classify the register. Treated as `real`, matching the
   // behaviour before the field existed, so an older model cannot silently drop everything.
   if (value.register === 'constructed') candidate.register = 'constructed'

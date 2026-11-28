@@ -1,5 +1,5 @@
 /**
- * Import/export tests: the JSON document, its optional passphrase
+ * Import/export tests (Task 18): the JSON document, its optional passphrase
  * envelope, the merge/replace strategies, vault metadata and the two tools.
  *
  * Every test runs against a real temporary SQLite database and real
@@ -29,6 +29,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { Config, type PluginConfig } from '../../src/config.ts'
+import { createDecisionEvidenceIds, createEvidenceId } from '../../src/model/evidence.ts'
 import {
   ExportError,
   MAX_IMPORT_BYTES,
@@ -40,6 +41,7 @@ import {
 } from '../../src/export.ts'
 import { createMemoryRemote, type VaultSession } from '../../src/remote.ts'
 import { createMemoryTools } from '../../src/tools.ts'
+import type { ActorKind } from '../../src/access-policy.ts'
 import { openDb } from '../../src/store/db.ts'
 import { searchFts } from '../../src/store/fts.ts'
 import { recordHit } from '../../src/store/hits.ts'
@@ -184,6 +186,22 @@ function count(db: DatabaseSync, table: string): number {
   return (db.prepare(`SELECT COUNT(*) AS total FROM ${table}`).get() as { total: number }).total
 }
 
+/** Count actual FTS postings, not external-content rows. */
+function ftsDocCount(db: DatabaseSync): number {
+  db.exec(
+    `CREATE VIRTUAL TABLE temp.fts_docs
+     USING fts5vocab('main', 'memories_fts', 'instance')`,
+  )
+  try {
+    const row = db.prepare('SELECT COUNT(DISTINCT doc) AS total FROM temp.fts_docs').get() as {
+      total: number
+    }
+    return row.total
+  } finally {
+    db.exec('DROP TABLE temp.fts_docs')
+  }
+}
+
 /** Register the tools over one database and index them by name. */
 function toolOf(
   db: DatabaseSync,
@@ -191,6 +209,7 @@ function toolOf(
   options: {
     vault?: { runtime: VaultRuntime }
     approval?: { request(req: unknown): Promise<string> }
+    actor?: ActorKind
   } = {},
 ): Map<string, ToolDefinition> {
   const tools = createMemoryTools(db, {
@@ -279,6 +298,74 @@ test('export then merge-import preserves memories, tags, provenance and links, a
     const hits = searchFts(target, 'Alpha global', { status: 'all' })
     assert.equal(hits.length, 1)
     assert.equal(hits[0].id, ids.globalId)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('merge import into an empty database inserts semantic evidence and excludes project pointers from FTS', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const semanticId = saveMemory(source, {
+      scope: 'user',
+      kind: 'fact',
+      l0: 'Backup summary',
+      l1: 'Backup overview',
+      l2: 'backupevidence needle',
+    })
+    const pointerId = saveMemory(source, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: '/work/backup',
+      l0: 'src/a.ts',
+      l1: 'Title: module',
+      l2: 'pointer body kept in backup',
+    })
+    const exported = await exportJson(source, { now: 1 })
+    const imported = await importJson(target, exported.text, { strategy: 'merge', now: 2 })
+
+    assert.equal(imported.imported, 2)
+    assert.equal(getMemory(target, pointerId)?.l2, 'pointer body kept in backup')
+    assert.equal(getMemory(target, pointerId)?.searchText, '')
+    assert.deepEqual(searchFts(target, 'pointer body'), [])
+    assert.deepEqual(searchFts(target, 'backupevidence').map((hit) => hit.id), [semanticId])
+    assert.equal(ftsDocCount(target), 1)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('merge import updates an existing row when only visibility differs', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const id = saveMemory(source, {
+      scope: 'user',
+      kind: 'preference',
+      l0: 'Visibility only',
+      l1: 'The text and timestamps stay unchanged.',
+      visibility: 'shared',
+    })
+    const exported = await exportJson(source, { now: 1 })
+    await importJson(target, exported.text, { strategy: 'merge', now: 2 })
+    target.prepare("UPDATE memories SET visibility = 'project' WHERE id = ?").run(id)
+
+    const changed = await importJson(target, exported.text, { strategy: 'merge', now: 3 })
+    assert.deepEqual(
+      { imported: changed.imported, updated: changed.updated, skipped: changed.skipped },
+      { imported: 0, updated: 1, skipped: 0 },
+    )
+    assert.equal(getMemory(target, id)?.visibility, 'shared')
+    assert.equal(getMemory(target, id)?.provenance, null, 'a visibility-only update must not invent empty provenance')
+
+    const again = await importJson(target, exported.text, { strategy: 'merge', now: 4 })
+    assert.deepEqual(
+      { imported: again.imported, updated: again.updated, skipped: again.skipped },
+      { imported: 0, updated: 0, skipped: 1 },
+    )
   } finally {
     source.close()
     target.close()
@@ -634,6 +721,27 @@ test('a passphrase wraps the whole document and import rejects a missing or wron
     assert.equal(getMemory(target, ids.globalId)?.l0, 'Alpha global fact')
   } finally {
     source.close()
+    target.close()
+  }
+})
+
+test('encrypted import rejects excessive scrypt cost before decryption', async () => {
+  const target = makeDb()
+  try {
+    const envelope = JSON.stringify({
+      version: 1,
+      encrypted: true,
+      kdf: { N: 2, r: 1, p: 999, salt: Buffer.alloc(16, 1).toString('base64') },
+      nonce: Buffer.alloc(12, 2).toString('base64'),
+      tag: Buffer.alloc(16, 3).toString('base64'),
+      ciphertext: Buffer.from('not decryptable').toString('base64'),
+    })
+    await assert.rejects(
+      importJson(target, envelope, { strategy: 'merge', passphrase: 'x' }),
+      (error: unknown) => error instanceof ExportError && error.code === 'corrupt-payload',
+    )
+    assert.equal(count(target, 'memories'), 0)
+  } finally {
     target.close()
   }
 })
@@ -1072,6 +1180,7 @@ test('memory_export asks for approval before a vault-secrets backup and imports 
       const targetTools = toolOf(targetFile.db, targetFile.dir, {
         vault: { runtime: makeRuntime() },
         approval: approvalStub().approval,
+        actor: 'ui',
       })
       const imported = (await targetTools
         .get('memory_import')!
@@ -1144,7 +1253,7 @@ test('memory_import rejects absolute, ~, .., drive and UNC paths without reading
     } finally {
       outsideDb.close()
     }
-    const importTool = toolOf(db, dir).get('memory_import')!
+    const importTool = toolOf(db, dir, { actor: 'ui' }).get('memory_import')!
     const attempts = [
       join(dir, 'outside.json'),
       join(dir, 'exports', 'outside.json'),
@@ -1211,7 +1320,7 @@ test('memory_import rejects an oversized file before reading it', async () => {
   const { dir, db } = makeFileDb()
   try {
     seed(db)
-    const tools = toolOf(db, dir)
+    const tools = toolOf(db, dir, { actor: 'ui' })
     const importTool = tools.get('memory_import')!
     mkdirSync(join(dir, 'exports'), { recursive: true })
     const big = join(dir, 'exports', 'too-big.json')
@@ -1414,7 +1523,7 @@ test('exported vault metadata stays listable and never includes the secret', asy
 })
 
 // ---------------------------------------------------------------------------
-// export bounds, legacy documents, realpath confinement
+// Fix round 2 (R18f): export bounds, legacy documents, realpath confinement
 // ---------------------------------------------------------------------------
 
 test('export clamps vault metadata to the import bounds so its own document imports', async () => {
@@ -1578,7 +1687,7 @@ test('importJson enforces its byte cap before parsing', async () => {
 })
 
 // ---------------------------------------------------------------------------
-//  (-)
+// Fix round 1 (R18a-R18e)
 // ---------------------------------------------------------------------------
 
 test('summarized_at survives a round trip and a second merge is a no-op', async () => {
@@ -1828,7 +1937,7 @@ test('the data tools reject an empty passphrase with a stable code (R18b)', asyn
     assert.equal(denied.error, 'invalid-passphrase')
 
     const exported = (await exportTool.execute({}, {} as never)) as Record<string, unknown>
-    const importTool = toolOf(db, dir).get('memory_import')!
+    const importTool = toolOf(db, dir, { actor: 'ui' }).get('memory_import')!
     const importDenied = (await importTool.execute(
       { path: exportFileName(exported.path), passphrase: '' },
       {} as never,
@@ -1929,6 +2038,367 @@ test('remote backup methods reject an empty passphrase', async () => {
 })
 
 
+test('a legacy backup without basis is idempotent on repeated merge imports', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    saveMemory(source, { scope: 'user', kind: 'decision', l0: 'Legacy verdict', l1: 'detail', basis: 'user' })
+    const exported = await exportJson(source, { now: 1_000 })
+    const legacy = editMemories(exported.text, (memories) => {
+      delete memories[0].basis
+    })
+    const first = await importJson(target, legacy, { strategy: 'merge', now: 2_000 })
+    assert.deepEqual(
+      { imported: first.imported, updated: first.updated, skipped: first.skipped },
+      { imported: 1, updated: 0, skipped: 0 },
+    )
+    const second = await importJson(target, legacy, { strategy: 'merge', now: 3_000 })
+    assert.deepEqual(
+      { imported: second.imported, updated: second.updated, skipped: second.skipped },
+      { imported: 0, updated: 0, skipped: 1 },
+    )
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('importJson optionally redacts every string leaf in memory text, tags and provenance', async () => {
+  const source = makeDb()
+  const compatible = makeDb()
+  const redacted = makeDb()
+  try {
+    const id = saveMemory(source, {
+      scope: 'user',
+      kind: 'fact',
+      l0: `Summary ${CANARY_SECRET}`,
+      l1: `Overview ${CANARY_SECRET}`,
+      l2: `Evidence ${CANARY_SECRET}`,
+      tags: ['safe', CANARY_SECRET],
+      provenance: { note: CANARY_SECRET, nested: [{ evidence: CANARY_SECRET }] },
+    })
+    const exported = await exportJson(source, { now: 1_000 })
+    const unchanged = await importJson(compatible, exported.text, { strategy: 'merge', now: 2_000 })
+    assert.equal(unchanged.imported, 1)
+    assert.match(getMemory(compatible, id)?.l0 ?? '', /EXPORT-CANARY/, 'default false preserves backup compatibility')
+
+    const first = await importJson(redacted, exported.text, {
+      strategy: 'merge', redactSecrets: true, now: 2_000,
+    })
+    assert.equal(first.imported, 1)
+    const row = getMemory(redacted, id)
+    assert.ok(row)
+    assert.equal(stringsIn(row).some((value) => value.includes(CANARY_SECRET)), false)
+    assert.match(row.l0, /\[REDACTED:openai-key\]/)
+    assert.match(row.l1, /\[REDACTED:openai-key\]/)
+    assert.match(row.l2 ?? '', /\[REDACTED:openai-key\]/)
+    assert.match(row.tags[1], /\[REDACTED:openai-key\]/)
+    assert.match(JSON.stringify(row.provenance), /\[REDACTED:openai-key\]/)
+
+    const second = await importJson(redacted, exported.text, {
+      strategy: 'merge', redactSecrets: true, now: 3_000,
+    })
+    assert.deepEqual(
+      { imported: second.imported, updated: second.updated, skipped: second.skipped },
+      { imported: 0, updated: 0, skipped: 1 },
+    )
+  } finally {
+    source.close()
+    compatible.close()
+    redacted.close()
+  }
+})
+
+test('redacted merge accepts l2 redaction differences, skips no-ops and updates other fields', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const skipId = saveMemory(source, {
+      scope: 'user', kind: 'fact', l0: 'Unchanged summary', l1: 'Unchanged overview',
+      l2: `Original evidence ${CANARY_SECRET}`,
+    })
+    const updateId = saveMemory(source, {
+      scope: 'user', kind: 'fact', l0: `Summary ${CANARY_SECRET}`, l1: `Overview ${CANARY_SECRET}`,
+      l2: `Update evidence marker ${CANARY_SECRET}`, tags: ['safe', CANARY_SECRET],
+    })
+    const exported = await exportJson(source, { now: 1_000 })
+    const first = await importJson(target, exported.text, {
+      strategy: 'merge', redactSecrets: false, now: 2_000,
+    })
+    assert.equal(first.imported, 2)
+    const compatible = await importJson(target, exported.text, {
+      strategy: 'merge', redactSecrets: false, now: 3_000,
+    })
+    assert.deepEqual(
+      { imported: compatible.imported, updated: compatible.updated, skipped: compatible.skipped },
+      { imported: 0, updated: 0, skipped: 2 },
+    )
+
+    const merged = await importJson(target, exported.text, {
+      strategy: 'merge', redactSecrets: true, now: 4_000,
+    })
+    assert.deepEqual(
+      { imported: merged.imported, updated: merged.updated, skipped: merged.skipped },
+      { imported: 0, updated: 1, skipped: 1 },
+    )
+    const skipped = getMemory(target, skipId)
+    const updated = getMemory(target, updateId)
+    assert.ok(skipped)
+    assert.ok(updated)
+    assert.equal(skipped.l2, `Original evidence ${CANARY_SECRET}`, 'the stored original evidence is retained')
+    assert.equal(updated.l2, `Update evidence marker ${CANARY_SECRET}`, 'updating other fields must not replace original evidence')
+    assert.match(updated.l0, /\[REDACTED:openai-key\]/)
+    assert.match(updated.l1, /\[REDACTED:openai-key\]/)
+    assert.deepEqual(updated.tags, ['safe', '[REDACTED:openai-key]'])
+    assert.match(updated.searchText, /update evidence marker/i, 'search_text remains derived from the retained evidence')
+    assert.deepEqual(searchFts(target, 'marker', { status: 'all' }).map((hit) => hit.id), [updateId])
+
+    const again = await importJson(target, exported.text, {
+      strategy: 'merge', redactSecrets: true, now: 5_000,
+    })
+    assert.deepEqual(
+      { imported: again.imported, updated: again.updated, skipped: again.skipped },
+      { imported: 0, updated: 0, skipped: 2 },
+    )
+
+    const redactedEvidence = editMemories(exported.text, (memories) => {
+      for (const memory of memories) {
+        memory.l2 = String(memory.l2).replaceAll(CANARY_SECRET, '[REDACTED:openai-key]')
+      }
+    })
+    await assert.rejects(
+      importJson(target, redactedEvidence, { strategy: 'merge', redactSecrets: false, now: 6_000 }),
+      (error: unknown) => error instanceof ExportError && /immutable original evidence l2/.test(error.message),
+      'the equivalence is allowed only when this import opts into redaction',
+    )
+    assert.equal(getMemory(target, skipId)?.l2, `Original evidence ${CANARY_SECRET}`)
+    assert.equal(getMemory(target, updateId)?.l2, `Update evidence marker ${CANARY_SECRET}`)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('redacted merge reports genuine l2 conflict counts and sample ids without evidence', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const ids = Array.from({ length: 4 }, (_, index) => saveMemory(source, {
+      scope: 'user', kind: 'fact', l0: `Summary ${index}`, l1: `Overview ${index}`,
+      l2: `Original evidence ${index} ${CANARY_SECRET}`,
+    }))
+    const exported = await exportJson(source, { now: 1_000 })
+    await importJson(target, exported.text, { strategy: 'merge', now: 2_000 })
+    const before = ids.map((id) => getMemory(target, id))
+    const changed = editMemories(exported.text, (memories) => {
+      for (const [index, memory] of memories.entries()) {
+        memory.l2 = `Tampered evidence ${index} ${CANARY_SECRET}`
+      }
+    })
+
+    let failure: unknown
+    await assert.rejects(
+      importJson(target, changed, { strategy: 'merge', redactSecrets: true, now: 3_000 }),
+      (error: unknown) => {
+        failure = error
+        return error instanceof ExportError && error.code === 'invalid-document'
+      },
+    )
+    assert.ok(failure instanceof ExportError)
+    const incomingIds = (JSON.parse(changed) as ExportDocument).memories.map((memory) => memory.id)
+    assert.match(failure.message, /immutable original evidence l2/)
+    assert.match(failure.message, /conflicts: 4/)
+    for (const id of incomingIds.slice(0, 3)) assert.ok(failure.message.includes(id), `sample includes ${id}`)
+    assert.equal(failure.message.includes(incomingIds[3]), false, 'the id sample stays small')
+    assert.equal(failure.message.includes(CANARY_SECRET), false, 'the error contains no secret')
+    assert.equal(failure.message.includes('Tampered evidence'), false, 'the error contains no incoming body')
+    assert.equal(failure.message.includes('Original evidence'), false, 'the error contains no stored body')
+    assert.deepEqual(ids.map((id) => getMemory(target, id)), before, 'rejected imports roll back every row')
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('UI import redacts unvalidated provenance exemptions before any row or FTS write', async () => {
+  const source = makeDb()
+  const compatible = makeDb()
+  const target = makeDb()
+  const dir = makeDataDir()
+  try {
+    const ids = createDecisionEvidenceIds(1)
+    const provenance = {
+      evidenceId: `${ids.evidenceId}-${CANARY_SECRET}`,
+      decisionId: `${ids.decisionId}-${CANARY_SECRET}`,
+      summaryOf: CANARY_SECRET,
+      summaryPreviousHash: `sha256:${CANARY_SECRET}`,
+      summaryModel: CANARY_SECRET,
+      summaryUpdatedAt: 123,
+      summaryRevision: 4,
+      needsReview: false,
+      sessionId: `session-${CANARY_SECRET}`,
+      messageIds: ['safe-message', CANARY_SECRET],
+      speaker: `user-${CANARY_SECRET}`,
+      speakerEvidence: { text: CANARY_SECRET, messageIds: [CANARY_SECRET] },
+      turnKey: CANARY_SECRET,
+      evidenceHistory: [{ sessionId: CANARY_SECRET, messageIds: [CANARY_SECRET] }],
+    }
+    const id = saveMemory(source, {
+      scope: 'user',
+      kind: 'fact',
+      l0: `Backup summary ${CANARY_SECRET}`,
+      l1: `Overview ${CANARY_SECRET}`,
+      l2: `Evidence ${CANARY_SECRET}`,
+      tags: ['safe', CANARY_SECRET],
+      provenance,
+    })
+    const exported = await exportJson(source, { now: 1_000 })
+
+    await importJson(compatible, exported.text, { strategy: 'merge', redactSecrets: false, now: 2_000 })
+    assert.match(getMemory(compatible, id)?.l0 ?? '', /EXPORT-CANARY/)
+    assert.deepEqual(getMemory(compatible, id)?.provenance, provenance, 'explicit false keeps the backup unchanged')
+
+    const remote = makeRemote(target, dir, makeSession())
+    const imported = await remote.importBackup({ text: exported.text, strategy: 'merge' })
+    assert.equal(imported.imported, 1)
+
+    const tables = target.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    ).all() as Array<{ name: string }>
+    for (const { name } of tables) {
+      const rows = target.prepare(`SELECT * FROM "${name.replaceAll('"', '""')}"`).all()
+      assert.equal(stringsIn(rows).some((value) => value.includes(CANARY_SECRET)), false, `${name} must be secret-free`)
+    }
+
+    const row = getMemory(target, id)
+    assert.ok(row)
+    const stored = row.provenance as Record<string, unknown>
+    for (const key of [
+      'evidenceId', 'decisionId', 'summaryOf', 'summaryPreviousHash', 'summaryModel',
+      'sessionId', 'speaker', 'speakerEvidence', 'turnKey', 'evidenceHistory',
+    ]) {
+      assert.match(JSON.stringify(stored[key]), /\[REDACTED:openai-key\]/, `${key} must not be trusted by name`)
+    }
+    assert.deepEqual(stored.messageIds, ['safe-message', '[REDACTED:openai-key]'])
+    assert.equal(stored.summaryUpdatedAt, 123)
+    assert.equal(stored.summaryRevision, 4)
+    assert.equal(stored.needsReview, false)
+
+    const detail = await remote.getMemory({ id })
+    const search = await remote.searchMemories({ query: 'Backup summary' })
+    assert.equal(search.items.length, 1)
+    assert.equal(stringsIn([detail, search]).some((value) => value.includes(CANARY_SECRET)), false)
+  } finally {
+    source.close()
+    compatible.close()
+    target.close()
+  }
+})
+
+test('redacted import preserves valid DEC/EVD structure and evidence protections', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  const dir = makeDataDir()
+  try {
+    const ids = createDecisionEvidenceIds(1)
+    const previousHash = `sha256:${'a'.repeat(64)}`
+    const id = saveMemory(source, {
+      scope: 'user',
+      kind: 'decision',
+      l0: 'Protected decision',
+      l1: 'Decision summary',
+      l2: `Original evidence ${CANARY_SECRET}`,
+      provenance: {
+        evidenceId: ids.evidenceId,
+        decisionId: ids.decisionId,
+        summaryOf: ids.evidenceId,
+        summaryPreviousHash: previousHash,
+        summaryModel: `model-${CANARY_SECRET}`,
+        summaryUpdatedAt: 123,
+        summaryRevision: 2,
+        needsReview: false,
+        speaker: 'assistant',
+        grounding: `Quote ${CANARY_SECRET}`,
+        sessionId: `session-${CANARY_SECRET}`,
+        messageIds: ['safe-message', CANARY_SECRET],
+        speakerEvidence: CANARY_SECRET,
+        turnKey: CANARY_SECRET,
+        evidenceHistory: [{ grounding: CANARY_SECRET, messageIds: [CANARY_SECRET] }],
+      },
+    })
+    const exported = await exportJson(source, { now: 1_000 })
+    await importJson(target, exported.text, { strategy: 'merge', redactSecrets: true, now: 2_000 })
+
+    const row = getMemory(target, id)
+    assert.ok(row)
+    const stored = row.provenance as Record<string, unknown>
+    assert.equal(stored.evidenceId, ids.evidenceId)
+    assert.equal(stored.decisionId, ids.decisionId)
+    assert.equal(stored.summaryOf, ids.evidenceId)
+    assert.equal(stored.summaryPreviousHash, previousHash)
+    assert.equal(stored.speaker, 'assistant')
+    assert.equal(stored.summaryUpdatedAt, 123)
+    assert.equal(stored.summaryRevision, 2)
+    assert.equal(stored.needsReview, false)
+    assert.equal(stringsIn(row).some((value) => value.includes(CANARY_SECRET)), false)
+
+    const get = toolOf(target, dir).get('memory_get')!
+    type GetResult = { found: boolean; memory: { l2?: string; provenance: Record<string, unknown> } }
+    const publicGet = await get.execute({ id }, {} as never) as GetResult
+    assert.equal(publicGet.memory.l2, undefined)
+    for (const key of ['grounding', 'speakerEvidence', 'evidenceHistory']) {
+      assert.equal(publicGet.memory.provenance[key], undefined, `default get still hides ${key}`)
+    }
+    assert.equal(publicGet.memory.provenance.evidenceId, ids.evidenceId)
+    assert.equal(stringsIn(publicGet).some((value) => value.includes(CANARY_SECRET)), false)
+
+    const evidenceGet = await get.execute({ id, includeEvidence: true }, {} as never) as GetResult
+    assert.match(evidenceGet.memory.l2 ?? '', /\[REDACTED:openai-key\]/)
+    assert.match(String(evidenceGet.memory.provenance.grounding), /\[REDACTED:openai-key\]/)
+    assert.equal(stringsIn(evidenceGet).some((value) => value.includes(CANARY_SECRET)), false)
+
+    const changedEvidence = editMemories(exported.text, (memories) => {
+      memories[0].l2 = 'Tampered original evidence'
+    })
+    await assert.rejects(
+      importJson(target, changedEvidence, { strategy: 'merge', redactSecrets: true, now: 3_000 }),
+      (error: unknown) => error instanceof ExportError && error.code === 'invalid-document' && /immutable original evidence/.test(error.message),
+    )
+    const changedId = editMemories(exported.text, (memories) => {
+      memories[0].provenance = { ...stored, evidenceId: createEvidenceId(2) }
+    })
+    await assert.rejects(
+      importJson(target, changedId, { strategy: 'merge', redactSecrets: true, now: 3_000 }),
+      (error: unknown) => error instanceof ExportError && error.code === 'invalid-document' && /immutable evidence field/.test(error.message),
+    )
+    assert.deepEqual(getMemory(target, id), row, 'rejected imports leave protected evidence unchanged')
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('an explicit null basis clears a stored verdict on merge import', async () => {
+  const source = makeDb()
+  const id = saveMemory(source, {
+    scope: 'user', kind: 'decision', l0: 'Uses journald', l1: 'd', basis: 'user',
+    provenance: { evidenceId: 'EVD-1', decisionId: 'DEC-1', grounding: 'use journald', speaker: 'user' },
+  })
+  const exported = await exportJson(source, { now: 1_000 })
+  const document = JSON.parse(exported.text)
+  document.memories[0].basis = null
+
+  const target = makeDb()
+  try {
+    await importJson(target, exported.text, { strategy: 'merge', now: 1_000 })
+    await importJson(target, JSON.stringify(document), { strategy: 'merge', now: 2_000 })
+    const row = target.prepare('SELECT basis FROM memories WHERE id = ?').get(id) as { basis: string | null }
+    assert.equal(row.basis, null)
+  } finally {
+    target.close()
+  }
+})
+
 test('V12 an export carries basis so a round-trip keeps the verdict', async () => {
   const source = makeDb()
   const id = saveMemory(source, {
@@ -1946,5 +2416,278 @@ test('V12 an export carries basis so a round-trip keeps the verdict', async () =
     assert.equal(row.basis, 'user', 'and a round-trip keeps it')
   } finally {
     target.close()
+  }
+})
+
+test('R10 redacted merge keeps grounding/evidenceHistory equal to the leaf-wise redaction of the stored evidence', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const ids = createDecisionEvidenceIds(1)
+    const grounding = `Quote ${CANARY_SECRET}`
+    const evidenceHistory = [{ sessionId: `session-${CANARY_SECRET}`, messageIds: [CANARY_SECRET] }]
+    const id = saveMemory(source, {
+      scope: 'user',
+      kind: 'decision',
+      l0: 'Protected decision',
+      l1: 'Decision summary',
+      l2: `Original evidence ${CANARY_SECRET}`,
+      provenance: { evidenceId: ids.evidenceId, decisionId: ids.decisionId, grounding, evidenceHistory },
+    })
+    const exported = await exportJson(source, { now: 1_000 })
+    // Store the originals first, so the redacted restore has evidence to preserve.
+    await importJson(target, exported.text, { strategy: 'merge', redactSecrets: false, now: 2_000 })
+
+    // A redacted restore of the same document must not fail on the evidence, and
+    // because nothing but redaction-equivalent evidence differed it is a no-op.
+    const merged = await importJson(target, exported.text, { strategy: 'merge', redactSecrets: true, now: 3_000 })
+    assert.deepEqual(
+      { imported: merged.imported, updated: merged.updated, skipped: merged.skipped },
+      { imported: 0, updated: 0, skipped: 1 },
+    )
+    const stored = getMemory(target, id)
+    assert.ok(stored)
+    const provenance = stored.provenance as Record<string, unknown>
+    assert.equal(provenance.grounding, grounding, 'the stored grounding is retained, not rejected')
+    assert.deepEqual(provenance.evidenceHistory, evidenceHistory, 'the stored evidenceHistory is retained')
+    assert.equal(provenance.evidenceId, ids.evidenceId, 'a format-validated identifier keeps its exemption')
+    assert.equal(stored.l2, `Original evidence ${CANARY_SECRET}`)
+
+    const again = await importJson(target, exported.text, { strategy: 'merge', redactSecrets: true, now: 4_000 })
+    assert.equal(again.skipped, 1, 'a repeated redacted restore stays a no-op')
+
+    // Genuine tampering of the grounding text is still rejected with redaction on.
+    const tampered = editMemories(exported.text, (memories) => {
+      const record = memories[0].provenance as Record<string, unknown>
+      record.grounding = `Different quote ${CANARY_SECRET}`
+    })
+    await assert.rejects(
+      importJson(target, tampered, { strategy: 'merge', redactSecrets: true, now: 5_000 }),
+      (error: unknown) => error instanceof ExportError && /immutable evidence field "grounding"/.test(error.message),
+    )
+    const tamperedHistory = editMemories(exported.text, (memories) => {
+      const record = memories[0].provenance as Record<string, unknown>
+      record.evidenceHistory = [{ sessionId: 'session-tampered', messageIds: ['m'] }]
+    })
+    await assert.rejects(
+      importJson(target, tamperedHistory, { strategy: 'merge', redactSecrets: true, now: 5_000 }),
+      (error: unknown) => error instanceof ExportError && /immutable evidence field "evidenceHistory"/.test(error.message),
+    )
+
+    // The equivalence is allowed only when this import opts into redaction.
+    const redactedForm = editMemories(exported.text, (memories) => {
+      const record = memories[0].provenance as Record<string, unknown>
+      record.grounding = 'Quote [REDACTED:openai-key]'
+    })
+    await assert.rejects(
+      importJson(target, redactedForm, { strategy: 'merge', redactSecrets: false, now: 6_000 }),
+      (error: unknown) => error instanceof ExportError && /immutable evidence field "grounding"/.test(error.message),
+    )
+    assert.equal(
+      (getMemory(target, id)?.provenance as Record<string, unknown>).grounding,
+      grounding,
+      'every rejected import leaves the stored evidence unchanged',
+    )
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('R11 redacted restore reports a value-free rewrite count, and a repeated no-op import reports none', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    // Secret in free text: redaction rewrites this row.
+    const rewriteId = saveMemory(source, {
+      scope: 'user', kind: 'fact',
+      l0: `Summary ${CANARY_SECRET}`, l1: `Overview ${CANARY_SECRET}`,
+      l2: `Evidence ${CANARY_SECRET}`, tags: ['safe', CANARY_SECRET],
+      provenance: { note: CANARY_SECRET },
+    })
+    // Secret only in immutable evidence: restored, so no rewrite.
+    const evidenceId = saveMemory(source, {
+      scope: 'user', kind: 'decision',
+      l0: 'Stable summary', l1: 'Stable overview',
+      l2: `Original evidence ${CANARY_SECRET}`,
+      provenance: { grounding: `Quote ${CANARY_SECRET}` },
+    })
+    // No secret at all: untouched by redaction.
+    saveMemory(source, { scope: 'user', kind: 'fact', l0: 'Clean summary', l1: 'Clean overview' })
+
+    const exported = await exportJson(source, { now: 1_000 })
+    await importJson(target, exported.text, { strategy: 'merge', redactSecrets: false, now: 2_000 })
+
+    const merged = await importJson(target, exported.text, { strategy: 'merge', redactSecrets: true, now: 3_000 })
+    assert.deepEqual(
+      { imported: merged.imported, updated: merged.updated, skipped: merged.skipped },
+      { imported: 0, updated: 1, skipped: 2 },
+    )
+    const warning = merged.warnings.find((text) => /redaction rewrote metadata on/.test(text))
+    assert.ok(warning, 'the redacted restore reports its rewrite count')
+    assert.match(warning, /redaction rewrote metadata on 1 rows/)
+    assert.equal(merged.warnings.some((text) => text.includes(CANARY_SECRET)), false, 'the warning carries no secret')
+    assert.equal(merged.warnings.some((text) => text.includes('Summary')), false, 'the warning carries no body')
+    assert.match(getMemory(target, rewriteId)?.l0 ?? '', /\[REDACTED:openai-key\]/)
+    assert.equal(getMemory(target, evidenceId)?.l2, `Original evidence ${CANARY_SECRET}`)
+
+    // Repeating the same redacted import is a no-op and reports no rewrite.
+    const again = await importJson(target, exported.text, { strategy: 'merge', redactSecrets: true, now: 4_000 })
+    assert.deepEqual(
+      { imported: again.imported, updated: again.updated, skipped: again.skipped },
+      { imported: 0, updated: 0, skipped: 3 },
+    )
+    assert.equal(
+      again.warnings.some((text) => /redaction rewrote metadata on/.test(text)),
+      false,
+      'a repeated no-op import does not report a rewrite',
+    )
+
+    // A non-redacted import never reports a redaction rewrite.
+    const plain = await importJson(target, exported.text, { strategy: 'merge', redactSecrets: false, now: 5_000 })
+    assert.equal(plain.warnings.some((text) => /redaction rewrote metadata on/.test(text)), false)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('R11 a fresh redacted restore counts only the rows whose content redaction rewrote', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    saveMemory(source, { scope: 'user', kind: 'fact', l0: `Summary ${CANARY_SECRET}`, l1: 'clean overview' })
+    saveMemory(source, { scope: 'user', kind: 'fact', l0: 'Clean summary', l1: 'clean overview' })
+    const exported = await exportJson(source, { now: 1_000 })
+    const result = await importJson(target, exported.text, { strategy: 'merge', redactSecrets: true, now: 2_000 })
+    assert.equal(result.imported, 2)
+    const warning = result.warnings.find((text) => /redaction rewrote metadata on/.test(text))
+    assert.ok(warning)
+    assert.match(warning, /redaction rewrote metadata on 1 rows/, 'only the secret-bearing row was rewritten')
+    assert.equal(result.warnings.some((text) => text.includes(CANARY_SECRET)), false)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('pinMode a machine pin keeps pin_mode NULL and a repeated merge is a no-op', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const indexId = saveMemory(source, {
+      scope: 'project', kind: 'project_index', projectKey: '/work/machine',
+      l0: 'src/a.ts', l1: 'Title: module', l2: 'pointer body',
+    })
+    const digestId = saveMemory(source, {
+      scope: 'project', kind: 'thread_digest', projectKey: '/work/machine',
+      l0: 'Digest summary', l1: 'Digest overview',
+    })
+    // The scanner/digest writer pins machine rows as a dream exemption; the store
+    // never assigns them a pin_mode (the v9 migration exempts these kinds).
+    source.prepare('UPDATE memories SET pinned = 1 WHERE id = ? OR id = ?').run(indexId, digestId)
+    assert.equal(
+      (source.prepare('SELECT pin_mode FROM memories WHERE id = ?').get(indexId) as { pin_mode: string | null }).pin_mode,
+      null,
+    )
+
+    const exported = await exportJson(source, { now: 1_000 })
+    const document = JSON.parse(exported.text) as ExportDocument
+    for (const memory of document.memories) {
+      assert.equal(memory.pinned, true)
+      assert.equal(memory.pinMode, null, 'the export carries the machine exemption as NULL')
+    }
+
+    const first = await importJson(target, exported.text, { strategy: 'merge', now: 2_000 })
+    assert.equal(first.imported, 2)
+    assert.equal(getMemory(target, indexId)?.pinMode, null, 'a machine row lands with pin_mode NULL, not decaying')
+    assert.equal(getMemory(target, digestId)?.pinMode, null)
+    assert.equal(getMemory(target, indexId)?.pinned, true)
+
+    const again = await importJson(target, exported.text, { strategy: 'merge', now: 3_000 })
+    assert.deepEqual(
+      { imported: again.imported, updated: again.updated, skipped: again.skipped },
+      { imported: 0, updated: 0, skipped: 2 },
+      'a repeated merge of machine rows is a no-op, not a pin_mode rewrite',
+    )
+    assert.equal(getMemory(target, indexId)?.pinMode, null)
+    assert.equal(getMemory(target, digestId)?.pinMode, null)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('pinMode a forged machine core is repaired to broad with NULL mode', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const id = saveMemory(source, {
+      scope: 'project', kind: 'project_index', projectKey: '/work/machine',
+      l0: 'src/a.ts', l1: 'Title: module',
+    })
+    const exported = await exportJson(source, { now: 1_000 })
+    const forged = editMemories(exported.text, (memories) => {
+      memories[0].pinned = true
+      memories[0].role = 'core'
+      memories[0].pinMode = 'permanent'
+      memories[0].coreUntil = 9_999_999
+    })
+    const result = await importJson(target, forged, { strategy: 'merge', now: 2_000 })
+    assert.equal(result.imported, 1)
+    const row = getMemory(target, id)
+    assert.equal(row?.role, 'broad', 'a machine row cannot become a user core pin')
+    assert.equal(row?.pinMode, null)
+    assert.equal(row?.pinned, true, 'the dream exemption flag is preserved')
+    assert.ok(result.warnings.some((text) => text.includes('core without a pin imported as broad')))
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
+test('pinMode a genuine pin change still applies and a normal legacy pin still degrades to decaying', async () => {
+  const source = makeDb()
+  const target = makeDb()
+  try {
+    const id = saveMemory(source, { scope: 'global', kind: 'decision', l0: 'Pinned decision', l1: 'detail' })
+    assert.equal(pinMemory(source, id, 10_000, { mode: 'permanent', untilDays: 30 }), true)
+    const exported = await exportJson(source, { now: 20_000 })
+    await importJson(target, exported.text, { strategy: 'merge', now: 30_000 })
+    assert.equal(getMemory(target, id)?.pinMode, 'permanent')
+    assert.equal(getMemory(target, id)?.role, 'core')
+
+    // A genuine modification: the document now says decaying with no expiry.
+    const changed = editMemories(exported.text, (memories) => {
+      memories[0].pinMode = 'decaying'
+      memories[0].coreUntil = null
+    })
+    const result = await importJson(target, changed, { strategy: 'merge', now: 40_000 })
+    assert.equal(result.updated, 1, 'a real pin modification is applied, not skipped')
+    assert.equal(getMemory(target, id)?.pinMode, 'decaying')
+    assert.equal(getMemory(target, id)?.coreUntil, null)
+  } finally {
+    source.close()
+    target.close()
+  }
+
+  // A normal (non-machine) legacy row without a pin mode still degrades to decaying.
+  const legacySource = makeDb()
+  const legacyTarget = makeDb()
+  try {
+    const legacyId = saveMemory(legacySource, { scope: 'global', kind: 'fact', l0: 'Legacy pin', l1: 'detail' })
+    assert.equal(pinMemory(legacySource, legacyId, 10_000), true)
+    const legacyExport = await exportJson(legacySource, { now: 20_000 })
+    const legacy = editMemories(legacyExport.text, (memories) => {
+      delete memories[0].pinMode
+      delete memories[0].role
+      delete memories[0].coreUntil
+    })
+    await importJson(legacyTarget, legacy, { strategy: 'merge', now: 30_000 })
+    assert.equal(getMemory(legacyTarget, legacyId)?.pinned, true)
+    assert.equal(getMemory(legacyTarget, legacyId)?.pinMode, 'decaying', 'a normal legacy pin still degrades to decaying')
+  } finally {
+    legacySource.close()
+    legacyTarget.close()
   }
 })

@@ -1,5 +1,5 @@
 /**
- * Dream scheduling: the daily run, the idle run and the manual
+ * Dream scheduling (design §12.1): the daily run, the idle run and the manual
  * run, plus the single-run bookkeeping that wraps every trigger.
  *
  * The scheduler owns three concerns:
@@ -389,7 +389,7 @@ export interface DreamRunnerDeps {
   /** Mechanical phase override (tests and the future semantic pipeline). */
   mechanical?: typeof runMechanical
   /**
-   * Optional cold vector mirror refreshed by the mechanical phase;
+   * Optional cold vector mirror (Task 19/M8) refreshed by the mechanical phase;
    * omitted when `retrieval.cold.enabled` is off. Its failures are warnings on
    * the run, never a failed dream.
    */
@@ -400,7 +400,7 @@ export interface DreamRunnerDeps {
   coldLimit?: number
   /**
    * Semantic (LLM) phase, run after the mechanical phase inside the same lock,
-   * heartbeat and `dream_runs` row. The signal is cancelled when the
+   * heartbeat and `dream_runs` row (T12). The signal is cancelled when the
    * heartbeat sees the lock reclaimed by another process, so a run that lost
    * the lock stops spending model calls; a thrown failure is recorded as a
    * warning and does not fail the run.
@@ -410,6 +410,8 @@ export interface DreamRunnerDeps {
   lock?: Pick<AcquireFileLockOptions, 'staleMs'>
   /** Timer primitives for the lock heartbeat; defaults to the global timers. */
   timer?: DreamTimer
+  /** External cancellation used by plugin unload to stop a running dream. */
+  signal?: AbortSignal
   /**
    * Lock heartbeat interval; defaults to a third of the lock staleness (about
    * 200 s for the ten-minute default), comfortably inside the window a
@@ -468,6 +470,11 @@ export function createDreamRunner(
     }
   }
 
+  /** Whether an external cancellation signal has fired. */
+  function signalAborted(signal: AbortSignal | undefined): boolean {
+    return signal?.aborted === true
+  }
+
   /**
    * Read the newest unfinished `dream_runs` row.
    *
@@ -484,6 +491,7 @@ export function createDreamRunner(
   }
 
   return async (trigger: DreamTrigger): Promise<DreamStats> => {
+    if (deps.signal?.aborted === true) throw new Error('dream aborted')
     const lock = await acquireFileLock(deps.lockPath, {
       now: clock,
       ...(deps.lock?.staleMs === undefined ? {} : { staleMs: deps.lock.staleMs }),
@@ -498,6 +506,9 @@ export function createDreamRunner(
     // process means this run no longer owns the store: the heartbeat aborts it
     // so no further model calls or writes are spent on a run that lost.
     const controller = new AbortController()
+    const abortFromExternal = (): void => controller.abort()
+    if (signalAborted(deps.signal)) controller.abort()
+    else deps.signal?.addEventListener('abort', abortFromExternal, { once: true })
 
     /**
      * Stop the heartbeat and wait for an in-flight refresh.
@@ -591,6 +602,7 @@ export function createDreamRunner(
         ...(deps.coldLimit === undefined ? {} : { coldLimit: deps.coldLimit }),
       }
       const mechanicalStats = await mechanical(deps.db, mechanicalConfig)
+      if (controller.signal.aborted) throw new Error('dream aborted')
       // The semantic phase shares the lock, the heartbeat and this row. Its
       // failure is a warning, not a failed dream: the mechanical work already
       // committed and the report must still be written.
@@ -625,6 +637,7 @@ export function createDreamRunner(
       }
       throw error
     } finally {
+      deps.signal?.removeEventListener('abort', abortFromExternal)
       await stopHeartbeat()
       await lock.release().catch((error: unknown) => {
         deps.logger?.warn?.(

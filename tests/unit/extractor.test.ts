@@ -74,6 +74,39 @@ test('parseCandidates normalises a valid response', () => {
   assert.equal(fact.grounding, undefined, 'missing grounding stays absent')
 })
 
+test('parseCandidates separates summary from original evidence and assigns DEC/EVD ids', () => {
+  const candidates = parseCandidates(JSON.stringify({
+    memories: [memory({
+      kind: 'decision',
+      l0: 'Use journald',
+      l1: 'The user selected journald.',
+      evidence: { text: '就按 B 来，用 journald', quote: '用 journald' },
+    })],
+  }))
+  const candidate = candidates[0]
+  assert.equal(candidate.l0, 'Use journald')
+  assert.deepEqual(candidate.evidence, { text: '就按 B 来，用 journald', quote: '用 journald' })
+  assert.equal(candidate.l2, '就按 B 来，用 journald', 'evidence.text is retained as immutable l2')
+  assert.equal(candidate.grounding, '用 journald')
+  assert.match(candidate.decisionId ?? '', /^DEC-[0-9a-f-]{36}$/u)
+  assert.match(candidate.evidenceId ?? '', /^EVD-[0-9a-f-]{36}$/u)
+})
+
+test('parseCandidates keeps legacy evidence fields but does not number evidence-less decisions', () => {
+  const [legacy, missing] = parseCandidates(JSON.stringify({
+    memories: [
+      memory({ kind: 'decision', l2: 'Use journald', grounding: 'journald' }),
+      memory({ kind: 'decision', l0: 'No evidence' }),
+    ],
+  }))
+  assert.deepEqual(legacy.evidence, { text: 'Use journald', quote: 'journald' })
+  assert.ok(legacy.decisionId)
+  assert.ok(legacy.evidenceId)
+  assert.equal(missing.evidence, undefined)
+  assert.equal(missing.decisionId, undefined)
+  assert.equal(missing.evidenceId, undefined)
+})
+
 test('parseCandidates defaults missing scores to 0.5', () => {
   const candidates = parseCandidates(JSON.stringify({ memories: [memory()] }))
 
@@ -195,6 +228,12 @@ test('buildExtractionSystemPrompt injects the candidate cap', () => {
   assert.doesNotMatch(prompt, /\{\{maxCandidates\}\}/)
   assert.match(prompt, /at most 3 memories/i)
   assert.match(prompt, /JSON/)
+  assert.match(prompt, /immutable evidence/i)
+  assert.match(prompt, /evidence\.text/)
+  assert.match(prompt, /evidence\.quote/)
+  assert.match(prompt, /Important decisions require both/)
+  assert.match(prompt, /DEC-<uuid7>/)
+  assert.match(prompt, /EVD-<uuid7>/)
 })
 
 test('parseCandidates tolerates trailing prose that contains a closing brace', () => {

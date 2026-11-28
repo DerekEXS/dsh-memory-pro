@@ -1,5 +1,5 @@
 /**
- * Host Remote surface of the memory plugin.
+ * Host Remote surface of the memory plugin (Task 16, design §13).
  *
  * The class is the single business entry point behind the wire namespace
  * `memory`: the Web settings page and the memory browser call these methods
@@ -18,7 +18,7 @@
  *
  * The plugin config row stays authoritative for every read-only field. The
  * mutable subset a settings page may change is persisted as JSON under the
- * `meta.settings_overrides` key; reports those saved values back from
+ * `meta.settings_overrides` key; Task 16 reports those saved values back from
  * `getSettings` and applies them to the running plugin only after a reload.
  */
 import type { DatabaseSync } from 'node:sqlite'
@@ -46,7 +46,6 @@ import {
   MEMORY_ROLES,
   MEMORY_SCOPES,
   buildSearchText,
-  deleteMemory as deleteMemoryRow,
   getMemory as getMemoryRow,
   toMemoryRow,
   type MemoryRow,
@@ -72,11 +71,26 @@ import {
 } from './tiers.ts'
 import { PROJECT_INDEX_KIND } from './project/index.ts'
 import { nowMs } from './util/time.ts'
+import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets } from './util/redact.ts'
 import { assertEntrySize, VaultError } from './vault/keyguard.ts'
 import { newVaultId, removeVaultEntry, vaultEntryAad, type VaultRuntime } from './vault/use.ts'
 import type { ScryptParams } from './vault/crypto.ts'
 import { makePlaceholder } from './vault/placeholders.ts'
+import { deleteMemoryWithPolicy, UPDATABLE_KINDS } from './store/update.ts'
+import {
+  assertImmutableEvidence,
+  createEvidenceId,
+  hashMemorySummary,
+  isEvidenceId,
+  provenanceRecord,
+  reviseMemorySummary,
+} from './model/evidence.ts'
+import {
+  MACHINE_MANAGED_KINDS,
+  resolveActorPolicy,
+  type ActorPolicy,
+} from './access-policy.ts'
 
 /** Remote failure codes owned by this plugin, merged into the shared map. */
 declare module '@deepseek-ai/dsh-typert-protocol' {
@@ -99,6 +113,8 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'vault-protector-failed': {}
     /** A requested vault entry id does not exist. */
     'vault-not-found': {}
+    /** The plugin is stopping and refuses new Remote work. */
+    'memory/stopped': {}
   }
 }
 
@@ -146,7 +162,7 @@ export interface VaultSealedBlob {
 
 /**
  * The vault session shared by the Remote, the tools and automatic capture
- *
+ * (Task 17).
  *
  * The plugin passes the one runtime it already uses for `vault_*`, so unlocking
  * from the settings page makes automatic capture and the tools work, and
@@ -172,7 +188,7 @@ export interface VaultSession {
   fingerprint?(secret: string): string | null
 }
 
-/** Scheduler control the Remote exposes to the UI. */
+/** Scheduler control the Remote exposes to the UI (Task 17). */
 export interface DreamSchedulerLike {
   /** Run one manual dream; `null` means "refused or failed". */
   runNow(): Promise<DreamStats | null>
@@ -260,7 +276,7 @@ export interface DreamRunStatsView {
   warnings: string[]
   semantic?: {
     merges: number
-    /** Near-duplicate pairs a lower merge threshold would have merged. */
+    /** Near-duplicate pairs a lower merge threshold would have merged (Task 7). */
     mergeCandidates: number
     superseded: number
     summarized: number
@@ -294,6 +310,7 @@ export type MemoryHealthAlertCode =
   | 'embedding-not-configured'
   | 'rerank-not-configured'
   | 'extraction-not-configured'
+  | 'extract-empty'
   | 'dream-last-failed'
   | 'db-too-large'
   | 'wal-too-large'
@@ -323,6 +340,8 @@ export interface MemoryHealthView {
     byTier: Record<number, number>
     byStatus: Record<string, number>
     projectIndex: number
+    /** Empty extraction completions recorded in the last 24 hours. */
+    extractEmptyRecent: number
   }
   vault: VaultStateView
   dream: {
@@ -336,7 +355,7 @@ export interface MemoryHealthView {
   alerts: MemoryHealthAlert[]
   recentHits: MemoryHealthHit[]
   /**
-   * State of the optional L3 cold vector mirror. `unavailable` is
+   * State of the optional L3 cold vector mirror (Task 19/M8). `unavailable` is
    * the normal state of a disabled/absent mirror, not a failure that blocks
    * retrieval; the L3 pool then uses the SQLite brute-force scan.
    */
@@ -357,7 +376,7 @@ export interface RemoteDeps {
   /** Append one audit entry; defaults to {@link recordAudit} on `db`. */
   audit?(entry: AuditEntry): void
   /**
-   * Shared vault session. Omitted only by a test double that wants
+   * Shared vault session (Task 17). Omitted only by a test double that wants
    * the read-only settings projection; every mutating vault method then
    * reports `vault-protector-failed`.
    */
@@ -369,15 +388,21 @@ export interface RemoteDeps {
    * fallback for tests and UI-only hosts.
    */
   vaultRuntime?: VaultRuntime
-  /** Dream scheduler control; omitted means manual runs are unavailable. */
+  /** Dream scheduler control (Task 17); omitted means manual runs are unavailable. */
   scheduler?: DreamSchedulerLike
   /** Test-only scrypt cost override for encrypted backup export/import. */
   scrypt?: Pick<ScryptParams, 'N' | 'r' | 'p'>
   /**
-   * Optional L3 cold vector mirror. Omitted when the mirror is
+   * Optional L3 cold vector mirror (Task 19/M8). Omitted when the mirror is
    * disabled or unavailable; `health` then reports `kind: 'unavailable'`.
    */
   coldIndex?: ColdVectorIndex
+  /** Whether plugin unload has begun; omitted by standalone test doubles. */
+  isStopping?(): boolean
+  /** Register one admitted Remote call before its method starts. */
+  onCallStart?(): void
+  /** Release one admitted Remote call after its method resolves or rejects. */
+  onCallEnd?(): void
 }
 
 /** Counts carried by one UI backup export. */
@@ -649,6 +674,9 @@ const HEALTH_DB_WARN_BYTES = 200 * 1024 * 1024
 /** WAL size above which `health` reports a warning (64 MiB). */
 const HEALTH_WAL_WARN_BYTES = 64 * 1024 * 1024
 
+/** Recent window for the empty-extraction health count (24 hours). */
+const HEALTH_EXTRACT_EMPTY_WINDOW_MS = 24 * 60 * 60 * 1000
+
 /** Keys a sanitized audit detail must never copy (prototype pollution). */
 const FORBIDDEN_DETAIL_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
 
@@ -860,6 +888,11 @@ function invalidInput(field: string | undefined, reason: string): RemoteError<'m
   })
 }
 
+/** History rows are append-only; all other kinds belong to the semantic family. */
+function kindFamily(kind: string): 'history' | 'semantic' {
+  return kind === 'decision' || kind === 'event' ? 'history' : 'semantic'
+}
+
 /** Build the memory-not-found failure. */
 function notFound(id: string): RemoteError<'memory/not-found'> {
   return new RemoteError('memory/not-found', `memory ${id} does not exist`, { id })
@@ -923,7 +956,7 @@ function requiredPassphrase(value: unknown): string {
 /**
  * Canonicalize a user-authorized vault host allowlist.
  *
- * Only the user reaches this path (`vaultSetAllowlist` is a Remote
+ * R17b: only the user reaches this path (`vaultSetAllowlist` is a Remote
  * method, never a model tool). Each entry is parsed as an HTTPS authority so
  * `Example.COM:443`, `example.com/path` and `example.com` collapse to the same
  * lowercase `host` (with an explicit port preserved), blanks are dropped and
@@ -1223,7 +1256,7 @@ export interface EffectiveSettings {
 /**
  * Layer the persisted settings overrides onto the Loader configuration.
  *
- * The settings page stores one dotted path per accepted field while
+ * The settings page stores one dotted path per accepted field (Task 16) while
  * the Loader config is a nested object, so the merge walks each path, validates
  * the stored value through the same parser `setSettings` used, writes it into a
  * cloned config and then re-validates the complete object through the shared
@@ -1339,16 +1372,32 @@ function listItemOf(row: MemoryRow): MemoryListItem {
  *
  * @param prototype Prototype that owns the implementation methods.
  * @param names Public instance method names, in declaration order.
+ * @param beforeCall Optional guard/start hook; its returned end hook runs after settle.
  */
-export function markRemoteMethods(prototype: object, names: readonly string[]): void {
+export function markRemoteMethods(
+  prototype: object,
+  names: readonly string[],
+  beforeCall?: (instance: object) => (() => void) | void,
+): void {
   const initializers: Array<() => void> = []
   for (const name of names) {
     const method = Reflect.get(prototype, name)
     if (typeof method !== 'function') {
       throw new TypeError(`memory remote: ${name} must be a method`)
     }
+    const guarded = beforeCall === undefined
+      ? method
+      : async function (this: object, ...args: unknown[]): Promise<unknown> {
+          const afterCall = beforeCall(this)
+          try {
+            return await method.apply(this, args)
+          } finally {
+            afterCall?.()
+          }
+        }
+    Reflect.set(prototype, name, guarded)
     Remote(
-      method as (this: object, ...args: unknown[]) => unknown,
+      guarded as (this: object, ...args: unknown[]) => unknown,
       {
         kind: 'method',
         name,
@@ -1382,6 +1431,26 @@ export class MemoryRemote extends TypertRemoteService {
   constructor(ctx: Context, deps: RemoteDeps) {
     super(ctx, 'memory', { namespace: 'memory' })
     this.deps = deps
+  }
+
+  private uiPolicy(): ActorPolicy {
+    // Remote is the trusted Owner UI, not a model actor. Type, redaction and
+    // append-only evidence invariants still apply below.
+    return resolveActorPolicy(undefined, undefined, { actor: 'ui' })
+  }
+
+  /** Lifecycle guard shared by every marked Remote method. */
+  assertActive(): void {
+    if (this.deps.isStopping?.() === true) {
+      throw new RemoteError('memory/stopped', 'the memory plugin is stopping', {})
+    }
+  }
+
+  /** @internal Admit one call and register it for the plugin's unload drain. */
+  startCall(): () => void {
+    this.assertActive()
+    this.deps.onCallStart?.()
+    return () => this.deps.onCallEnd?.()
   }
 
   /** Append one audit entry through the injected writer or the store. */
@@ -1590,7 +1659,7 @@ export class MemoryRemote extends TypertRemoteService {
     const tier = optionalTier(raw.tier)
     const role = optionalRole(raw.role)
     const project =
-      raw.project === undefined ? undefined : requiredText(raw.project, 'project', 1024)
+      raw.project === undefined ? undefined : normalizeProjectKey(requiredText(raw.project, 'project', 1024))
     const tags = raw.tags === undefined ? undefined : tagList(raw.tags)
     const query = raw.query === undefined ? '' : requireQuery(raw.query)
     const limit = pageLimit(raw.limit, DEFAULT_LIST_LIMIT)
@@ -1741,15 +1810,22 @@ export class MemoryRemote extends TypertRemoteService {
     let tags = existing.tags
     let importance = existing.importance
     let kind = existing.kind
+    let basis: string | null = null
+    let provenance = existing.provenance
+    // Stored basis is a column; keep reading it authoritative rather than guessing from provenance.
+    const basisRow = this.deps.db.prepare('SELECT basis FROM memories WHERE id = ?').get(id) as { basis?: unknown } | undefined
+    basis = typeof basisRow?.basis === 'string' ? basisRow.basis : null
     if (Object.hasOwn(record, 'l0')) {
-      l0 = requiredText(record.l0, 'l0', MAX_L0_CHARS)
+      l0 = redactSecrets(requiredText(record.l0, 'l0', MAX_L0_CHARS))
       if (l0 !== existing.l0) changed.push('l0')
     }
     if (Object.hasOwn(record, 'l1')) {
-      l1 = requiredText(record.l1, 'l1', MAX_L1_CHARS)
+      l1 = redactSecrets(requiredText(record.l1, 'l1', MAX_L1_CHARS))
       if (l1 !== existing.l1) changed.push('l1')
     }
     if (Object.hasOwn(record, 'l2')) {
+      const requestedKind = typeof record.kind === 'string' ? record.kind : existing.kind
+      const targetIsHistory = requestedKind === 'decision' || requestedKind === 'event'
       if (record.l2 !== null && typeof record.l2 !== 'string') {
         throw invalidInput('l2', 'must be a string or null')
       }
@@ -1757,11 +1833,31 @@ export class MemoryRemote extends TypertRemoteService {
       if (trimmed.length > MAX_L2_CHARS) {
         throw invalidInput('l2', `must be at most ${MAX_L2_CHARS} characters`)
       }
-      l2 = trimmed === '' ? null : trimmed
-      if (l2 !== existing.l2) changed.push('l2')
+      const nextL2 = trimmed === '' ? null : redactSecrets(trimmed)
+      const provenanceRecord = provenance !== null && typeof provenance === 'object' && !Array.isArray(provenance)
+        ? provenance as Record<string, unknown> : {}
+      if (nextL2 !== existing.l2 && (targetIsHistory || existing.l2 !== null || typeof provenanceRecord.evidenceId === 'string')) {
+        throw invalidInput('l2', 'original evidence is immutable')
+      }
+      l2 = nextL2
+      if (l2 !== existing.l2) {
+        changed.push('l2')
+        if (typeof provenanceRecord.evidenceId !== 'string') {
+          const evidenceId = createEvidenceId()
+          provenance = {
+            ...provenanceRecord,
+            evidenceId,
+            summaryRevision: 1,
+            summaryOf: evidenceId,
+            summaryModel: 'ui',
+            summaryUpdatedAt: nowMs(),
+            summaryPreviousHash: hashMemorySummary({ l0: existing.l0, l1: existing.l1, tags: existing.tags }),
+          }
+        }
+      }
     }
     if (Object.hasOwn(record, 'tags')) {
-      tags = tagList(record.tags)
+      tags = tagList(record.tags).map((tag) => redactSecrets(tag))
       if (tags.join('\u0000') !== existing.tags.join('\u0000')) changed.push('tags')
     }
     if (Object.hasOwn(record, 'importance')) {
@@ -1777,18 +1873,63 @@ export class MemoryRemote extends TypertRemoteService {
       if (typeof value !== 'string' || !(MEMORY_KINDS as readonly string[]).includes(value)) {
         throw invalidInput('kind', `must be one of ${MEMORY_KINDS.join(', ')}`)
       }
+      if (value !== existing.kind) {
+        if (value === 'decision') {
+          throw invalidInput('kind', 'a decision may only be created by extraction')
+        }
+        if (!(UPDATABLE_KINDS as readonly string[]).includes(value)) {
+          throw invalidInput('kind', 'machine-managed kinds cannot be set through the UI')
+        }
+        if (MACHINE_MANAGED_KINDS.has(existing.kind)) {
+          throw invalidInput('kind', 'machine-managed kinds cannot be changed through the UI')
+        }
+        if (existing.kind === 'decision' && value !== 'fact' && value !== 'preference') {
+          throw invalidInput('kind', 'a decision may only be reclassified as fact or preference')
+        }
+        if (existing.pinned && kindFamily(value) !== kindFamily(existing.kind)) {
+          throw invalidInput('kind', 'a pinned memory cannot change kind family')
+        }
+      }
       kind = value
       if (kind !== existing.kind) changed.push('kind')
     }
+    if (changed.some((field) => field === 'l0' || field === 'l1')) {
+      const previous = provenanceRecord(provenance)
+      // Legacy rows have no immutable evidence to revise. Leave them unversioned
+      // instead of manufacturing a summary audit trail.
+      if (isEvidenceId(previous.evidenceId)) {
+        provenance = reviseMemorySummary({
+          current: { ...existing, l2, provenance },
+          next: { l0, l1, tags },
+          summaryModel: 'ui',
+          updatedAt: nowMs(),
+        }).provenance
+      }
+    }
     if (changed.length === 0) return { ok: true, id, vectorStale: false }
+    const currentEvidence = provenanceRecord(existing.provenance)
+    if (
+      existing.l2 !== null ||
+      typeof currentEvidence.grounding === 'string' ||
+      currentEvidence.evidence !== undefined
+    ) {
+      assertImmutableEvidence(existing, { ...existing, l0, l1, l2, tags, provenance })
+    }
+    if (kind !== existing.kind && kindFamily(kind) !== kindFamily(existing.kind)) {
+      basis = null
+      if (provenance !== null && typeof provenance === 'object' && !Array.isArray(provenance)) {
+        const { grounding: _grounding, speakerEvidence: _speakerEvidence, speaker: _speaker, ...safe } = provenance as Record<string, unknown>
+        provenance = safe
+      }
+    }
     // `kind` participates in the search text (a project index indexes its body),
     // so it invalidates the embedding like the text fields do.
     const textChanged = changed.some((field) => field !== 'importance')
 
-    const searchText = buildSearchText({
+    const searchText = kind === 'project_index' ? '' : buildSearchText({
       l0,
       l1,
-      ...(kind === 'project_index' && l2 !== null ? { body: l2 } : {}),
+      ...(l2 === null ? {} : { body: l2 }),
       tags,
     })
     const sets = [
@@ -1798,6 +1939,8 @@ export class MemoryRemote extends TypertRemoteService {
       'tags = ?',
       'importance = ?',
       'kind = ?',
+      'basis = ?',
+      'provenance = ?',
       'search_text = ?',
       'updated_at = ?',
     ]
@@ -1808,6 +1951,8 @@ export class MemoryRemote extends TypertRemoteService {
       JSON.stringify(tags),
       importance,
       kind,
+      basis,
+      provenance === null ? null : JSON.stringify(provenance),
       searchText,
       nowMs(),
     ]
@@ -1849,32 +1994,11 @@ export class MemoryRemote extends TypertRemoteService {
     throwIfAborted(signal)
     const record = recordOf(input, 'input')
     const id = requiredId(record.id)
-    const db = this.deps.db
-    db.exec('BEGIN IMMEDIATE')
-    try {
-      const deleted = deleteMemoryRow(db, id)
-      let hits = 0
-      let links = 0
-      if (deleted) {
-        const hitResult = db.prepare('DELETE FROM memory_hits WHERE memory_id = ?').run(id)
-        const linkResult = db
-          .prepare('DELETE FROM memory_links WHERE from_id = ? OR to_id = ?')
-          .run(id, id)
-        hits = Number(hitResult.changes)
-        links = Number(linkResult.changes)
-        this.audit({
-          actor: 'ui',
-          action: 'memory.delete',
-          memoryId: id,
-          detail: { hits, links },
-        })
-      }
-      db.exec('COMMIT')
-      return { ok: true, deleted }
-    } catch (error) {
-      db.exec('ROLLBACK')
-      throw error
-    }
+    const result = deleteMemoryWithPolicy(this.deps.db, id, nowMs(), {
+      policy: this.uiPolicy(),
+      audit: (entry) => this.audit(entry),
+    })
+    return { ok: true, deleted: result.deleted }
   }
 
   /**
@@ -2602,7 +2726,7 @@ export class MemoryRemote extends TypertRemoteService {
   }
 
   /**
-   * Replace the host allowlist of one entry as the user.
+   * Replace the host allowlist of one entry as the user (R17b).
    *
    * This is a user-authorized Remote action, never a model tool: a
    * model-created entry starts with `[]`, which refuses every host until the
@@ -2696,7 +2820,7 @@ export class MemoryRemote extends TypertRemoteService {
   }
 
   /**
-   * Export the store as one downloadable backup document.
+   * Export the store as one downloadable backup document (Task 18).
    *
    * The document carries memory text, which is the point of a backup, so the
    * page must treat the returned text as user data: it is shown to the user for
@@ -2761,7 +2885,7 @@ export class MemoryRemote extends TypertRemoteService {
   }
 
   /**
-   * Restore a backup produced by {@link exportBackup}.
+   * Restore a backup produced by {@link exportBackup} (Task 18).
    *
    * The document is validated before anything is written. `merge` upserts by id
    * and leaves unrelated local rows alone; `replace` clears memories, links and
@@ -2797,6 +2921,7 @@ export class MemoryRemote extends TypertRemoteService {
         record.text,
         {
           strategy: strategyValue,
+          redactSecrets: true,
           ...(passphrase === undefined ? {} : { passphrase }),
         },
         this.backupSeams(),
@@ -2977,6 +3102,11 @@ export class MemoryRemote extends TypertRemoteService {
               config.extraction.model.trim() !== '')),
       },
     }
+    const healthNow = nowMs()
+    const extractEmptyRow = db
+      .prepare("SELECT COUNT(*) AS total FROM audit_log WHERE action = 'extract-empty' AND at >= ? AND at <= ?")
+      .get(healthNow - HEALTH_EXTRACT_EMPTY_WINDOW_MS, healthNow) as { total?: unknown } | undefined
+    const extractEmptyRecent = finiteNumber(extractEmptyRow?.total, 0)
     const alerts: MemoryHealthAlert[] = []
     if (vault.degradation !== undefined) {
       alerts.push({ code: 'vault-degraded', severity: 'warn' })
@@ -2996,6 +3126,9 @@ export class MemoryRemote extends TypertRemoteService {
     }
     if (!providers.extraction.configured) {
       alerts.push({ code: 'extraction-not-configured', severity: 'warn' })
+    }
+    if (extractEmptyRecent > 0) {
+      alerts.push({ code: 'extract-empty', severity: 'warn', detail: String(extractEmptyRecent) })
     }
     if (lastRunFailed) alerts.push({ code: 'dream-last-failed', severity: 'warn' })
     if (dbBytes > HEALTH_DB_WARN_BYTES) {
@@ -3023,6 +3156,7 @@ export class MemoryRemote extends TypertRemoteService {
         byTier,
         byStatus,
         projectIndex: count("SELECT COUNT(*) AS total FROM memories WHERE kind = 'project_index'"),
+        extractEmptyRecent,
       },
       vault,
       dream: { lastRun },
@@ -3040,7 +3174,9 @@ export class MemoryRemote extends TypertRemoteService {
 }
 
 // Attach the Remote markers once, before any instance is constructed.
-markRemoteMethods(MemoryRemote.prototype, REMOTE_METHOD_NAMES)
+markRemoteMethods(MemoryRemote.prototype, REMOTE_METHOD_NAMES, (service) =>
+  (service as MemoryRemote).startCall(),
+)
 
 /**
  * Create the Host Remote service in the given plugin context.

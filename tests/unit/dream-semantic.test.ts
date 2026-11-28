@@ -1,5 +1,5 @@
 /**
- * Dream semantic (fix round 1) and its runner composition.
+ * Dream semantic (T12, fix round 1) and its runner composition.
  *
  * Every test runs against a real SQLite database and fake model/embedding
  * clients, so the suite never opens a socket. The fake generator records each
@@ -36,6 +36,7 @@ import {
   type SaveMemoryInput,
 } from '../../src/store/memories.ts'
 import type { TierConfig } from '../../src/tiers.ts'
+import { estimateTokens } from '../../src/util/token.ts'
 import { acquireFileLock, LockBusyError } from '../../src/util/lock.ts'
 import type { FakeGenerateRequest } from '../fixtures/fake-llm.ts'
 
@@ -271,6 +272,10 @@ function makeSemanticStats(overrides: Partial<SemanticStats> = {}): SemanticStat
     superseded: 0,
     summarized: 0,
     llmCalls: 0,
+    llmTokens: 0,
+    embeddingCalls: 0,
+    embeddingTokens: 0,
+    budgetExhausted: false,
     errors: [],
     warnings: [],
     warningsTruncated: 0,
@@ -652,6 +657,44 @@ test('runSemantic stops after one LLM call when the token budget is tiny', async
     assert.equal(stats.llmCalls, 1, 'the token budget stops further model calls')
     assert.equal(generate.requests.length, 1)
     assert.equal(stats.merges, 1, 'the pair already decided before the stop is still written')
+    const request = generate.requests[0]
+    const response = mergeReply(request)
+    assert.equal(
+      stats.llmTokens,
+      estimateTokens(request.system) + estimateTokens(request.user) + estimateTokens(response),
+      'the settled call is charged for its prompt and actual returned output',
+    )
+    assert.equal(stats.budgetExhausted, true)
+  })
+})
+
+test('rewrite embeddings use a separate call budget and stop later embedding calls', async () => {
+  await withDb(async (db) => {
+    const ids = [0, 1, 2, 3].map((index) =>
+      seed(
+        db,
+        { l0: `Install note ${index}`, l1: `Install detail ${index}.`, vector: [1, 0] },
+        NOW - index * HOUR,
+      ),
+    )
+    const generate = createGenerator(mergeReply)
+    const embedder = createEmbedder(() => [0.5, 0.5])
+
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), {
+      ...SEMANTIC,
+      batchSize: 1,
+      maxLlmCalls: 2,
+      maxEmbeddingCalls: 1,
+    })
+
+    assert.equal(stats.llmCalls, 2, 'embedding does not consume the LLM call budget')
+    assert.equal(stats.merges, 2)
+    assert.equal(embedder.calls.length, 1, 'the second rewrite is not embedded')
+    assert.equal(stats.embeddingCalls, 1)
+    assert.ok((stats.embeddingTokens ?? 0) > 0, 'embedding input is accounted after the call')
+    assert.equal(stats.budgetExhausted, true)
+    assert.deepEqual(storedVectorOf(db, ids[1])?.values, [0.5, 0.5])
+    assert.equal(storedVectorOf(db, ids[3]), null, 'budget exhaustion clears the stale vector')
   })
 })
 
@@ -1007,6 +1050,28 @@ test('runSemantic clears a rewritten memory vector when no embedder is available
       stats.warnings.some((warning) => /vector|embedder/i.test(warning)),
       `expected a vector warning, got ${JSON.stringify(stats.warnings)}`,
     )
+  })
+})
+
+test('a mismatched embedding response is charged once and clears the stale vector', async () => {
+  await withDb(async (db) => {
+    seed(db, { l0: 'Current note', l1: 'A current note.', vector: [1, 0] }, NOW)
+    const older = seed(db, { l0: 'Older note', l1: 'An older note.', vector: [1, 0] }, NOW - HOUR)
+    const generate = createGenerator(mergeReply)
+    const embedder: NonNullable<SemanticDeps['embedder']> = {
+      signature: SIGNATURE,
+      async embed() {
+        return { vectors: [], model: 'fake-embed', dim: 2 }
+      },
+    }
+
+    const stats = await runSemantic(makeDeps(db, { generate, embedder }), SEMANTIC)
+
+    assert.equal(stats.merges, 1)
+    assert.equal(stats.embeddingCalls, 1, 'validation failure does not double-charge the call')
+    assert.ok((stats.embeddingTokens ?? 0) > 0)
+    assert.ok(stats.warnings.some((warning) => /mismatched vector list/.test(warning)))
+    assert.equal(storedVectorOf(db, older), null)
   })
 })
 

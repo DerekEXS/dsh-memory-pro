@@ -1,10 +1,19 @@
 ﻿import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import type { FileHandle } from 'node:fs/promises'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Config } from '../../src/config.ts'
 import { createInjector, type PreStepDecision } from '../../src/inject.ts'
@@ -16,7 +25,10 @@ import {
   registerProjectRoot,
   syncProjectIndex,
 } from '../../src/project/index.ts'
-import { scanProject } from '../../src/project/scan.ts'
+import {
+  createProjectRefreshCoordinator,
+  scanProject,
+} from '../../src/project/scan.ts'
 import { openDb } from '../../src/store/db.ts'
 import { searchFts } from '../../src/store/fts.ts'
 import { getMemory, saveMemory } from '../../src/store/memories.ts'
@@ -255,6 +267,58 @@ test('scanProject skips binary files and files above the byte limit', async () =
   assert.equal(result.skipped.tooLarge, 1)
 })
 
+test('scanProject rejects a sparse oversized file from fstat without an unbounded read', async () => {
+  const root = makeProject({
+    'at-limit.md': '12345678',
+    'ok.md': '# Fine\n',
+  })
+  const oversized = join(root, 'grown.md')
+  writeFileSync(oversized, '')
+  truncateSync(oversized, 64 * 1024 * 1024)
+
+  const result = await scanProject(root, {
+    maxFiles: 100,
+    maxFileBytes: 8,
+    gitignore: false,
+  })
+
+  assert.deepEqual(result.files.map((file) => file.path), ['at-limit.md', 'ok.md'])
+  assert.equal(result.skipped.tooLarge, 1, 'the 64 MiB sparse file never reaches readFile')
+  assert.equal(result.incomplete, false)
+})
+
+test('scanProject rejects a file that grows after fstat by reading only limit + 1 bytes', async () => {
+  const root = makeProject({ 'grow.md': '1234' })
+  const grown = Buffer.from('12345')
+  const handle = {
+    async stat() {
+      return { isFile: () => true, size: 4, mtimeMs: NOW }
+    },
+    async read(buffer: Buffer, offset: number, length: number) {
+      const bytesRead = Math.min(length, grown.length)
+      grown.copy(buffer, offset, 0, bytesRead)
+      return { bytesRead, buffer }
+    },
+    async close() {},
+  } as unknown as FileHandle
+  let reads = 0
+
+  const result = await scanProject(root, {
+    maxFiles: 100,
+    maxFileBytes: 4,
+    gitignore: false,
+    openFile: async () => {
+      reads += 1
+      return handle
+    },
+  })
+
+  assert.equal(reads, 1)
+  assert.deepEqual(result.files, [], 'the post-fstat growth is not indexed')
+  assert.equal(result.skipped.tooLarge, 1)
+  assert.equal(result.incomplete, false)
+})
+
 test('scanProject truncates at maxFiles and reports it', async () => {
   const root = makeProject({
     'a.md': 'a',
@@ -314,7 +378,7 @@ test('syncProjectIndex inserts one searchable project_index row per file', async
       assert.equal(row.scope, 'project')
       assert.equal(row.tier, 2)
       assert.equal(row.status, 'active')
-      assert.equal(row.pinned, 1, 'a project pointer is pinned so dream never demotes it')
+      assert.equal(row.pinned, 1, 'a project pointer is pinned so dream never demotes it (R14b)')
       assert.equal(row.importance, 0.4)
       assert.equal(row.confidence, 0.9)
       assert.deepEqual(JSON.parse(row.tags), ['project'])
@@ -344,7 +408,7 @@ test('syncProjectIndex inserts one searchable project_index row per file', async
     assert.ok(app.l1.length <= 800)
 
     // v0.4.0: file pointers are kept out of the full-text index. They were 60% of
-    // the table and indexed text characters, so an unrelated query matched
+    // the table and a large share of indexed text, so an unrelated query matched
     // them first. Reading them is `read`/`glob`/`grep` work, not recall work.
     const hits = searchFts(db, 'unique-install-token', {
       kind: 'project_index',
@@ -679,7 +743,7 @@ test('project index rows keep their body but never enter the full-text index', a
     const row = projectRows(db, projectKey)[0]
 
     // v0.4.0 deliberately keeps pointers out of the index: they were 60% of the
-    // rows and indexed text text, so unrelated queries matched them first.
+    // rows and a large share of indexed text, so unrelated queries matched them first.
     assert.deepEqual(
       searchFts(db, 'zzquniquebodytoken', { kind: 'project_index' }),
       [],
@@ -785,7 +849,7 @@ test('readProjectRoots normalizes and dedupes a registry written by an older bui
 })
 
 test('the v4 migration makes a legacy raw-cwd project row visible to the injector', async () => {
-  // A project-index row: the key is the session cwd exactly as Windows reports it.
+  // A T9-style row: the key is the session cwd exactly as Windows reports it.
   // Spell the path with a drive letter rather than converting the host's temp
   // dir: on POSIX a backslashed absolute path is a *relative* name, so resolving
   // it would prepend the cwd instead of matching the slash spelling.
@@ -851,6 +915,63 @@ test('refreshProjects indexes every root and isolates a failing one', async () =
   } finally {
     db.close()
   }
+})
+
+test('project refresh coordinator dedupes one root and stamps only independent successes', async () => {
+  let clock = NOW
+  const coordinator = createProjectRefreshCoordinator({
+    normalizeRoot: normalizeProjectKey,
+    now: () => clock,
+  })
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let calls = 0
+  const task = async (): Promise<string> => {
+    calls += 1
+    await gate
+    return 'repo'
+  }
+
+  const first = coordinator.run('E:/Repo', task)
+  const duplicate = coordinator.run('E:/Repo', task)
+  assert.equal(first, duplicate, 'the same canonical root joins the in-flight promise')
+  assert.equal(calls, 0, 'the task starts on the next microtask')
+  assert.equal(coordinator.lastSuccess('E:/Repo'), undefined)
+
+  const other = await coordinator.run('E:/Other', async () => 'other')
+  assert.equal(other, 'other', 'a different root does not wait for the gated root')
+  assert.equal(coordinator.lastSuccess('E:/Other'), NOW)
+
+  let closed = false
+  const closing = coordinator.close().then(() => {
+    closed = true
+  })
+  await Promise.resolve()
+  assert.equal(closed, false, 'close waits for the in-flight root')
+  clock = NOW + 1000
+  release()
+  assert.equal(await first, 'repo')
+  await closing
+  assert.equal(calls, 1)
+  assert.equal(coordinator.lastSuccess('E:/Repo'), NOW + 1000)
+  await assert.rejects(coordinator.run('E:/Repo', async () => 'late'), /closed/)
+})
+
+test('project refresh coordinator does not stamp a failed root successful', async () => {
+  const coordinator = createProjectRefreshCoordinator({
+    normalizeRoot: normalizeProjectKey,
+    now: () => NOW,
+  })
+  await assert.rejects(
+    coordinator.run('E:/Repo', async () => {
+      throw new Error('scan boom')
+    }),
+    /scan boom/,
+  )
+  assert.equal(coordinator.lastSuccess('E:/Repo'), undefined)
+  await coordinator.close()
 })
 
 test('refreshProjects returns nothing when its signal is already aborted', async () => {

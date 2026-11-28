@@ -1,5 +1,5 @@
 ﻿/**
- * Prompts of the extraction model.
+ * Prompts of the extraction model (design §8).
  *
  * The extractor is a one-shot JSON producer: one system prompt describes the
  * candidate schema and the admission rules, and the user turn carries the
@@ -55,9 +55,23 @@ considering an alternative — is itself real; the alternative is not. When you 
 "constructed". A candidate marked constructed is discarded unless its kind is event or pattern,
 because a fact, a preference and a decision all claim something about the real world.
 
+# Two layers: summary and immutable evidence
+
+Return a concise summary and its original evidence separately:
+- l0 and l1 are the versioned summary layer used for automatic injection.
+- evidence.text is the immutable original source span used for later verification.
+- evidence.quote is a short verbatim substring of evidence.text (at most 200 characters).
+- l2 is optional immutable source detail. When supplied, it must also be verbatim source text,
+  not a paraphrase. Prefer evidence.text and omit l2 when they would be identical.
+- grounding is accepted for backward compatibility, but new responses must use evidence.quote.
+
+Every candidate must include evidence. An important decision without both evidence.text and
+evidence.quote is invalid and will be discarded; never invent either field. The integration layer,
+not you, assigns DEC-<uuid7> and EVD-<uuid7> identifiers after admission.
+
 # Every candidate needs a quote
 
-Set grounding on **every** candidate to a verbatim span copied from one of the messages you were given. A candidate whose quote cannot be found in the input is discarded before it is stored, so an invented or paraphrased quote costs you the memory.
+Set evidence.quote on **every** candidate to a verbatim span copied from one of the messages you were given. A candidate whose quote cannot be found in the input is discarded before it is stored, so an invented or paraphrased quote costs you the memory.
 
 If you cannot quote the user, there is no memory. Do not soften this by quoting yourself.
 
@@ -117,12 +131,15 @@ Return exactly one JSON object and nothing else: no prose, no markdown code fenc
       "kind": "fact | preference | decision | event | lesson | pattern",
       "l0": "one-line summary",
       "l1": "structured overview",
-      "l2": "optional full detail",
+      "l2": "optional verbatim source detail",
+      "evidence": {
+        "text": "verbatim original source evidence",
+        "quote": "short verbatim quote from evidence.text"
+      },
       "importance": 0.0,
       "confidence": 0.0,
       "keep": true,
-      "tags": ["tag"],
-      "grounding": "short verbatim quote"
+      "tags": ["tag"]
     }
   ]
 }
@@ -131,7 +148,8 @@ Field rules:
 - kind: exactly one of the six kinds listed above.
 - l0: at most 200 characters, one sentence that is self-contained: it must read correctly without the conversation.
 - l1: at most 800 characters; a compact structured overview (short bullet lines are fine) with the context needed to use the memory later.
-- l2: optional; include only when the exact wording, the full reasoning or a long detail matters and l1 cannot preserve it. Omit the field otherwise.
+- l2: optional immutable source detail, at most 4000 characters; include only exact wording that matters and is not already preserved in evidence.text. Never paraphrase or rewrite original evidence.
+- evidence: required object. text is the verbatim original evidence (at most 4000 characters); quote is its short verbatim substring (at most 200 characters). Important decisions require both.
 - importance: number in [0, 1]; how much the memory will help future work.
 - confidence: number in [0, 1]; how certain the fragment makes you.
 - keep: boolean. ONE question only: would this still be true, and still be useful, in a session
@@ -141,7 +159,7 @@ Field rules:
   feels unimportant or obvious: importance is measured later by whether the memory is actually
   used. A wrongly discarded detail cannot be recovered; a wrongly kept one is cheap.
 - tags: at most 6 short lowercase keywords; use [] when none apply.
-- grounding: a short verbatim quote (at most 200 characters) from the fragment that supports the memory.
+- evidence.quote: a short verbatim quote (at most 200 characters) from the fragment that supports the memory.
 
 Rules:
 - Keep the language of the source fragment: do not translate.

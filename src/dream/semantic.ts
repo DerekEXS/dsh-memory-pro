@@ -1,10 +1,10 @@
 /**
- * The semantic (LLM) phase of the dream maintenance task.
+ * The semantic (LLM) phase of the dream maintenance task (design §12.2, T12).
  *
  * It runs after the mechanical phase, inside the same dream run: same file lock,
  * same heartbeat and one `dream_runs` row. That placement is deliberate: the
  * tier state machine has already settled in the mechanical phase, so this module
- * never evaluates or applies tier changes () and only consolidates text.
+ * never evaluates or applies tier changes (R12/R13) and only consolidates text.
  *
  * The phase performs three bounded jobs:
  *
@@ -24,9 +24,9 @@
  *    identical output writes no text but still marks the row summarized, so a
  *    repeat run does not spend another call. The write does not touch
  *    `updated_at`, which keeps the tier idle clock stable.
- * 3. **Project refresh.** An injected refresher is called once — it costs
+ * 3. **Project refresh (T13).** An injected refresher is called once — it costs
  *    no model call, so the model budget never gates it — and its indexed/error
- *  counts are recorded. Until wires one, the absence is a warning.
+ *    counts are recorded. Until T13 wires one, the absence is a warning.
  *
  * A rewritten memory must never keep the vector of its obsolete text: the merge
  * and summary batches re-embed the new `l0+"\n"+l1` before the transaction and
@@ -83,6 +83,10 @@ export interface SemanticConfig {
   maxLlmCalls: number
   /** Approximate prompt-token cap of the whole phase. */
   maxTokens: number
+  /** Separate embedding-call cap; defaults to `maxLlmCalls` when omitted. */
+  maxEmbeddingCalls?: number
+  /** Separate embedding-input-token cap; defaults to `maxTokens` when omitted. */
+  maxEmbeddingTokens?: number
   /** Overview length above which a memory is rewritten. */
   summaryMaxChars: number
 }
@@ -122,7 +126,7 @@ export interface SemanticDeps {
    * an embedder clears the row's vector instead of leaving a stale one.
    */
   embedder?: SemanticEmbedder | null
-  /** Project-index refresher injected by. */
+  /** Project-index refresher injected by T13. */
   projectRefresher?: (signal?: AbortSignal) => Promise<{ indexed: number; errors: string[] }>
   /** Clock override for tests; defaults to `Date.now`. */
   now?: () => number
@@ -148,6 +152,14 @@ export interface SemanticStats {
   summarized: number
   /** Model calls made across both jobs. */
   llmCalls: number
+  /** Actual returned LLM text plus prompt tokens, accounted after each call. */
+  llmTokens?: number
+  /** Rewrite-embedding calls, accounted independently from LLM calls. */
+  embeddingCalls?: number
+  /** Embedding input tokens, accounted after each embedding call. */
+  embeddingTokens?: number
+  /** Whether an LLM or embedding budget stopped later calls in this run. */
+  budgetExhausted?: boolean
   /** Non-fatal failures of a whole batch or of the project refresh. */
   errors: string[]
   /** Per-item skips and degraded conditions, deduped and capped. */
@@ -203,7 +215,7 @@ const MAX_WARNINGS = 50
 /**
  * Kinds the semantic jobs never touch.
  *
- * `project_index` rows are generated from the repository by: they are
+ * `project_index` rows are generated from the repository by T13: they are
  * rewritten as a whole on every refresh, so merging or summarizing one would
  * fight that writer and spend model calls on generated text.
  */
@@ -318,6 +330,8 @@ type SummaryParse =
 interface SemanticBudget {
   calls: number
   tokens: number
+  embeddingCalls: number
+  embeddingTokens: number
 }
 
 /** Fully normalized tuning; every field is usable regardless of the input. */
@@ -328,6 +342,8 @@ interface ResolvedSemanticConfig {
   mergeThreshold: number
   maxLlmCalls: number
   maxTokens: number
+  maxEmbeddingCalls: number
+  maxEmbeddingTokens: number
   summaryMaxChars: number
 }
 
@@ -363,6 +379,12 @@ function resolveConfig(cfg: SemanticConfig): ResolvedSemanticConfig {
     mergeThreshold: thresholdOf(cfg.mergeThreshold, DEFAULT_MERGE_THRESHOLD),
     maxLlmCalls: intAtLeast(cfg.maxLlmCalls, DEFAULT_MAX_LLM_CALLS, 0),
     maxTokens: intAtLeast(cfg.maxTokens, DEFAULT_MAX_TOKENS, 0),
+    maxEmbeddingCalls: intAtLeast(
+      cfg.maxEmbeddingCalls ?? cfg.maxLlmCalls,
+      DEFAULT_MAX_LLM_CALLS,
+      0,
+    ),
+    maxEmbeddingTokens: intAtLeast(cfg.maxEmbeddingTokens ?? cfg.maxTokens, DEFAULT_MAX_TOKENS, 0),
     summaryMaxChars: intAtLeast(cfg.summaryMaxChars, DEFAULT_SUMMARY_MAX_CHARS, 0),
   }
 }
@@ -759,7 +781,7 @@ function buildSummaryUserText(row: MemoryRow): string {
   return JSON.stringify(payload, null, 2)
 }
 
-/** Wrap a generator so every call is counted and cancelled by the run signal. */
+/** Wrap a generator so every settled call is counted from its actual output. */
 function budgetedGenerator(
   generate: LlmJsonGenerator,
   budget: SemanticBudget,
@@ -767,15 +789,24 @@ function budgetedGenerator(
 ): LlmJsonGenerator {
   return {
     async generate(request): Promise<string> {
-      budget.calls += 1
-      budget.tokens += estimateTokens(request.system) + estimateTokens(request.user)
+      const promptTokens = estimateTokens(request.system) + estimateTokens(request.user)
       const forwarded: { system: string; user: string; signal?: AbortSignal } = {
         system: request.system,
         user: request.user,
       }
       if (signal !== undefined) forwarded.signal = signal
       else if (request.signal !== undefined) forwarded.signal = request.signal
-      return generate.generate(forwarded)
+      try {
+        const output = await generate.generate(forwarded)
+        budget.calls += 1
+        budget.tokens += promptTokens + estimateTokens(output)
+        return output
+      } catch (error) {
+        // A failed provider call still consumed one call and its prompt.
+        budget.calls += 1
+        budget.tokens += promptTokens
+        throw error
+      }
     },
   }
 }
@@ -833,6 +864,10 @@ export async function runSemantic(
     superseded: 0,
     summarized: 0,
     llmCalls: 0,
+    llmTokens: 0,
+    embeddingCalls: 0,
+    embeddingTokens: 0,
+    budgetExhausted: false,
     errors: [],
     warnings: [],
     warningsTruncated: 0,
@@ -848,12 +883,18 @@ export async function runSemantic(
   if (deps.route !== undefined) stats.route = deps.route
 
   const resolved = resolveConfig(cfg)
-  const budget: SemanticBudget = { calls: 0, tokens: 0 }
+  const budget: SemanticBudget = {
+    calls: 0,
+    tokens: 0,
+    embeddingCalls: 0,
+    embeddingTokens: 0,
+  }
   const clock = deps.now ?? nowMs
   const now = clock()
   const signature = activeSignatureOf(deps.embedder)
   const recordedWarnings = new Set<string>()
   let warnedRewriteWithoutEmbedder = false
+  let warnedEmbeddingBudget = false
 
   /**
    * Record one warning, deduped and capped, and mirror the first occurrence to
@@ -893,16 +934,29 @@ export async function runSemantic(
   }
 
   /**
-   * Whether a configured model-call or token budget is spent.
+   * Whether the LLM call/token budget is spent.
    *
    * A budget of `0` means unlimited, not "no call at all": `mode: 'off'` or
    * `enabled: false` already express "run no model call".
    */
-  const stopBudget = (): boolean =>
-    (resolved.maxLlmCalls > 0 && budget.calls >= resolved.maxLlmCalls) ||
-    (resolved.maxTokens > 0 && budget.tokens >= resolved.maxTokens)
+  const stopBudget = (): boolean => {
+    const stopped =
+      (resolved.maxLlmCalls > 0 && budget.calls >= resolved.maxLlmCalls) ||
+      (resolved.maxTokens > 0 && budget.tokens >= resolved.maxTokens)
+    if (stopped) stats.budgetExhausted = true
+    return stopped
+  }
 
-  /** Whether either stop condition applies. */
+  /** Whether the independent rewrite-embedding budget is spent. */
+  const stopEmbeddingBudget = (): boolean => {
+    const stopped =
+      (resolved.maxEmbeddingCalls > 0 && budget.embeddingCalls >= resolved.maxEmbeddingCalls) ||
+      (resolved.maxEmbeddingTokens > 0 && budget.embeddingTokens >= resolved.maxEmbeddingTokens)
+    if (stopped) stats.budgetExhausted = true
+    return stopped
+  }
+
+  /** Whether either model-work stop condition applies. */
   const shouldStop = (): boolean => stopAborted() || stopBudget()
 
   const generate = budgetedGenerator(deps.generate, budget, signal)
@@ -927,27 +981,42 @@ export async function runSemantic(
       }
       return null
     }
+    if (stopAborted()) return null
+    if (stopEmbeddingBudget()) {
+      if (!warnedEmbeddingBudget) {
+        warnedEmbeddingBudget = true
+        warn('semantic rewrite embedding budget exhausted; later rewritten memories lose their vectors')
+      }
+      return null
+    }
+    const inputTokens = entries.reduce((total, entry) => total + estimateTokens(entry.text), 0)
+    let result: Awaited<ReturnType<SemanticEmbedder['embed']>>
     try {
-      const result = await embedder.embed(
+      result = await embedder.embed(
         entries.map((entry) => entry.text),
         { inputType: 'document', ...(signal === undefined ? {} : { signal }) },
       )
-      if (!isVectorList(result?.vectors, entries.length)) {
-        throw new Error('the embedder returned a mismatched vector list')
-      }
-      const vectors = new Map<string, Float32Array>()
-      entries.forEach((entry, index) => {
-        vectors.set(entry.id, Float32Array.from(result.vectors[index]))
-      })
-      if (stopAborted()) return null
-      return vectors
     } catch (error) {
+      budget.embeddingCalls += 1
+      budget.embeddingTokens += inputTokens
       if (stopAborted()) return null
       warn(
         `semantic rewrite embedding failed: ${messageOf(error)}; the rewritten memories lose their vectors`,
       )
       return null
     }
+    budget.embeddingCalls += 1
+    budget.embeddingTokens += inputTokens
+    if (!isVectorList(result?.vectors, entries.length)) {
+      warn('semantic rewrite embedding returned a mismatched vector list; the rewritten memories lose their vectors')
+      return null
+    }
+    const vectors = new Map<string, Float32Array>()
+    entries.forEach((entry, index) => {
+      vectors.set(entry.id, Float32Array.from(result.vectors[index]))
+    })
+    if (stopAborted()) return null
+    return vectors
   }
 
   /**
@@ -1486,6 +1555,11 @@ export async function runSemantic(
     if (!stats.aborted && !stopBudget()) await rewriteSummaries()
   } finally {
     stats.llmCalls = budget.calls
+    stats.llmTokens = budget.tokens
+    stats.embeddingCalls = budget.embeddingCalls
+    stats.embeddingTokens = budget.embeddingTokens
+    stopBudget()
+    stopEmbeddingBudget()
   }
   if (stopAborted()) return stats
   await refreshProjectIndex()

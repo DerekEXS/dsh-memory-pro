@@ -3,9 +3,11 @@ import assert from 'node:assert/strict'
 import {
   createTurnCollector,
   createTurnQueue,
+  isForceKeepCandidate,
   readAgentMessages,
   type TurnPayload,
   type TurnQueue,
+  type TurnQueueStopResult,
 } from '../../src/events.ts'
 
 /** Timer handle of the fake scheduler; opaque to the queue. */
@@ -68,6 +70,20 @@ function setupQueue(options: {
   debounceMs?: number
   onFlush?: (payload: TurnPayload) => Promise<void> | void
   onError?: (error: unknown, payload: TurnPayload) => void
+  maxBufferedTurns?: number
+  maxBufferedBytes?: number
+  onBufferOverflow?: (info: {
+    sessionId: string
+    buffer: 'pending' | 'parked'
+    turns: number
+    bytes: number
+    maxTurns: number
+    maxBytes: number
+    droppedTurns: number
+    droppedBytes: number
+  }) => void
+  stopTimeoutMs?: number
+  onStopTimeout?: (result: TurnQueueStopResult) => void
 } = {}): {
   queue: TurnQueue
   scheduler: FakeScheduler
@@ -81,6 +97,11 @@ function setupQueue(options: {
       flushes.push(payload)
     }),
     onError: options.onError,
+    maxBufferedTurns: options.maxBufferedTurns,
+    maxBufferedBytes: options.maxBufferedBytes,
+    onBufferOverflow: options.onBufferOverflow,
+    stopTimeoutMs: options.stopTimeoutMs,
+    onStopTimeout: options.onStopTimeout,
     scheduler,
   })
   return { queue, scheduler, flushes }
@@ -95,7 +116,9 @@ function recordingQueue(): TurnQueue & { readonly pushes: TurnPayload[] } {
     },
     flush() {},
     flushAll() {},
-    stop() {},
+    async stop() {
+      return { timedOut: false, inFlight: 0 }
+    },
     size: () => pushes.length,
   }
   return Object.assign(queue, { pushes })
@@ -128,20 +151,37 @@ test('queue merges repeated pushes of one session into one flush', () => {
   assert.equal(queue.size(), 0)
 })
 
-test('a debounce merge keeps the trigger-word bypass of a later turn', () => {
+test('a debounce merge keeps trigger-word authorization scoped to its messages', () => {
   const { queue, scheduler, flushes } = setupQueue()
 
-  queue.push({ sessionId: 's1', text: 'first', messages: [], messageIds: ['m1'] })
-  queue.push({ sessionId: 's1', text: 'second', messages: [], messageIds: ['m2'], forceKeep: true })
+  queue.push({
+    sessionId: 's1',
+    text: 'first',
+    messages: [{ role: 'user', text: 'first', id: 'm1' }],
+    messageIds: ['m1'],
+  })
+  queue.push({
+    sessionId: 's1',
+    text: 'second',
+    messages: [{ role: 'user', text: 'second', id: 'm2' }],
+    messageIds: ['m2'],
+    forceKeepMessageIds: ['m2'],
+  })
 
   scheduler.runAll()
 
   assert.equal(flushes.length, 1)
   assert.equal(flushes[0].text, 'first\n\nsecond')
+  assert.deepEqual(flushes[0].forceKeepMessageIds, ['m2'])
+  assert.equal(flushes[0].forceKeep, undefined, 'the merged batch has no blanket authorization')
   assert.equal(
-    flushes[0].forceKeep,
+    isForceKeepCandidate(flushes[0], 'second', flushes[0].messages),
     true,
-    'forceKeep survives both payload detachment and the debounce merge',
+  )
+  assert.equal(
+    isForceKeepCandidate(flushes[0], 'first', flushes[0].messages),
+    false,
+    'the earlier turn does not inherit the later turn\'s authorization',
   )
 })
 
@@ -202,17 +242,19 @@ test('flush of an unknown session is a no-op', () => {
   assert.equal(scheduler.pendingCount, 0)
 })
 
-test('stop() clears every timer and drops pending work', () => {
+test('stop() clears every timer and drops pending work', async () => {
   const { queue, scheduler, flushes } = setupQueue()
 
   queue.push({ sessionId: 's1', text: 'one', messages: [], messageIds: [] })
   queue.push({ sessionId: 's2', text: 'two', messages: [], messageIds: [] })
-  queue.stop()
+  assert.deepEqual(await queue.stop(), { timedOut: false, inFlight: 0 })
 
   assert.equal(scheduler.pendingCount, 0)
   assert.equal(queue.size(), 0)
+  queue.push({ sessionId: 's3', text: 'too late', messages: [], messageIds: [] })
+  queue.flushAll()
   scheduler.runAll()
-  assert.equal(flushes.length, 0)
+  assert.equal(flushes.length, 0, 'a stopped queue accepts no pending or explicit flushes')
 })
 
 test('a throwing onFlush is reported and does not break later flushes', () => {
@@ -262,7 +304,7 @@ test('a rejecting async onFlush is contained', async () => {
     queue.push({ sessionId: 's2', text: 'two', messages: [], messageIds: [] })
     await new Promise((resolve) => setTimeout(resolve, 30))
   } finally {
-    queue.stop()
+    await queue.stop()
   }
 
   assert.equal(errors.length, 1)
@@ -493,6 +535,34 @@ test('collector truncates the collected text to maxChars', () => {
   assert.ok(queue.pushes[0].text.length <= 25)
 })
 
+test('collector scopes force-keep authorization to the messages it actually sent', () => {
+  const queue = recordingQueue()
+  const collector = createTurnCollector({
+    queue,
+    enabled: true,
+    minNewMessages: 1,
+    triggerWords: ['记住'],
+    getMessages: () => [
+      { role: 'user', text: '记住这个', id: 'u1' },
+      { role: 'assistant', text: 'the deploy key is in the vault', id: 'a1' },
+    ],
+  })
+
+  collector.handleTurnStopping({ agent: fakeAgent({ sessionId: 's1' }) })
+
+  assert.equal(queue.pushes.length, 1)
+  assert.deepEqual(queue.pushes[0].forceKeepMessageIds, ['u1', 'a1'])
+  assert.equal(queue.pushes[0].forceKeep, undefined)
+  assert.equal(
+    isForceKeepCandidate(
+      queue.pushes[0],
+      'the deploy key is in the vault',
+      queue.pushes[0].messages,
+    ),
+    true,
+  )
+})
+
 test('a text-less user turn is skipped and the next turn starts after it', () => {
   const queue = recordingQueue()
   const messages: unknown[] = [
@@ -681,29 +751,190 @@ test('an assistant turn is only accepted with its own source kind', () => {
   assert.deepEqual(readAgentMessages(agent).map((m) => m.text), ['real reply'])
 })
 
-test('queue does not deliver a second payload for one session while the first runs', async () => {
-  // Delivery used to be fire-and-forget. The "already extracted" checks in the pipeline happen
-  // before an await, so two flushes of one session both passed them and both wrote the turn.
-  // A session's deliveries now run one at a time, and the second one sees the record.
-  const deliveries: string[] = []
+test('A busy merges B and C into one ordered delivery without losing the middle turn', async () => {
+  const deliveries: string[][] = []
   let release!: () => void
   const gate = new Promise<void>((resolve) => {
     release = resolve
   })
   const { queue, scheduler } = setupQueue({
     onFlush: async (payload) => {
-      deliveries.push(payload.text)
+      deliveries.push(payload.messages.map((message) => message.text))
       if (deliveries.length === 1) await gate
     },
   })
+  const turn = (id: string, text: string): TurnPayload => ({
+    sessionId: 's1',
+    text,
+    messages: [{ role: 'user', text, id }],
+    messageIds: [id],
+    scopeHint: 'user',
+  })
 
-  queue.push({ sessionId: 's1', text: 'first', messages: [], messageIds: ['m1'], scopeHint: 'user' })
+  queue.push(turn('a', 'A'))
   scheduler.runAll()
-  queue.push({ sessionId: 's1', text: 'second', messages: [], messageIds: ['m2'], scopeHint: 'user' })
-  scheduler.runAll()
+  queue.push(turn('b', 'B'))
+  queue.push(turn('c', 'C'))
 
-  assert.deepEqual(deliveries, ['first'], 'the second payload waits for the first to settle')
+  assert.deepEqual(deliveries, [['A']], 'B and C wait for A')
   release()
-  await new Promise((resolve) => setTimeout(resolve, 10))
-  assert.deepEqual(deliveries, ['first', 'second'], 'and then runs on its own')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(deliveries, [['A'], ['B', 'C']], 'B+C is one causal batch')
+  await queue.stop()
+})
+
+test('stop() waits for an in-flight delivery and ignores later pushes', async () => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const delivered: string[] = []
+  const { queue, scheduler } = setupQueue({
+    onFlush: async (payload) => {
+      delivered.push(payload.text)
+      await gate
+    },
+  })
+
+  queue.push({ sessionId: 's1', text: 'in-flight', messages: [], messageIds: [] })
+  scheduler.runAll()
+  let stopped = false
+  const stopping = Promise.resolve(queue.stop()).then((result) => {
+    stopped = true
+    return result
+  })
+  queue.push({ sessionId: 's1', text: 'too late', messages: [], messageIds: [] })
+  await Promise.resolve()
+  assert.equal(stopped, false, 'stop does not resolve before the delivery settles')
+  release()
+  assert.deepEqual(await stopping, { timedOut: false, inFlight: 0 })
+  assert.deepEqual(delivered, ['in-flight'])
+})
+
+test('stop() timeout reports the still-running delivery and leaves it alive', async () => {
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let completed = false
+  const timeouts: TurnQueueStopResult[] = []
+  const { queue, scheduler, flushes } = setupQueue({
+    stopTimeoutMs: 25,
+    onStopTimeout: (result) => {
+      timeouts.push(result)
+    },
+    onFlush: async (payload) => {
+      flushes.push(payload)
+      await gate
+      completed = true
+    },
+  })
+
+  queue.push({ sessionId: 's1', text: 'in-flight', messages: [], messageIds: [] })
+  scheduler.runAll()
+  const stopping = queue.stop()
+  assert.equal(queue.stop(), stopping, 'repeated stop calls share one bounded wait')
+  assert.equal(scheduler.pendingCount, 1, 'the stop deadline is armed')
+  queue.push({ sessionId: 's1', text: 'too late', messages: [], messageIds: [] })
+  queue.flushAll()
+  assert.equal(queue.size(), 0)
+
+  scheduler.runAll()
+  const result = await stopping
+  assert.deepEqual(result, { timedOut: true, inFlight: 1 })
+  assert.deepEqual(timeouts, [result], 'the observer receives the same explicit outcome')
+  assert.equal(completed, false, 'timing out does not cancel the running delivery')
+
+  release()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(completed, true, 'the delivery can still finish after stop returns')
+  queue.push({ sessionId: 's2', text: 'still too late', messages: [], messageIds: [] })
+  scheduler.runAll()
+  assert.equal(flushes.length, 1, 'the queue remains closed after a timeout')
+})
+
+test('stop() timeout warns by default without exposing conversation text', async (t) => {
+  const warnings: unknown[][] = []
+  t.mock.method(console, 'warn', (...args: unknown[]) => {
+    warnings.push(args)
+  })
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const { queue, scheduler } = setupQueue({
+    stopTimeoutMs: 25,
+    onFlush: async () => {
+      await gate
+    },
+  })
+
+  queue.push({ sessionId: 's1', text: 'private conversation text', messages: [], messageIds: [] })
+  scheduler.runAll()
+  const stopping = queue.stop()
+  scheduler.runAll()
+  assert.deepEqual(await stopping, { timedOut: true, inFlight: 1 })
+  assert.equal(warnings.length, 1, 'timeout is not silent without an observer')
+  const warning = warnings.map((args) => args.join(' ')).join('\n')
+  assert.match(warning, /stop timed out after 25ms/)
+  assert.match(warning, /1 delivery chain/)
+  assert.doesNotMatch(warning, /private conversation text/)
+  release()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+})
+
+test('buffer overflow is explicit and never silently overwrites the parked payload', async () => {
+  const overflows: Array<{ buffer: string; droppedTurns: number }> = []
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const { queue, scheduler } = setupQueue({
+    maxBufferedTurns: 2,
+    maxBufferedBytes: 10_000,
+    onBufferOverflow: (info) => {
+      overflows.push({ buffer: info.buffer, droppedTurns: info.droppedTurns })
+    },
+    onFlush: async (payload) => {
+      if (payload.text === 'A') await gate
+    },
+  })
+  const turn = (text: string): TurnPayload => ({
+    sessionId: 's1',
+    text,
+    messages: [{ role: 'user', text, id: text }],
+    messageIds: [text],
+  })
+
+  queue.push(turn('A'))
+  scheduler.runAll()
+  queue.push(turn('B'))
+  queue.push(turn('C'))
+  queue.push(turn('D'))
+
+  assert.deepEqual(overflows, [{ buffer: 'parked', droppedTurns: 1 }])
+  release()
+  await queue.stop()
+})
+
+test('legacy forceKeep is narrowed to the ids of its own payload', () => {
+  const { queue, scheduler, flushes } = setupQueue()
+  queue.push({
+    sessionId: 's1',
+    text: 'authorized',
+    messages: [{ role: 'user', text: 'authorized', id: 'm1' }],
+    messageIds: ['m1'],
+    forceKeep: true,
+  })
+  queue.push({
+    sessionId: 's1',
+    text: 'later',
+    messages: [{ role: 'user', text: 'later', id: 'm2' }],
+    messageIds: ['m2'],
+  })
+  scheduler.runAll()
+
+  assert.deepEqual(flushes[0].forceKeepMessageIds, ['m1'])
+  assert.equal(flushes[0].forceKeep, undefined)
+  assert.equal(isForceKeepCandidate(flushes[0], 'later', flushes[0].messages), false)
 })

@@ -1,8 +1,8 @@
 /**
- * Project file scanner.
+ * Project file scanner (design §6, §10, T13).
  *
  * The project knowledge index is a list of pointers, not a copy of the
- * repository: every file that passes the allowlist becomes one
+ * repository (design §8.2): every file that passes the allowlist becomes one
  * `project_index` memory whose `l0` is `path — title` and whose `provenance`
  * carries the content hash. Reading the file itself is always delegated to the
  * agent's own `read`/`glob` tools, so this module only has to answer three
@@ -19,14 +19,16 @@
  * `vendor`) are not skipped by default — a project decides that through its own
  * `.gitignore` or `project.ignoreDirs`.
  *
- * The scan is bounded and deterministic. `maxFileBytes` is checked before a file
- * is read, only the first {@link BINARY_SNIFF_BYTES} decide whether a file is
- * binary, `maxFiles` caps how many files are read at all, and paths are emitted
- * sorted and posix-style (`/`) so a Windows and a Linux index of the same
- * repository compare equal.
+ * The scan is bounded and deterministic. Each candidate is opened, checked with
+ * `fstat` (`FileHandle.stat`) and read through a `maxFileBytes + 1` bounded
+ * buffer, so a file that grows after the metadata check cannot bypass the limit.
+ * Only the first {@link BINARY_SNIFF_BYTES} decide whether a file is binary,
+ * `maxFiles` caps how many files are read at all, and paths are emitted sorted
+ * and posix-style (`/`) so a Windows and a Linux index of the same repository
+ * compare equal.
  */
 import { createHash } from 'node:crypto'
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { open, readdir, type FileHandle } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 /** One text file accepted into the project index. */
@@ -63,7 +65,7 @@ export interface ScanResult {
   truncated: boolean
   /**
    * Whether the walk could not see the whole tree (an unreadable root,
-   * directory, `stat` or file read). An incomplete scan is not evidence that a
+   * directory, `fstat` or file read). An incomplete scan is not evidence that a
    * previously indexed file disappeared, so the index sync must not archive the
    * rows it did not see.
    */
@@ -81,6 +83,11 @@ export interface ScanProjectOptions {
   /** Whether the root `.gitignore` subset is applied. */
   gitignore: boolean
   /**
+   * File opener used for the open/fstat/bounded-read sequence. Injectable so a
+   * deterministic test can simulate a file growing after fstat.
+   */
+  openFile?: (path: string, flags: 'r') => Promise<FileHandle>
+  /**
    * Directory names never walked. Defaults to
    * {@link DEFAULT_IGNORED_DIRECTORIES}; the plugin passes
    * `project.ignoreDirs`, and build output directories are deliberately not in
@@ -88,6 +95,8 @@ export interface ScanProjectOptions {
    * legitimately keep source under `build/` or `vendor/`).
    */
   ignoreDirs?: readonly string[]
+  /** Cancellation; an aborted scan returns an incomplete result. */
+  signal?: AbortSignal
 }
 
 /**
@@ -158,8 +167,6 @@ const BINARY_SNIFF_BYTES = 8192
 /** One candidate file found by the walk, before its text is read. */
 interface Candidate {
   path: string
-  size: number
-  mtime: number
 }
 
 /** One parsed `.gitignore` line. */
@@ -259,13 +266,58 @@ function isGitignored(relativePath: string, rules: readonly IgnoreRule[]): boole
   return false
 }
 
-/** Read and parse the root `.gitignore`, treating an absent file as empty. */
-async function readGitignore(root: string): Promise<IgnoreRule[]> {
+/** Close a file handle without masking the scan's original result. */
+async function closeQuietly(handle: FileHandle): Promise<void> {
   try {
-    const text = await readFile(join(root, '.gitignore'), 'utf8')
-    return parseGitignore(text)
+    await handle.close()
   } catch {
-    return []
+    // The read result is authoritative; a close failure is not file content.
+  }
+}
+
+/**
+ * Read at most `limit + 1` bytes from an already-open file.
+ *
+ * The extra byte is the growth guard: a file that was within the limit at
+ * `fstat` time but grew before or during the read is still rejected.
+ */
+async function readBounded(handle: FileHandle, limit: number): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  let total = 0
+  while (total <= limit) {
+    const length = Math.min(64 * 1024, limit + 1 - total)
+    const chunk = Buffer.allocUnsafe(length)
+    const { bytesRead } = await handle.read(chunk, 0, length, null)
+    if (bytesRead === 0) break
+    chunks.push(chunk.subarray(0, bytesRead))
+    total += bytesRead
+  }
+  return Buffer.concat(chunks, total)
+}
+
+/** Read and parse the root `.gitignore`, treating an absent file as empty. */
+async function readGitignore(
+  root: string,
+  maxFileBytes: number,
+  openFile: (path: string, flags: 'r') => Promise<FileHandle>,
+): Promise<{ rules: IgnoreRule[]; incomplete: boolean }> {
+  let handle: FileHandle | undefined
+  try {
+    handle = await openFile(join(root, '.gitignore'), 'r')
+    const metadata = await handle.stat()
+    if (!metadata.isFile() || metadata.size > maxFileBytes) {
+      return { rules: [], incomplete: true }
+    }
+    const bytes = await readBounded(handle, maxFileBytes)
+    if (bytes.length > maxFileBytes) return { rules: [], incomplete: true }
+    return { rules: parseGitignore(bytes.toString('utf8')), incomplete: false }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { rules: [], incomplete: false }
+    }
+    return { rules: [], incomplete: true }
+  } finally {
+    if (handle !== undefined) await closeQuietly(handle)
   }
 }
 
@@ -274,6 +326,11 @@ function extensionOf(path: string): string {
   const name = path.split('/').at(-1) ?? path
   const dot = name.lastIndexOf('.')
   return dot < 0 ? '' : name.slice(dot + 1).toLowerCase()
+}
+
+/** Whether a scan cancellation signal has fired. */
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true
 }
 
 /**
@@ -287,7 +344,6 @@ function extensionOf(path: string): string {
  * @param rules Parsed gitignore rules.
  * @param ignoredDirectories Directory names never descended into.
  * @param counts Skipped counters mutated by the walk.
- * @param maxFileBytes Size limit applied here so an oversized file is never read.
  * @returns Candidate paths in walk order and the incomplete/unreadable counters.
  */
 async function collectCandidates(
@@ -295,7 +351,7 @@ async function collectCandidates(
   rules: readonly IgnoreRule[],
   ignoredDirectories: ReadonlySet<string>,
   counts: ScanSkipped,
-  maxFileBytes: number,
+  signal?: AbortSignal,
 ): Promise<{ candidates: Candidate[]; incomplete: boolean; unreadable: number }> {
   const candidates: Candidate[] = []
   let incomplete = false
@@ -303,6 +359,10 @@ async function collectCandidates(
 
   /** Walk one directory; `relativeDir` is `''` for the root. */
   async function visit(relativeDir: string): Promise<void> {
+    if (isAborted(signal)) {
+      incomplete = true
+      return
+    }
     const absolute = relativeDir === '' ? root : join(root, ...relativeDir.split('/'))
     let entries
     try {
@@ -314,6 +374,10 @@ async function collectCandidates(
     }
     entries.sort((left, right) => left.name.localeCompare(right.name))
     for (const entry of entries) {
+      if (isAborted(signal)) {
+        incomplete = true
+        return
+      }
       const relative = relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`
       if (entry.isDirectory()) {
         if (ignoredDirectories.has(entry.name)) continue
@@ -326,19 +390,7 @@ async function collectCandidates(
         continue
       }
       if (!TEXT_EXTENSIONS.has(extensionOf(relative))) continue
-      let metadata
-      try {
-        metadata = await stat(join(root, ...relative.split('/')))
-      } catch {
-        incomplete = true
-        unreadable += 1
-        continue
-      }
-      if (metadata.size > maxFileBytes) {
-        counts.tooLarge += 1
-        continue
-      }
-      candidates.push({ path: relative, size: metadata.size, mtime: metadata.mtimeMs })
+      candidates.push({ path: relative })
     }
   }
 
@@ -371,7 +423,14 @@ function resolveRoot(root: string): string {
  */
 export async function scanProject(root: string, opts: ScanProjectOptions): Promise<ScanResult> {
   const absoluteRoot = resolveRoot(root)
-  const rules = opts.gitignore ? await readGitignore(absoluteRoot) : []
+  const openFile = opts.openFile ?? open
+  const maxFileBytes =
+    typeof opts.maxFileBytes === 'number' && Number.isFinite(opts.maxFileBytes)
+      ? Math.max(0, Math.floor(opts.maxFileBytes))
+      : 0
+  const gitignore = opts.gitignore
+    ? await readGitignore(absoluteRoot, maxFileBytes, openFile)
+    : { rules: [], incomplete: false }
   const skipped: ScanSkipped = { binary: 0, tooLarge: 0, ignored: 0 }
   const ignoredDirectories = new Set(
     (opts.ignoreDirs ?? DEFAULT_IGNORED_DIRECTORIES).filter(
@@ -380,10 +439,10 @@ export async function scanProject(root: string, opts: ScanProjectOptions): Promi
   )
   const collected = await collectCandidates(
     absoluteRoot,
-    rules,
+    gitignore.rules,
     ignoredDirectories,
     skipped,
-    opts.maxFileBytes,
+    opts.signal,
   )
   const candidates = collected.candidates
   candidates.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0))
@@ -394,33 +453,153 @@ export async function scanProject(root: string, opts: ScanProjectOptions): Promi
       : 0
   const files: ProjectFile[] = []
   let truncated = false
-  let incomplete = collected.incomplete
-  let unreadable = collected.unreadable
+  let incomplete = collected.incomplete || gitignore.incomplete
+  let unreadable = collected.unreadable + (gitignore.incomplete ? 1 : 0)
   for (const candidate of candidates) {
+    if (isAborted(opts.signal)) {
+      incomplete = true
+      break
+    }
     if (files.length >= maxFiles) {
       truncated = true
       break
     }
-    let bytes: Buffer
+    let handle: FileHandle | undefined
     try {
-      bytes = await readFile(join(absoluteRoot, ...candidate.path.split('/')))
+      handle = await openFile(join(absoluteRoot, ...candidate.path.split('/')), 'r')
+      const metadata = await handle.stat()
+      if (!metadata.isFile()) {
+        incomplete = true
+        unreadable += 1
+        continue
+      }
+      if (metadata.size > maxFileBytes) {
+        skipped.tooLarge += 1
+        continue
+      }
+      const bytes = await readBounded(handle, maxFileBytes)
+      // The path may have been replaced, or the file may have grown after fstat.
+      // The bounded read's extra byte is the authoritative size check.
+      if (bytes.length > maxFileBytes) {
+        skipped.tooLarge += 1
+        continue
+      }
+      if (bytes.subarray(0, BINARY_SNIFF_BYTES).includes(0)) {
+        skipped.binary += 1
+        continue
+      }
+      const text = bytes.toString('utf8')
+      files.push({
+        path: candidate.path,
+        size: bytes.length,
+        mtime: metadata.mtimeMs,
+        hash: createHash('sha256').update(text, 'utf8').digest('hex'),
+        text,
+      })
     } catch {
       incomplete = true
       unreadable += 1
-      continue
+    } finally {
+      if (handle !== undefined) await closeQuietly(handle)
     }
-    if (bytes.subarray(0, BINARY_SNIFF_BYTES).includes(0)) {
-      skipped.binary += 1
-      continue
-    }
-    const text = bytes.toString('utf8')
-    files.push({
-      path: candidate.path,
-      size: candidate.size,
-      mtime: candidate.mtime,
-      hash: createHash('sha256').update(text, 'utf8').digest('hex'),
-      text,
-    })
   }
   return { files, skipped, truncated, incomplete, unreadable }
+}
+
+/** Options of the per-root project-refresh coordinator. */
+export interface ProjectRefreshCoordinatorOptions {
+  /** Canonical key used for in-flight deduplication and success timestamps. */
+  normalizeRoot?: (root: string) => string
+  /** Clock used for successful completion timestamps; defaults to `Date.now`. */
+  now?: () => number
+}
+
+/** Per-root in-flight deduplication and independent successful-refresh clocks. */
+export interface ProjectRefreshCoordinator {
+  /**
+   * Run one root's refresh, or join the identical in-flight promise for that
+   * canonical root. A rejection is returned to every caller and does not stamp
+   * the root successful.
+   */
+  run<T>(root: string, task: () => Promise<T>): Promise<T>
+  /** Last successful completion time for one canonical root. */
+  lastSuccess(root: string): number | undefined
+  /** Wait until no root refresh is in flight. */
+  waitForIdle(): Promise<void>
+  /** Reject new refreshes and wait for the in-flight set to drain. */
+  close(): Promise<void>
+}
+
+/**
+ * Create the small coordination helper used by the plugin's project refresher.
+ *
+ * It deliberately knows nothing about SQLite or scanning: `index.ts` can run
+ * each normalized root through `refreshProjects({ roots: [root] })`, aggregate
+ * the per-root results, and use `lastSuccess` for its TTL. Different roots run
+ * independently; one root's failure neither cancels nor stamps another.
+ */
+export function createProjectRefreshCoordinator(
+  options: ProjectRefreshCoordinatorOptions = {},
+): ProjectRefreshCoordinator {
+  const normalizeRoot = options.normalizeRoot ?? ((root: string): string => root)
+  const now = options.now ?? Date.now
+  const inFlight = new Map<string, Promise<unknown>>()
+  const succeededAt = new Map<string, number>()
+  let closed = false
+  let closePromise: Promise<void> | undefined
+
+  const keyOf = (root: string): string | undefined => {
+    try {
+      return normalizeRoot(root)
+    } catch {
+      return undefined
+    }
+  }
+
+  const run = <T>(root: string, task: () => Promise<T>): Promise<T> => {
+    if (closed) return Promise.reject(new Error('project refresh coordinator is closed'))
+    const key = keyOf(root)
+    if (key === undefined) return Promise.reject(new Error('project root cannot be normalized'))
+    const existing = inFlight.get(key)
+    if (existing !== undefined) return existing as Promise<T>
+    const promise = Promise.resolve()
+      .then(task)
+      .then((value) => {
+        succeededAt.set(key, now())
+        return value
+      })
+    inFlight.set(key, promise)
+    void promise.then(
+      () => {
+        if (inFlight.get(key) === promise) inFlight.delete(key)
+      },
+      () => {
+        if (inFlight.get(key) === promise) inFlight.delete(key)
+      },
+    )
+    return promise
+  }
+
+  const waitForIdle = async (): Promise<void> => {
+    while (inFlight.size > 0) {
+      await Promise.allSettled([...inFlight.values()])
+    }
+  }
+
+  const close = (): Promise<void> => {
+    if (closePromise !== undefined) return closePromise
+    closed = true
+    closePromise = waitForIdle()
+    return closePromise
+  }
+
+  return {
+    run,
+    lastSuccess(root: string): number | undefined {
+      const key = keyOf(root)
+      return key === undefined ? undefined : succeededAt.get(key)
+    },
+    waitForIdle,
+    close,
+  }
 }

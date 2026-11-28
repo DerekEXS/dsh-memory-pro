@@ -1,5 +1,5 @@
 /**
- * Vault entry operations.
+ * Vault entry operations (design sections 11.3-11.5, T15).
  *
  * This module is the only writer of `{{vault:<id>}}` placeholders and the only
  * place a plaintext secret leaves the vault:
@@ -13,15 +13,18 @@
  *   returns plaintext for the exact `allowed-once` grant;
  * - `exportVault`/`importVault` move entries between machines under a fresh
  *   passphrase-derived key; the model-callable export and delete tools are
- *   approval-gated exactly like reveal, while the settings UI calls the
+ *   approval-gated exactly like reveal (R17a), while the settings UI calls the
  *   internal operations of this module directly (the user is acting).
  *
  * Plaintext values are kept in local variables only: no function here logs a
  * secret, puts one into an audit row, an error message or a returned summary.
  * `resolvePlaceholders` never expands anything: injection and tool results keep
- * the placeholder verbatim.
+ * the placeholder verbatim (R16d).
  */
 import type { DatabaseSync } from 'node:sqlite'
+import type { LookupAddress } from 'node:dns'
+import { lookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
 import { recordAudit } from '../store/audit.ts'
 import {
   addVaultEntry,
@@ -56,13 +59,13 @@ import { findPlaceholders, makePlaceholder } from './placeholders.ts'
 
 export { fingerprintOf }
 // The user-authoritative allowlist writer lives in the store; re-exported here so
-// the UI (and the tests) can reach it beside the rest of the vault API.
+// the T16 UI (and the tests) can reach it beside the rest of the vault API (R17b).
 export { setVaultAllowlist }
 
-/** Default request timeout of `vault_use`, in milliseconds. */
+/** Default request timeout of `vault_use`, in milliseconds (R16b). */
 export const VAULT_USE_TIMEOUT_MS = 10_000
 
-/** Largest response body snippet `vault_use` reads, in bytes. */
+/** Largest response body snippet `vault_use` reads, in bytes (R16b). */
 export const VAULT_USE_BODY_LIMIT = 64 * 1024
 
 /** HTTP methods `vault_use` may send. */
@@ -82,7 +85,7 @@ export function vaultEntryAad(id: string): Buffer {
   return Buffer.from(`vault:${id}:v1`, 'utf8')
 }
 
-/** AAD of the encrypted export envelope (export form). */
+/** AAD of the encrypted export envelope (design section 11.2 export form). */
 const EXPORT_AAD = Buffer.from('vault-export:v1', 'utf8')
 
 /** Version of the plaintext document inside an export blob. */
@@ -171,6 +174,9 @@ export type VaultUseErrorCode =
   | 'invalid-url'
   | 'unsupported-protocol'
   | 'host-not-allowed'
+  | 'invalid-network-options'
+  | 'dns-failed'
+  | 'address-not-allowed'
   | 'invalid-method'
   | 'invalid-headers'
   | 'fetch-failed'
@@ -226,12 +232,12 @@ export interface VaultApprovalAsk {
 }
 
 /**
- * Ask the DSH approval service exactly once.
+ * Ask the DSH approval service exactly once (R17a/R17d).
  *
  * A grant is the single exact value `allowed-once`; a missing service or agent,
  * a throwing service, any other answer, and an already-aborted signal all fail
  * closed. The signal is forwarded so an aborted tool call withdraws the prompt
- * instead of leaving it pending.
+ * instead of leaving it pending (R17d).
  *
  * @param ask Approval service, agent, tool identity, reason and signal.
  * @returns The grant (`allowed-once`).
@@ -265,6 +271,8 @@ export async function requestVaultApproval(ask: VaultApprovalAsk): Promise<strin
 export type VaultExportErrorCode =
   | 'wrong-export-passphrase'
   | 'corrupt-export'
+  | 'import-limit-exceeded'
+  | 'invalid-import-limits'
   | 'cancelled'
 
 /** Thrown when an export blob cannot be opened or is structurally invalid. */
@@ -362,11 +370,29 @@ export function fingerprintVaultSecret(
   return Buffer.isBuffer(raw) ? fingerprintOf(raw, secret) : null
 }
 
+/** Per-runtime promise chain used to serialize automatic capture. */
+const autoCaptureMutexes = new WeakMap<VaultRuntime, Promise<void>>()
+
+async function withAutoCaptureLock<T>(runtime: VaultRuntime, body: () => T): Promise<T> {
+  const previous = autoCaptureMutexes.get(runtime) ?? Promise.resolve()
+  let release!: () => void
+  const current = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  autoCaptureMutexes.set(runtime, current)
+  await previous
+  try {
+    return await body()
+  } finally {
+    release()
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Automatic capture
 // ---------------------------------------------------------------------------
 
-/** Automatic vault capture handed to the extraction pipeline. */
+/** Automatic vault capture handed to the T10 extraction pipeline. */
 export interface AutoCapture {
   capture(secret: { value: string; pattern: string; context?: string }): Promise<string>
 }
@@ -384,7 +410,7 @@ export interface AutoCaptureDeps {
 }
 
 /**
- * Build the automatic capture hook.
+ * Build the automatic capture hook (R16f).
  *
  * A captured secret is stored once: the same value (by keyed fingerprint, or by
  * plaintext comparison when the runtime cannot fingerprint) reuses its entry and
@@ -419,10 +445,7 @@ export function createAutoCapture(deps: AutoCaptureDeps): AutoCapture {
       const pattern = requireString(secret?.pattern, 'pattern')
       const fingerprint = fingerprintVaultSecret(deps.runtime, value)
 
-      if (fingerprint !== null) {
-        const existing = findByFingerprint(deps.db, fingerprint)
-        if (existing !== null) return touchAndAudit(existing.id, pattern)
-      } else if (!warnedNoFingerprint) {
+      if (fingerprint === null && !warnedNoFingerprint) {
         warnedNoFingerprint = true
         try {
           deps.logger?.warn(
@@ -433,62 +456,92 @@ export function createAutoCapture(deps: AutoCaptureDeps): AutoCapture {
         }
       }
 
-      // Fallback path. When the runtime can fingerprint, only rows written
-      // before fingerprints existed (`fingerprint IS NULL`) are decrypted, and a
-      // match backfills the fingerprint so this row never needs the slow path
-      // again. A runtime without fingerprinting has no better option than
-      // comparing every stored entry.
-      const pending =
-        fingerprint === null ? listVaultEntries(deps.db) : listVaultEntriesWithNullFingerprint(deps.db)
-      for (const row of pending) {
-        let stored: string
+      return withAutoCaptureLock(deps.runtime, () => {
+        requireUnlocked(deps.runtime)
+        deps.db.exec('BEGIN IMMEDIATE')
         try {
-          stored = deps.runtime.openEntry(
-            { ciphertext: row.ciphertext, nonce: row.nonce, tag: row.tag },
-            vaultEntryAad(row.id),
-          )
-        } catch {
-          continue
-        }
-        if (stored === value) {
+          // Another capture (or process) may have inserted this secret while this
+          // caller waited for the mutex. The write lock makes this recheck atomic
+          // with the insert below.
           if (fingerprint !== null) {
-            try {
-              updateVaultEntry(deps.db, row.id, { fingerprint, updatedAt: now() })
-            } catch {
-              // The deduplication is still correct without the backfill.
+            const existing = findByFingerprint(deps.db, fingerprint)
+            if (existing !== null) {
+              const placeholder = touchAndAudit(existing.id, pattern)
+              deps.db.exec('COMMIT')
+              return placeholder
             }
           }
-          return touchAndAudit(row.id, pattern)
-        }
-      }
 
-      assertEntrySize(value, deps.runtime.cfg.maxEntryBytes ?? 65536)
-      const id = newVaultId()
-      const blob = deps.runtime.sealEntry(value, vaultEntryAad(id))
-      const meta: Record<string, unknown> = { source: 'auto-capture', pattern }
-      if (typeof secret.context === 'string' && secret.context !== '') {
-        meta.context = secret.context
-      }
-      addVaultEntry(deps.db, {
-        id,
-        name: `auto:${pattern}`,
-        ciphertext: blob.ciphertext,
-        nonce: blob.nonce,
-        tag: blob.tag,
-        allowlist: [],
-        auto: true,
-        fingerprint,
-        meta,
-        createdAt: now(),
-        updatedAt: now(),
+          // Fallback path. When the runtime can fingerprint, only rows written
+          // before fingerprints existed (`fingerprint IS NULL`) are decrypted, and a
+          // match backfills the fingerprint so this row never needs the slow path
+          // again. A runtime without fingerprinting has no better option than
+          // comparing every stored entry.
+          const pending =
+            fingerprint === null
+              ? listVaultEntries(deps.db)
+              : listVaultEntriesWithNullFingerprint(deps.db)
+          for (const row of pending) {
+            let stored: string
+            try {
+              stored = deps.runtime.openEntry(
+                { ciphertext: row.ciphertext, nonce: row.nonce, tag: row.tag },
+                vaultEntryAad(row.id),
+              )
+            } catch {
+              continue
+            }
+            if (stored === value) {
+              if (fingerprint !== null) {
+                try {
+                  updateVaultEntry(deps.db, row.id, { fingerprint, updatedAt: now() })
+                } catch {
+                  // The deduplication is still correct without the backfill.
+                }
+              }
+              const placeholder = touchAndAudit(row.id, pattern)
+              deps.db.exec('COMMIT')
+              return placeholder
+            }
+          }
+
+          assertEntrySize(value, deps.runtime.cfg.maxEntryBytes ?? 65536)
+          const id = newVaultId()
+          const blob = deps.runtime.sealEntry(value, vaultEntryAad(id))
+          const meta: Record<string, unknown> = { source: 'auto-capture', pattern }
+          if (typeof secret.context === 'string' && secret.context !== '') {
+            meta.context = secret.context
+          }
+          addVaultEntry(deps.db, {
+            id,
+            name: `auto:${pattern}`,
+            ciphertext: blob.ciphertext,
+            nonce: blob.nonce,
+            tag: blob.tag,
+            allowlist: [],
+            auto: true,
+            fingerprint,
+            meta,
+            createdAt: now(),
+            updatedAt: now(),
+          })
+          audit({
+            action: 'vault_auto_capture',
+            memoryId: id,
+            at: now(),
+            detail: { id, pattern, source: 'auto-capture', deduplicated: false },
+          })
+          deps.db.exec('COMMIT')
+          return makePlaceholder(id)
+        } catch (error) {
+          try {
+            deps.db.exec('ROLLBACK')
+          } catch {
+            // The original failure is the one worth reporting.
+          }
+          throw error
+        }
       })
-      audit({
-        action: 'vault_auto_capture',
-        memoryId: id,
-        at: now(),
-        detail: { id, pattern, source: 'auto-capture', deduplicated: false },
-      })
-      return makePlaceholder(id)
     },
   }
 }
@@ -511,6 +564,186 @@ export interface VaultUseInput {
   signal?: AbortSignal
 }
 
+/** DNS resolver seam; production uses `node:dns/promises.lookup`. */
+export type VaultDnsLookup = (
+  hostname: string,
+  options: { all: true; verbatim: true; signal: AbortSignal },
+) => Promise<LookupAddress[]>
+
+/** Network policy for one `vault_use` call. */
+export interface VaultUseOptions {
+  /** Allow only RFC1918 and unique-local addresses; every other exception needs a CIDR. */
+  allowPrivateNetworks?: boolean
+  /** Explicit CIDR exceptions, including loopback or link-local ranges when required. */
+  allowedCidrs?: readonly string[]
+  /** DNS resolver override; tests and custom hosts can pin validated addresses. */
+  lookup?: VaultDnsLookup
+}
+
+interface ParsedIp {
+  version: 4 | 6
+  value: bigint
+}
+
+interface ParsedCidr {
+  version: 4 | 6
+  value: bigint
+  prefix: number
+}
+
+type IpClass = 'public' | 'private' | 'loopback' | 'link-local' | 'non-global'
+
+function ipv4Value(address: string): bigint | null {
+  if (isIP(address) !== 4) return null
+  const parts = address.split('.')
+  if (parts.length !== 4) return null
+  let value = 0n
+  for (const part of parts) {
+    const octet = Number(part)
+    if (!Number.isInteger(octet) || octet < 0 || octet > 255) return null
+    value = (value << 8n) | BigInt(octet)
+  }
+  return value
+}
+
+function ipv6Value(address: string): bigint | null {
+  if (isIP(address) !== 6) return null
+  const zoneless = address.split('%')[0]
+  const halves = zoneless.split('::')
+  if (halves.length > 2) return null
+  const groupsOf = (part: string): number[] | null => {
+    if (part === '') return []
+    const groups: number[] = []
+    for (const piece of part.split(':')) {
+      if (piece === '') return null
+      if (piece.includes('.')) {
+        const ipv4 = ipv4Value(piece)
+        if (ipv4 === null) return null
+        groups.push(Number((ipv4 >> 16n) & 0xffffn), Number(ipv4 & 0xffffn))
+      } else {
+        if (!/^[0-9A-Fa-f]{1,4}$/.test(piece)) return null
+        groups.push(Number.parseInt(piece, 16))
+      }
+    }
+    return groups
+  }
+  const left = groupsOf(halves[0])
+  const right = groupsOf(halves[1] ?? '')
+  if (left === null || right === null) return null
+  const missing = 8 - left.length - right.length
+  if (halves.length === 1 && missing !== 0) return null
+  if (missing < 0) return null
+  const groups = [...left, ...Array<number>(missing).fill(0), ...right]
+  if (groups.length !== 8) return null
+  return groups.reduce((value, group) => (value << 16n) | BigInt(group), 0n)
+}
+
+function parseIp(address: string): ParsedIp | null {
+  const version = isIP(address)
+  if (version === 4) {
+    const value = ipv4Value(address)
+    return value === null ? null : { version, value }
+  }
+  if (version === 6) {
+    const value = ipv6Value(address)
+    return value === null ? null : { version, value }
+  }
+  return null
+}
+
+function embeddedIpv4(ip: ParsedIp): bigint | null {
+  if (ip.version === 4) return ip.value
+  // NAT64 prefixes carry an IPv4 target in the low 32 bits (RFC 6052/8215).
+  if (NAT64_CIDRS.some((cidr) => cidrContains(cidr, ip))) return ip.value & 0xffffffffn
+  if (ip.value >> 32n === 0xffffn) return ip.value & 0xffffffffn
+  // IPv4-compatible addresses (except :: and ::1) are routed as IPv4 by common
+  // stacks, so they must not bypass the IPv4 checks.
+  if (ip.value > 1n && ip.value >> 32n === 0n) return ip.value & 0xffffffffn
+  return null
+}
+
+function classifyIp(ip: ParsedIp): IpClass {
+  // NAT64 is never implicitly public, even when its embedded IPv4 is public.
+  if (ip.version === 6 && NAT64_CIDRS.some((cidr) => cidrContains(cidr, ip))) {
+    return 'non-global'
+  }
+  if (ip.version === 6 && ip.value > 1n && ip.value >> 32n === 0n) return 'non-global'
+  const ipv4 = embeddedIpv4(ip)
+  if (ipv4 !== null) {
+    const first = Number((ipv4 >> 24n) & 0xffn)
+    const second = Number((ipv4 >> 16n) & 0xffn)
+    const third = Number((ipv4 >> 8n) & 0xffn)
+    if (first === 0 || first === 127) return 'loopback'
+    if (first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168)) {
+      return 'private'
+    }
+    if (first === 169 && second === 254) return 'link-local'
+    if (first === 100 && second >= 64 && second <= 127) return 'non-global' // 100.64/10 CGNAT
+    if (first >= 224) return 'non-global' // multicast, reserved and limited broadcast
+    if (first === 192 && second === 0 && (third === 0 || third === 2)) return 'non-global'
+    if (first === 192 && second === 88 && third === 99) return 'non-global'
+    if (first === 198 && (second === 18 || second === 19 || (second === 51 && third === 100))) {
+      return 'non-global'
+    }
+    if (first === 203 && second === 0 && third === 113) return 'non-global'
+    return 'public'
+  }
+  if (ip.value === 0n || ip.value === 1n) return 'loopback'
+  const firstGroup = Number(ip.value >> 112n)
+  if (firstGroup >= 0xfc00 && firstGroup <= 0xfdff) return 'private'
+  if ((firstGroup & 0xffc0) === 0xfe80) return 'link-local'
+  // Only 2000::/3 is global unicast. IETF protocol assignments, documentation
+  // and deprecated 6to4 blocks inside it are still not public request targets.
+  if (firstGroup < 0x2000 || firstGroup > 0x3fff) return 'non-global'
+  if (
+    ip.value >> 105n === 0x2001n << 7n || // 2001::/23
+    ip.value >> 108n === 0x3fffn << 4n || // 3fff::/20
+    ip.value >> 96n === 0x20010db8n || // 2001:db8::/32
+    ip.value >> 112n === 0x2002n // 2002::/16
+  ) {
+    return 'non-global'
+  }
+  return 'public'
+}
+
+function parseCidr(value: string): ParsedCidr | null {
+  const slash = value.lastIndexOf('/')
+  if (slash <= 0 || slash === value.length - 1) return null
+  const ip = parseIp(value.slice(0, slash))
+  const prefixText = value.slice(slash + 1)
+  if (ip === null || !/^\d+$/.test(prefixText)) return null
+  const prefix = Number(prefixText)
+  const bits = ip.version === 4 ? 32 : 128
+  if (!Number.isSafeInteger(prefix) || prefix < 0 || prefix > bits) return null
+  return { ...ip, prefix }
+}
+
+function cidrContains(cidr: ParsedCidr, ip: ParsedIp): boolean {
+  if (cidr.version === ip.version) {
+    const shift = BigInt((cidr.version === 4 ? 32 : 128) - cidr.prefix)
+    return cidr.value >> shift === ip.value >> shift
+  }
+  const ipv4 = embeddedIpv4(ip)
+  if (cidr.version === 4 && ipv4 !== null) {
+    const shift = BigInt(32 - cidr.prefix)
+    return cidr.value >> shift === ipv4 >> shift
+  }
+  return false
+}
+
+const NAT64_CIDRS: readonly ParsedCidr[] = [
+  parseCidr('64:ff9b::/96')!,
+  parseCidr('64:ff9b:1::/48')!,
+]
+
+function urlHostname(url: URL): string {
+  return url.hostname.startsWith('[') && url.hostname.endsWith(']')
+    ? url.hostname.slice(1, -1)
+    : url.hostname
+}
+
+const defaultDnsLookup: VaultDnsLookup = (hostname, options) => lookup(hostname, options)
+
 /** Collaborators of one `httpVaultUse` call. */
 export interface VaultUseDeps {
   db: DatabaseSync
@@ -523,6 +756,8 @@ export interface VaultUseDeps {
   audit: VaultAuditSink
   /** Request timeout override, in milliseconds; defaults to {@link VAULT_USE_TIMEOUT_MS}. */
   timeoutMs?: number
+  /** SSRF policy and DNS resolver override. */
+  options?: VaultUseOptions
 }
 
 /** Result of one controlled HTTP request. */
@@ -648,20 +883,89 @@ function redactResponseBody(body: string, secret: string): string {
   return redactSecrets(withoutSecret)
 }
 
+function ipAllowedByPolicy(
+  ip: ParsedIp,
+  cidrs: readonly ParsedCidr[],
+  allowPrivateNetworks: boolean,
+): boolean {
+  if (cidrs.some((cidr) => cidrContains(cidr, ip))) return true
+  const classification = classifyIp(ip)
+  return classification === 'public' || (classification === 'private' && allowPrivateNetworks)
+}
+
+/** Validate a literal or every DNS answer before any secret is opened. */
+async function validateNetworkTarget(
+  hostname: string,
+  options: VaultUseOptions | undefined,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<VaultUseErrorCode | null> {
+  if (signal.aborted) return 'dns-failed'
+  const configuredCidrs = options?.allowedCidrs ?? []
+  if (!Array.isArray(configuredCidrs)) return 'invalid-network-options'
+  const cidrs: ParsedCidr[] = []
+  for (const value of configuredCidrs) {
+    if (typeof value !== 'string') return 'invalid-network-options'
+    const cidr = parseCidr(value)
+    if (cidr === null) return 'invalid-network-options'
+    cidrs.push(cidr)
+  }
+  const allowPrivateNetworks = options?.allowPrivateNetworks === true
+  const literal = parseIp(hostname)
+  if (literal !== null) {
+    return ipAllowedByPolicy(literal, cidrs, allowPrivateNetworks) ? null : 'address-not-allowed'
+  }
+
+  // dns.lookup does not reliably honor AbortSignal, so the deadline is enforced
+  // by racing the resolver. A late answer cannot reach decryption or fetch.
+  const dnsSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+  let onAbort!: () => void
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = (): void => reject(new Error('DNS preflight aborted'))
+    if (dnsSignal.aborted) onAbort()
+    else dnsSignal.addEventListener('abort', onAbort, { once: true })
+  })
+  let answers: LookupAddress[]
+  try {
+    const pending = (options?.lookup ?? defaultDnsLookup)(hostname, {
+      all: true,
+      verbatim: true,
+      signal: dnsSignal,
+    })
+    answers = await Promise.race([pending, aborted])
+  } catch {
+    return dnsSignal.aborted && !signal.aborted ? 'timeout' : 'dns-failed'
+  } finally {
+    dnsSignal.removeEventListener('abort', onAbort)
+  }
+  if (dnsSignal.aborted) return signal.aborted ? 'dns-failed' : 'timeout'
+  if (!Array.isArray(answers) || answers.length === 0) return 'dns-failed'
+  for (const answer of answers) {
+    if (typeof answer?.address !== 'string') return 'dns-failed'
+    const ip = parseIp(answer.address)
+    if (ip === null) return 'dns-failed'
+    if (!ipAllowedByPolicy(ip, cidrs, allowPrivateNetworks)) return 'address-not-allowed'
+  }
+  return null
+}
+
 /**
  * Send one allowlisted HTTP(S) request carrying a vault secret.
  *
  * Validation happens before decryption where possible: the URL must parse as
  * `http:`/`https:`, the method must be in the whitelist, and the target host
- * (including its port) must be listed on the entry. The secret is substituted
- * into the URL and header values in memory only, and the **substituted** URL is
- * parsed again and must keep the same protocol and host, carry no userinfo and
- * match the allowlisted host. The response excerpt is redacted (exact
- * value plus scanner hits) and its content type sanitized, the redirect mode is
- * `manual` (3xx never followed), the timeout is bounded and at most
- * {@link VAULT_USE_BODY_LIMIT} bytes of the body are read. 3xx/4xx/5xx are
- * returned as data; only transport failures and an aborted read throw. Every
- * call appends exactly one `vault_use` audit row without the secret.
+ * (including its port) must be listed on the entry. Literal addresses and every
+ * DNS answer are checked against the global-unicast network policy before the
+ * secret is opened. The secret is substituted into the URL and header values in memory
+ * only, and the **substituted** URL is parsed again and must keep the same
+ * protocol and host, carry no userinfo and match the allowlisted host (R17c).
+ * The response excerpt is redacted (exact value plus scanner hits) and its
+ * content type sanitized, the redirect mode is `manual` (3xx never followed),
+ * the timeout is bounded and at most {@link VAULT_USE_BODY_LIMIT} bytes of the
+ * body are read. 3xx/4xx/5xx are returned as data; only transport failures and
+ * an aborted read throw. Every call appends exactly one `vault_use` audit row
+ * without the secret. Because global `fetch` resolves DNS again after preflight,
+ * successful network attempts record `dnsRebindingResidual: true`.
  *
  * @param deps Database, runtime, fetch, clock and audit sink.
  * @param input Entry id, URL, method and headers.
@@ -713,8 +1017,32 @@ export async function httpVaultUse(
 
   const suppliedHeaders = stringHeaders(input.headers)
   if (suppliedHeaders === null) throw reject({ host }, 'invalid-headers')
-  // An already-aborted call must not prompt a fetch or open a secret.
+  // An already-aborted call must not prompt a fetch or open a secret (R17d).
   if (isAborted(input.signal)) throw reject({ host }, 'cancelled')
+
+  const timeoutMs =
+    typeof deps.timeoutMs === 'number' && Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0
+      ? deps.timeoutMs
+      : VAULT_USE_TIMEOUT_MS
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  const signal =
+    input.signal === undefined ? timeoutSignal : AbortSignal.any([input.signal, timeoutSignal])
+
+  const networkError = await validateNetworkTarget(
+    urlHostname(parsed),
+    deps.options,
+    signal,
+    timeoutMs,
+  )
+  if (networkError !== null) {
+    const code: VaultUseErrorCode =
+      networkError === 'dns-failed' && isAborted(input.signal)
+        ? 'cancelled'
+        : networkError === 'dns-failed' && isAborted(timeoutSignal)
+          ? 'timeout'
+          : networkError
+    throw reject({ host }, code)
+  }
 
   let secret: string
   try {
@@ -740,7 +1068,7 @@ export async function httpVaultUse(
     headers[name] = value.split(SECRET_TOKEN).join(secret)
   }
   const targetUrl = rawUrl.split(SECRET_TOKEN).join(secret)
-  // a secret may expand into URL syntax (`@`, `/`, `:`), so the template
+  // R17c: a secret may expand into URL syntax (`@`, `/`, `:`), so the template
   // that passed the allowlist is not proof of where the request actually goes.
   // Re-parse the substituted URL and require the same protocol and host, no
   // userinfo, and therefore the same allowlisted destination.
@@ -756,14 +1084,6 @@ export async function httpVaultUse(
   if (finalUrl.protocol !== parsed.protocol || finalUrl.host.toLowerCase() !== host) {
     throw reject({ host }, 'host-not-allowed')
   }
-
-  const timeoutMs =
-    typeof deps.timeoutMs === 'number' && Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0
-      ? deps.timeoutMs
-      : VAULT_USE_TIMEOUT_MS
-  const timeoutSignal = AbortSignal.timeout(timeoutMs)
-  const signal =
-    input.signal === undefined ? timeoutSignal : AbortSignal.any([input.signal, timeoutSignal])
 
   let response: Response
   try {
@@ -783,7 +1103,15 @@ export async function httpVaultUse(
       action: 'vault_use',
       memoryId: entry.id,
       at: now(),
-      detail: { id: entry.id, host, method, status: 0, ok: false, error: code },
+      detail: {
+        id: entry.id,
+        host,
+        method,
+        status: 0,
+        ok: false,
+        error: code,
+        dnsRebindingResidual: true,
+      },
     })
     throw new VaultUseError(code)
   }
@@ -800,7 +1128,15 @@ export async function httpVaultUse(
       action: 'vault_use',
       memoryId: entry.id,
       at: now(),
-      detail: { id: entry.id, host, method, status: 0, ok: false, error: code },
+      detail: {
+        id: entry.id,
+        host,
+        method,
+        status: 0,
+        ok: false,
+        error: code,
+        dnsRebindingResidual: true,
+      },
     })
     throw new VaultUseError(code)
   }
@@ -813,7 +1149,16 @@ export async function httpVaultUse(
     action: 'vault_use',
     memoryId: entry.id,
     at: now(),
-    detail: { id: entry.id, host, method, status: response.status, ok: response.ok },
+    detail: {
+      id: entry.id,
+      host,
+      method,
+      status: response.status,
+      ok: response.ok,
+      // fetch resolves the hostname again after this preflight; pinning the
+      // validated address requires a custom dispatcher/lookup (v0.8.0 residual).
+      dnsRebindingResidual: true,
+    },
   })
   return {
     status: response.status,
@@ -840,7 +1185,7 @@ export interface RevealDeps {
   toolName: string
   /** Exact tool call, when the caller has one. */
   callId?: string
-  /** Tool execution signal; aborts the pending prompt. */
+  /** Tool execution signal; aborts the pending prompt (R17d). */
   signal?: AbortSignal
   /** Clock override. */
   now?: () => number
@@ -849,7 +1194,7 @@ export interface RevealDeps {
 }
 
 /**
- * Reveal one secret after a fresh DSH approval.
+ * Reveal one secret after a fresh DSH approval (R16c/R17d).
  *
  * Every call asks again - an entry's allowlist or automatic marker never skips
  * the prompt. The plaintext is opened only after an exact `allowed-once` answer;
@@ -919,7 +1264,7 @@ export async function revealVaultEntry(deps: RevealDeps, id: string): Promise<st
 // ---------------------------------------------------------------------------
 
 /**
- * Report the placeholder ids in `text` without ever expanding them.
+ * Report the placeholder ids in `text` without ever expanding them (R16d).
  *
  * Both modes - `inject` for the system prompt and `tool` for tool results - keep `{{vault:<id>}}` verbatim; only `vault_use` substitutes a secret, and only
  * inside its controlled request.
@@ -943,7 +1288,7 @@ export function resolvePlaceholders(
 }
 
 // ---------------------------------------------------------------------------
-// Internal (non-tool) entry operations for the UI
+// Internal (non-tool) entry operations for the T16 UI
 // ---------------------------------------------------------------------------
 
 /** Collaborators of {@link removeVaultEntry}. */
@@ -956,10 +1301,10 @@ export interface RemoveEntryDeps {
 }
 
 /**
- * Delete one entry as the user, without an approval prompt (UI API).
+ * Delete one entry as the user, without an approval prompt (T16 UI API).
  *
  * The model-callable `vault_delete` tool wraps this **after** its own DSH
- * approval. A settings page deleting an entry the user explicitly picked
+ * approval (R17a). A settings page deleting an entry the user explicitly picked
  * is acting for the user, so asking the user to approve their own action would
  * be a prompt no one can answer; the settings UI calls this directly. The
  * result and the audit row never carry a secret.
@@ -995,7 +1340,7 @@ interface ExportSeams {
   now?: () => number
   /** Audit sink override; defaults to `audit_log` with `actor='vault'`. */
   audit?: VaultAuditSink
-  /** Tool execution signal; an aborted call reports `cancelled`. */
+  /** Tool execution signal; an aborted call reports `cancelled` (R17d). */
   signal?: AbortSignal
 }
 
@@ -1017,7 +1362,29 @@ export interface ImportDeps extends ExportSeams {
   passphrase: string
   /** The base64 export blob produced by {@link exportVault}. */
   blob: string
+  /** Resource ceilings applied before decryption and per-entry sealing. */
+  limits?: Partial<VaultImportLimits>
 }
+
+/** Hard ceilings for an untrusted vault import envelope. */
+export interface VaultImportLimits {
+  maxBlobBytes: number
+  maxEntries: number
+  maxPlaintextBytes: number
+  maxScryptN: number
+  maxScryptR: number
+  maxScryptP: number
+}
+
+/** Conservative defaults; callers may lower them through {@link ImportDeps.limits}. */
+export const DEFAULT_VAULT_IMPORT_LIMITS: Readonly<VaultImportLimits> = Object.freeze({
+  maxBlobBytes: 16 * 1024 * 1024,
+  maxEntries: 10_000,
+  maxPlaintextBytes: 64 * 1024 * 1024,
+  maxScryptN: DEFAULT_SCRYPT_N,
+  maxScryptR: 16,
+  maxScryptP: 4,
+})
 
 /** One entry inside the encrypted export document. */
 interface ExportEntry {
@@ -1043,6 +1410,25 @@ interface ExportEnvelope {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function resolveImportLimits(limits: Partial<VaultImportLimits> | undefined): VaultImportLimits {
+  const resolved: VaultImportLimits = {
+    maxBlobBytes: limits?.maxBlobBytes ?? DEFAULT_VAULT_IMPORT_LIMITS.maxBlobBytes,
+    maxEntries: limits?.maxEntries ?? DEFAULT_VAULT_IMPORT_LIMITS.maxEntries,
+    maxPlaintextBytes: limits?.maxPlaintextBytes ?? DEFAULT_VAULT_IMPORT_LIMITS.maxPlaintextBytes,
+    maxScryptN: limits?.maxScryptN ?? DEFAULT_VAULT_IMPORT_LIMITS.maxScryptN,
+    maxScryptR: limits?.maxScryptR ?? DEFAULT_VAULT_IMPORT_LIMITS.maxScryptR,
+    maxScryptP: limits?.maxScryptP ?? DEFAULT_VAULT_IMPORT_LIMITS.maxScryptP,
+  }
+  if (
+    !Object.values(resolved).every(
+      (value) => Number.isSafeInteger(value) && value >= 0,
+    )
+  ) {
+    throw new VaultExportError('invalid-import-limits')
+  }
+  return resolved
 }
 
 function base64Of(value: Buffer): string {
@@ -1075,7 +1461,7 @@ function validScryptFactor(value: unknown): value is number {
  * Export every vault entry under a fresh passphrase-derived key.
  *
  * This is the internal operation: the model-callable `vault_export` tool asks
- * for approval first, while the settings UI may call this directly
+ * for approval first (R17a), while the T16 settings UI may call this directly
  * because the user is exporting their own vault. The document inside the
  * envelope holds plaintext entries in memory only: it is encrypted with
  * AES-256-GCM under `scrypt(passphrase, random salt)`, with the fixed AAD
@@ -1149,9 +1535,18 @@ export async function exportVault(deps: ExportDeps): Promise<{ blob: string; ent
  * Decode and open one export blob.
  *
  * @throws {VaultExportError} `corrupt-export` for a malformed envelope or document,
- *   `wrong-export-passphrase` when the authenticated decryption fails.
+ *   `wrong-export-passphrase` when authenticated decryption fails, and
+ *   `import-limit-exceeded` before any over-budget KDF or entry sealing work.
  */
-function openExportBlob(blob: string, passphrase: string): Record<string, unknown> {
+function openExportBlob(
+  blob: string,
+  passphrase: string,
+  limits: VaultImportLimits,
+): Record<string, unknown> {
+  if (typeof blob !== 'string' || Buffer.byteLength(blob, 'utf8') > limits.maxBlobBytes) {
+    if (typeof blob === 'string') throw new VaultExportError('import-limit-exceeded')
+    throw new VaultExportError('corrupt-export')
+  }
   const envelopeBytes = base64Buffer(blob)
   if (envelopeBytes === null) throw new VaultExportError('corrupt-export')
   let envelope: unknown
@@ -1179,6 +1574,16 @@ function openExportBlob(blob: string, passphrase: string): Record<string, unknow
   ) {
     throw new VaultExportError('corrupt-export')
   }
+  if (
+    envelope.N > limits.maxScryptN ||
+    envelope.r > limits.maxScryptR ||
+    envelope.p > limits.maxScryptP ||
+    // AES-GCM does not expand plaintext, so an oversized document can be
+    // rejected before the expensive scrypt derivation.
+    ciphertext.byteLength > limits.maxPlaintextBytes
+  ) {
+    throw new VaultExportError('import-limit-exceeded')
+  }
 
   let key: Buffer | undefined
   let plaintext: Buffer
@@ -1190,7 +1595,11 @@ function openExportBlob(blob: string, passphrase: string): Record<string, unknow
       salt,
     })
     plaintext = openSealed(key, { ciphertext, nonce, tag }, EXPORT_AAD)
+    if (plaintext.byteLength > limits.maxPlaintextBytes) {
+      throw new VaultExportError('import-limit-exceeded')
+    }
   } catch (error) {
+    if (error instanceof VaultExportError) throw error
     if (error instanceof VaultCryptoError) {
       throw new VaultExportError(
         error.code === 'auth-failed' ? 'wrong-export-passphrase' : 'corrupt-export',
@@ -1211,6 +1620,9 @@ function openExportBlob(blob: string, passphrase: string): Record<string, unknow
   }
   if (!isRecord(document) || document.version !== EXPORT_VERSION || !Array.isArray(document.entries)) {
     throw new VaultExportError('corrupt-export')
+  }
+  if (document.entries.length > limits.maxEntries) {
+    throw new VaultExportError('import-limit-exceeded')
   }
   return document
 }
@@ -1257,7 +1669,7 @@ function parseExportEntry(value: unknown): ExportEntry {
  *
  * This is the internal operation: the model-callable `vault_import` tool calls
  * it directly (import cannot disclose a secret, so it needs no approval) and
- * the settings UI may call it for the user. The blob is decrypted with the
+ * the T16 settings UI may call it for the user. The blob is decrypted with the
  * passphrase recorded in its envelope, then each entry is sealed with this
  * vault's master key and inserted with its allowlist, `auto` marker and
  * metadata. An entry is skipped when its id or its keyed fingerprint already
@@ -1270,7 +1682,8 @@ function parseExportEntry(value: unknown): ExportEntry {
  * @param deps Database, unlocked runtime, passphrase, blob and seams.
  * @returns How many entries were imported and skipped.
  * @throws {VaultError} `locked` when the vault is not unlocked.
- * @throws {VaultExportError} `wrong-export-passphrase`, `corrupt-export` or `cancelled`.
+ * @throws {VaultExportError} `wrong-export-passphrase`, `corrupt-export`,
+ *   `import-limit-exceeded`, `invalid-import-limits` or `cancelled`.
  */
 export async function importVault(
   deps: ImportDeps,
@@ -1280,7 +1693,8 @@ export async function importVault(
   if (isAborted(deps.signal)) throw new VaultExportError('cancelled')
   const now = deps.now ?? nowMs
   const audit = deps.audit ?? vaultAuditSink(deps.db)
-  const document = openExportBlob(deps.blob, deps.passphrase)
+  const limits = resolveImportLimits(deps.limits)
+  const document = openExportBlob(deps.blob, deps.passphrase, limits)
   const entries = (document.entries as unknown[]).map(parseExportEntry)
 
   let imported = 0

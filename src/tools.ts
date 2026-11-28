@@ -31,7 +31,20 @@ import {
   type MemoryScope,
   type SaveMemoryInput,
 } from './store/memories.ts'
-import { updateMemoryFields } from './store/update.ts'
+import { updateMemoryFields, deleteMemoryWithPolicy } from './store/update.ts'
+import {
+  assertModelSave,
+  assertModelUpdate,
+  assertLifecycleWrite,
+  assertRowAccess,
+  canAccessRow,
+  intersectScopes,
+  resolveActorPolicy,
+  requireCapability,
+  type AccessConfig,
+  type ActorKind,
+  type ActorPolicy,
+} from './access-policy.ts'
 import { resolveDataDir } from './store/db.ts'
 import { recordAudit } from './store/audit.ts'
 import {
@@ -83,7 +96,9 @@ import {
   vaultEntryAad,
   type VaultApproval,
   type VaultAuditSink,
+  type VaultImportLimits,
   type VaultRuntime,
+  type VaultUseOptions,
 } from './vault/use.ts'
 
 const SAVE_PARAMETERS = {
@@ -96,11 +111,7 @@ const SAVE_PARAMETERS = {
     },
     kind: {
       type: 'string',
-      // `decision` is absent on purpose: only extraction may create one, and only after
-      // the attribution guard confirmed the user actually said it. Exposing it here made
-      // that guard a formality — a caller could store an unattributable "decision" and
-      // the injection block would later read it back as consent.
-      enum: MEMORY_KINDS.filter((kind) => kind !== 'decision'),
+      enum: MEMORY_KINDS.filter((kind) => !['decision', 'profile', 'project_index', 'thread_digest'].includes(kind)),
       description:
         'Memory kind. A decision cannot be stored directly: extraction creates those, and only from a user turn.',
     },
@@ -139,8 +150,9 @@ const SAVE_PARAMETERS = {
     },
     role: {
       type: 'string',
-      enum: ['project', 'thread', 'broad'],
-      description: 'Retrieval role; omitted means derive from scope/kind. core is reserved for pinned memories.',
+      enum: ['project', 'broad'],
+      description:
+        'Retrieval role. core and thread are machine-managed and cannot be created by a model.',
     },
     threadKey: {
       type: 'string',
@@ -168,7 +180,13 @@ const SAVE_OUTPUT: JsonSchemaNode = {
 
 const GET_PARAMETERS = {
   type: 'object',
-  properties: { id: { type: 'string', description: 'Memory id.' } },
+  properties: {
+    id: { type: 'string', description: 'Memory id.' },
+    includeEvidence: {
+      type: 'boolean',
+      description: 'Include the original l2 evidence text. Omit for summaries and provenance only.',
+    },
+  },
   required: ['id'],
   additionalProperties: false,
 } satisfies JsonSchemaNode
@@ -365,7 +383,17 @@ const SEARCH_OUTPUT: JsonSchemaNode = {
           l1: { type: 'string' },
           tier: { type: 'integer' },
           score: { type: 'number' },
-          provenance: { description: 'Source pointer, when the memory records one.' },
+          evidenceId: { type: 'string', description: 'Original evidence identifier, when recorded.' },
+          decisionId: { type: 'string', description: 'Decision identifier for decision rows.' },
+          evidenceMatch: {
+            type: 'string',
+            enum: ['summary', 'evidence'],
+            description: 'Which layer supplied the strongest text match.',
+          },
+          evidenceSnippet: {
+            type: 'string',
+            description: 'Short original-evidence excerpt; full evidence requires memory_get(includeEvidence).',
+          },
         },
         required: ['id', 'l0', 'l1', 'tier', 'score'],
         additionalProperties: false,
@@ -471,9 +499,9 @@ export interface MemorySearchService {
 
 /** Static facts `memory_stats` reports alongside the row counts. */
 export interface MemoryToolProviders {
-  /** Whether embedding is configured (health reporting). */
+  /** Whether embedding is configured (R8/health reporting). */
   embeddingConfigured?: boolean
-  /** Whether reranking is configured (health reporting). */
+  /** Whether reranking is configured (R8/health reporting). */
   rerankConfigured?: boolean
 }
 
@@ -483,6 +511,12 @@ export interface MemoryToolsOptions {
   search?: MemorySearchService
   /** Provider configuration snapshot for `memory_stats`. */
   providers?: MemoryToolProviders
+  /** Tool execution ACL; omitted preserves root access but still restricts subagents/projectOnly actors. */
+  access?: AccessConfig
+  /** Server-declared actor kind for trusted non-model integrations, never tool arguments. */
+  actor?: ActorKind
+  /** Conservative subagent default inherited by tool and injection ACLs. */
+  subagentIncludeUser?: boolean
   /** v0.2: reject non-project writes (ACP worker policy). */
   writeProjectOnly?: boolean
   /** Vault collaborators; omitted means the vault tools are not registered. */
@@ -503,7 +537,7 @@ export interface MemoryToolsOptions {
    * DSH approval service for `memory_export({includeVault: true})`.
    *
    * A backup that carries every vault secret is the same disclosure
-   * `vault_export` gates, so the model-callable path asks on every call.
+   * `vault_export` gates (R17a), so the model-callable path asks on every call.
    * Production passes the resolver used by the vault tools (`() => ctx.get(...)`)
    * so a service mounted after apply is noticed; absent resolves to fail closed.
    * The user-driven `exportBackup` Remote method never goes through this.
@@ -515,12 +549,18 @@ export interface MemoryToolsOptions {
    * secret and never the document.
    */
   audit?: VaultAuditSink
+  /** Refuse new tool work once plugin unload starts. */
+  isStopping?: () => boolean
+  /** Register one admitted tool call before its method starts. */
+  onCallStart?: () => void
+  /** Release one admitted tool call after its method resolves or rejects. */
+  onCallEnd?: () => void
 }
 
 /** A fixed approval service or a resolver read at every call. */
 export type VaultApprovalSource = VaultApproval | (() => VaultApproval | undefined)
 
-/** Collaborators of the eight vault tools. */
+/** Collaborators of the eight vault tools (T15). */
 export interface VaultToolsOptions {
   /** Unlocked runtime, or `null` when the vault feature is disabled. */
   runtime: VaultRuntime | null
@@ -530,7 +570,7 @@ export interface VaultToolsOptions {
    * Production passes a resolver (`() => ctx.get('approval')`) so the service is
    * looked up at call time: a host may mount `approval` after this plugin
    * applied, and a value captured once at apply would be permanently missing
-   * Absent resolves to fail closed.
+   * (R17a). Absent resolves to fail closed.
    */
   approval?: VaultApprovalSource
   /** Fetch implementation for `vault_use`; tests inject a fake. */
@@ -541,6 +581,10 @@ export interface VaultToolsOptions {
   audit?: VaultAuditSink
   /** Test-only scrypt cost override for export/import. */
   scrypt?: Pick<ScryptParams, 'N' | 'r' | 'p'>
+  /** Network policy for vault_use. */
+  use?: VaultUseOptions
+  /** Resource ceilings for vault_import. */
+  importLimits?: Partial<VaultImportLimits>
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -624,7 +668,7 @@ function parseSearchArgs(args: unknown): SearchInput {
   }
   const project = optionalString(record, 'project')
   // The filter is compared against stored project keys, so it goes through the
-  // same canonicalizer every writer uses.
+  // same canonicalizer every writer uses (R14a).
   if (project !== undefined) filter.projectKey = normalizeProjectKey(project)
   const pool = optionalString(record, 'pool')
   if (pool !== undefined) {
@@ -680,23 +724,34 @@ function countValue(value: unknown): number {
  */
 function collectCounts(
   db: DatabaseSync,
+  policy: ActorPolicy,
 ): Pick<MemoryStats, 'total' | 'byTier' | 'byScope' | 'dbBytes'> {
-  const totalRow = db.prepare('SELECT COUNT(*) AS total FROM memories').get()
-  const total = countValue(totalRow?.total)
-
   const byTier: Record<string, number> = { '1': 0, '2': 0, '3': 0 }
-  for (const row of db
-    .prepare('SELECT tier AS tier, COUNT(*) AS total FROM memories GROUP BY tier')
-    .all()) {
-    byTier[String(row.tier)] = countValue(row.total)
-  }
-
   const byScope: Record<string, number> = {}
   for (const scope of MEMORY_SCOPES) byScope[scope] = 0
-  for (const row of db
-    .prepare('SELECT scope AS scope, COUNT(*) AS total FROM memories GROUP BY scope')
-    .all()) {
-    byScope[String(row.scope)] = countValue(row.total)
+  let total = 0
+  if (policy.restricted) {
+    const rows = db.prepare('SELECT tier, scope, project_key, visibility FROM memories').all()
+    for (const row of rows) {
+      if (!canAccessRow(policy, {
+        scope: String(row.scope ?? ''),
+        projectKey: typeof row.project_key === 'string' ? row.project_key : null,
+        visibility: typeof row.visibility === 'string' ? row.visibility : null,
+      })) continue
+      total += 1
+      const tier = String(row.tier)
+      const scope = String(row.scope)
+      byTier[tier] = (byTier[tier] ?? 0) + 1
+      byScope[scope] = (byScope[scope] ?? 0) + 1
+    }
+  } else {
+    total = countValue(db.prepare('SELECT COUNT(*) AS total FROM memories').get()?.total)
+    for (const row of db.prepare('SELECT tier, COUNT(*) AS total FROM memories GROUP BY tier').all()) {
+      byTier[String(row.tier)] = countValue(row.total)
+    }
+    for (const row of db.prepare('SELECT scope, COUNT(*) AS total FROM memories GROUP BY scope').all()) {
+      byScope[String(row.scope)] = countValue(row.total)
+    }
   }
 
   let dbBytes = 0
@@ -713,14 +768,24 @@ function collectCounts(
   return { total, byTier, byScope, dbBytes }
 }
 
+/** Redact every string leaf without changing provenance's JSON shape. */
+function redactStringLeaves(value: unknown): unknown {
+  if (typeof value === 'string') return redactSecrets(value)
+  if (Array.isArray(value)) return value.map(redactStringLeaves)
+  if (isRecord(value)) {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactStringLeaves(item)]))
+  }
+  return value
+}
+
 /**
  * Redact a manually saved memory before it is stored.
  *
  * The extraction pipeline scans the conversation before the model sees it, but
  * `memory_save` is called directly by the agent with text that may quote a
- * credential from anywhere. The stored `l0`/`l1`/`l2` therefore pass the same
- * scanner: a secret becomes `[REDACTED:<pattern>]` instead of living in the
- * database (and in every later prompt or export).
+ * credential from anywhere. The stored text, tags and provenance therefore pass
+ * the same scanner: a secret becomes `[REDACTED:<pattern>]` instead of living in
+ * the database (and in every later prompt or export).
  *
  * @param input Validated save arguments.
  * @returns The same fields with every detected secret replaced.
@@ -732,6 +797,8 @@ function redactSaveInput(input: SaveMemoryInput): SaveMemoryInput {
     l1: redactSecrets(input.l1),
   }
   if (typeof input.l2 === 'string') redacted.l2 = redactSecrets(input.l2)
+  if (input.tags !== undefined) redacted.tags = input.tags.map((tag) => redactSecrets(tag))
+  if (input.provenance !== undefined) redacted.provenance = redactStringLeaves(input.provenance)
   return redacted
 }
 
@@ -775,7 +842,7 @@ function parseSaveArgs(args: unknown): SaveMemoryInput {
   if (l2 !== undefined) input.l2 = l2
   const projectKey = optionalString(record, 'projectKey')
   // A manual save derives its key from model input; canonicalizing here keeps it
-  // visible to the injector, which only ever compares the canonical form.
+  // visible to the injector, which only ever compares the canonical form (R14a).
   if (projectKey !== undefined) input.projectKey = normalizeProjectKey(projectKey)
   if (tags !== undefined) input.tags = tags
   const importance = optionalScore(record, 'importance')
@@ -784,9 +851,9 @@ function parseSaveArgs(args: unknown): SaveMemoryInput {
   if (confidence !== undefined) input.confidence = confidence
   if (provenance !== undefined) input.provenance = provenance
   const role = optionalString(record, 'role')
-  if (role !== undefined) {
-    if (!['project', 'thread', 'broad'].includes(role)) {
-      throw new Error('argument "role" must be one of project, thread, broad (core is created by pinning)')
+    if (role !== undefined) {
+    if (!['project', 'broad'].includes(role)) {
+      throw new Error('argument "role" must be one of project, broad (core and thread are machine-managed)')
     }
     input.role = role as SaveMemoryInput['role']
   }
@@ -842,8 +909,18 @@ function parseIdArgs(args: unknown): string {
 }
 
 /** Public JSON projection of a memory row (the vector stays internal). */
-function publicMemory(row: MemoryRow): Record<string, unknown> {
-  return {
+function publicMemory(row: MemoryRow, includeEvidence = false): Record<string, unknown> {
+  let provenance = row.provenance
+  if (!includeEvidence && provenance !== null && typeof provenance === 'object' && !Array.isArray(provenance)) {
+    const {
+      grounding: _grounding,
+      speakerEvidence: _speakerEvidence,
+      evidenceHistory: _evidenceHistory,
+      ...safe
+    } = provenance as Record<string, unknown>
+    provenance = safe
+  }
+  const memory: Record<string, unknown> = {
     id: row.id,
     scope: row.scope,
     kind: row.kind,
@@ -856,13 +933,13 @@ function publicMemory(row: MemoryRow): Record<string, unknown> {
     coreUntil: row.coreUntil,
     l0: row.l0,
     l1: row.l1,
-    l2: row.l2,
+    l2: includeEvidence ? row.l2 : undefined,
     category: row.category,
     importance: row.importance,
     confidence: row.confidence,
     tags: row.tags,
-    provenance: row.provenance,
-    searchText: row.searchText,
+    provenance,
+    ...(includeEvidence ? { searchText: row.searchText } : {}),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     lastHitAt: row.lastHitAt,
@@ -871,6 +948,7 @@ function publicMemory(row: MemoryRow): Record<string, unknown> {
     promoteScore: row.promoteScore,
     embeddingSignature: row.embeddingSignature,
   }
+  return memory
 }
 
 function text(value: unknown): Array<{ type: 'text'; text: string }> {
@@ -879,11 +957,14 @@ function text(value: unknown): Array<{ type: 'text'; text: string }> {
 }
 
 // ---------------------------------------------------------------------------
-// Import/export tools
+// Import/export tools (T18)
 // ---------------------------------------------------------------------------
 
 /** Largest file path the data tools accept, in characters. */
 const MAX_DATA_PATH_CHARS = 1024
+
+/** Capability refusals keep their stable code through the data-tool failure mappers. */
+class AccessDeniedError extends Error {}
 
 /** In-band failure shape shared by `memory_export` and `memory_import`. */
 interface DataToolFailure {
@@ -1012,7 +1093,7 @@ const MEMORY_IMPORT_OUTPUT = dataToolOutput(
   ['imported', 'updated', 'skipped', 'links', 'vaultImported', 'warnings'],
 )
 
-/** Thrown when an import source escapes `<dataDir>/exports`. */
+/** Thrown when an import source escapes `<dataDir>/exports` (R18a). */
 class ImportPathError extends Error {
   constructor(message: string) {
     super(message)
@@ -1028,7 +1109,7 @@ class ImportMissingError extends Error {
   }
 }
 
-/** Thrown when an export destination escapes `<dataDir>/exports`. */
+/** Thrown when an export destination escapes `<dataDir>/exports` (R18a). */
 class ExportPathError extends Error {
   constructor(message: string) {
     super(message)
@@ -1055,7 +1136,7 @@ function samePath(left: string, right: string): boolean {
 /**
  * Create `<dataDir>/exports` and return its real (link-resolved) path.
  *
- * the confinement check has to happen on the filesystem, not only on the
+ * R18f: the confinement check has to happen on the filesystem, not only on the
  * string. Creating the directory first and resolving it means a `..`-free path
  * can still be rejected when the directory it names is a junction to somewhere
  * else.
@@ -1115,12 +1196,12 @@ function isLocationPath(value: string): boolean {
 /**
  * Resolve one `memory_export` destination inside `<dataDir>/exports`.
  *
- * the model may name a file, never a location. Absolute paths, `~`
+ * R18a: the model may name a file, never a location. Absolute paths, `~`
  * expansion and any `..` escape are refused, so one tool call can never
  * overwrite `memory.db`, `vault-key.json` or an arbitrary user file. The
  * default path uses the same directory.
  *
- * the lexical check is not enough. The export directory is created and
+ * R18f: the lexical check is not enough. The export directory is created and
  * resolved with `realpathSync`, existing symlink/junction components under it
  * are refused, and the parent's real location is required to stay inside the
  * resolved root before the final path is returned.
@@ -1166,7 +1247,7 @@ function exportPathOf(dataDir: string, requested: string): string {
 /**
  * Resolve one `memory_import` source inside `<dataDir>/exports`.
  *
- * The import half of: a tool may only read a document the export half
+ * The import half of R18a: a tool may only read a document the export half
  * could have written under `<dataDir>/exports`, so a prompt-injected
  * `memory_import({path})` cannot read `~/.ssh/id_rsa`, a UNC share (which would
  * start an SMB connection) or an arbitrary local file. Absolute, `~`, drive and
@@ -1269,6 +1350,9 @@ function writeFileAtomic(path: string, content: string): void {
 
 /** Map any export failure to the tool's stable error code. */
 function exportFailure(error: unknown): DataToolFailure {
+  if (error instanceof AccessDeniedError) {
+    return dataFailure('access-denied', error.message)
+  }
   if (error instanceof ExportPathError) {
     return dataFailure('path-not-allowed', error.message)
   }
@@ -1299,6 +1383,9 @@ function exportFailure(error: unknown): DataToolFailure {
 
 /** Map any import failure to the tool's stable error code. */
 function importFailure(error: unknown): DataToolFailure {
+  if (error instanceof AccessDeniedError) {
+    return dataFailure('access-denied', error.message)
+  }
   if (error instanceof ImportMissingError) {
     return dataFailure('import-failed', error.message)
   }
@@ -1407,7 +1494,7 @@ function activeSignatureOf(embedder: Embedder | null): string | null {
 /**
  * Embed active memories whose vector is missing or belongs to another model.
  *
- * the selection is signature-aware. After a model or dimension change,
+ * R18f: the selection is signature-aware. After a model or dimension change,
  * rows still carry a vector from the previous provider; selecting only
  * `vector IS NULL` left them permanently unusable (the index filters by the
  * active signature). Such rows are re-embedded and overwritten here.
@@ -1515,7 +1602,7 @@ function vaultSeamsOf(options: MemoryToolsOptions): ExportSeams {
 }
 
 // ---------------------------------------------------------------------------
-// Vault tools
+// Vault tools (T15)
 // ---------------------------------------------------------------------------
 
 /** JSON shape every vault tool returns on failure. */
@@ -1835,7 +1922,7 @@ export function createVaultTools(
    * Resolve the approval service for one call.
    *
    * A resolver is re-run on every execution so a service mounted after this
-   * plugin applied is still found. A throwing lookup fails closed, which
+   * plugin applied is still found (R17a). A throwing lookup fails closed, which
    * is the same result as a host without the service.
    *
    * @returns The approval service, or `undefined`.
@@ -1855,7 +1942,7 @@ export function createVaultTools(
     if (runtime === null) return { ok: false, error: 'vault-disabled' }
     try {
       // One check for every vault tool: a locked vault must report the same
-      // code no matter which entry point the model used.
+      // code no matter which entry point the model used (R16a).
       if (!runtime.isUnlocked()) throw new VaultError('locked')
       return await body(runtime)
     } catch (error) {
@@ -1868,7 +1955,7 @@ export function createVaultTools(
    *
    * `vault_export` reveals every stored secret and `vault_delete` destroys one;
    * both are model-callable, so both ask on every call exactly like reveal
-   * Both the grant and the refusal are audited without a secret; the
+   * (R17a). Both the grant and the refusal are audited without a secret; the
    * operation itself writes its own audit row after a grant.
    *
    * @param action Audit/tool name (`vault_export` or `vault_delete`).
@@ -1933,7 +2020,7 @@ export function createVaultTools(
       async execute(args: unknown): Promise<unknown> {
         return guard(async (vault) => {
           const record = vaultArgs(args)
-          // the allowlist is user-authoritative. The model cannot create
+          // R17b: the allowlist is user-authoritative. The model cannot create
           // an entry that already authorizes a host; a model-created (or
           // auto-captured) entry always starts with `[]` and refuses vault_use
           // until the user adds a host in the settings UI.
@@ -2051,8 +2138,8 @@ export function createVaultTools(
       async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         return guard(async () => {
           const id = vaultStringArg(vaultArgs(args), 'id')
-          // deletion destroys data, so the model-callable path asks every
-          // time; `removeVaultEntry` is the no-prompt operation the UI uses.
+          // R17a: deletion destroys data, so the model-callable path asks every
+          // time; `removeVaultEntry` is the no-prompt operation the T16 UI uses.
           const denied = await approvedOrFailure(
             'vault_delete',
             exec,
@@ -2083,6 +2170,7 @@ export function createVaultTools(
               db,
               runtime: vault,
               ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
+              ...(options.use === undefined ? {} : { options: options.use }),
               now,
               audit,
             },
@@ -2142,7 +2230,7 @@ export function createVaultTools(
       async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         return guard(async (vault) => {
           const passphrase = vaultStringArg(vaultArgs(args), 'passphrase')
-          // an export blob is every secret under an offline-crackable
+          // R17a: an export blob is every secret under an offline-crackable
           // passphrase, so the model-callable path asks on every call.
           const denied = await approvedOrFailure(
             'vault_export',
@@ -2188,6 +2276,7 @@ export function createVaultTools(
             blob,
             now,
             audit,
+            ...(options.importLimits === undefined ? {} : { limits: options.importLimits }),
             ...(exec.signal === undefined ? {} : { signal: exec.signal }),
           })
           return { ok: true, imported: imported.imported, skipped: imported.skipped }
@@ -2211,6 +2300,62 @@ export function createMemoryTools(
 ): ToolDefinition[] {
   const dataDir = options.dataDir ?? resolveDataDir('')
 
+  const policyFor = (exec: VaultToolExec): ActorPolicy => resolveActorPolicy(exec.agent, options.access, {
+    writeProjectOnly: options.writeProjectOnly,
+    subagentIncludeUser: options.subagentIncludeUser,
+    ...(options.actor === undefined ? {} : { actor: options.actor }),
+  })
+
+  /** Refusals are audited without arguments, memory text or secrets. */
+  const deny = (action: string, exec: VaultToolExec, error: unknown): never => {
+    auditData({ action, at: nowMs(), detail: { outcome: 'access-denied', ok: false } })
+    throw error
+  }
+
+  const authorize = (action: string, exec: VaultToolExec, capability?: 'delete' | 'update' | 'import' | 'export'): ActorPolicy => {
+    const policy = policyFor(exec)
+    try {
+      if (capability !== undefined) requireCapability(policy, capability)
+    } catch (error) {
+      return deny(action, exec, new AccessDeniedError(error instanceof Error ? error.message : String(error)))
+    }
+    return policy
+  }
+
+  /** Re-read and authorize under the write lock so lifecycle checks cannot race a concurrent mutation. */
+  const lifecycleWrite = (
+    action: string,
+    exec: VaultToolExec,
+    id: string,
+    write: (row: MemoryRow | undefined) => unknown,
+  ): unknown => {
+    const policy = authorize(action, exec, 'update')
+    let denial: unknown
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const row = getMemory(db, id)
+      if (row !== undefined) {
+        try {
+          assertLifecycleWrite(policy, row)
+        } catch (error) {
+          denial = error
+        }
+        if (denial !== undefined) throw denial
+      }
+      const result = write(row)
+      db.exec('COMMIT')
+      return result
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // The original failure is the one to report.
+      }
+      if (denial !== undefined) return deny(action, exec, denial)
+      throw error
+    }
+  }
+
   /** Append one data-tool audit row; a failed audit never fails the tool. */
   const auditData = (entry: Parameters<VaultAuditSink>[0]): void => {
     try {
@@ -2233,7 +2378,7 @@ export function createMemoryTools(
   /**
    * Ask for approval of one `memory_export` that carries vault secrets.
    *
-   * Mirrors the vault tools' `approvedOrFailure`: exactly one
+   * Mirrors the vault tools' `approvedOrFailure` (R17a): exactly one
    * `allowed-once` grant, a resolver read at call time, the caller's signal
    * forwarded and both outcomes audited without a secret. A missing service
    * fails closed, and the export never starts before the grant.
@@ -2290,7 +2435,8 @@ export function createMemoryTools(
         schema: SAVE_OUTPUT,
         render: (_args, value) => text(`Saved memory ${(value as { id: string }).id}`),
       },
-      async execute(args: unknown): Promise<unknown> {
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
+        const policy = authorize('memory_save', exec)
         const record = requireRecord(args)
         const input = redactSaveInput(parseSaveArgs(args))
         // A decision may only come from extraction, where the attribution guard has
@@ -2304,6 +2450,15 @@ export function createMemoryTools(
           )
         }
         const pin = parsePinFlag(record)
+        try {
+          assertModelSave(policy, input)
+        } catch (error) {
+          return deny('memory_save', exec, error)
+        }
+        if (policy.restricted && input.projectKey !== undefined && input.projectKey !== null &&
+          !policy.projectKeys.includes(input.projectKey)) {
+          return deny('memory_save', exec, new Error('access denied: projectKey is outside this actor\'s projects'))
+        }
         if (pin) {
           // One shared predicate keeps the pre-insert error in step with the
           // authoritative refusal inside pinMemory.
@@ -2345,9 +2500,22 @@ export function createMemoryTools(
         schema: GET_OUTPUT,
         render: (_args, value) => text(value),
       },
-      async execute(args: unknown): Promise<unknown> {
-        const row = getMemory(db, parseIdArgs(args))
-        return row === undefined ? { found: false } : { found: true, memory: publicMemory(row) }
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
+        const record = requireRecord(args)
+        const id = requireString(record, 'id')
+        const includeEvidence = record.includeEvidence
+        if (includeEvidence !== undefined && typeof includeEvidence !== 'boolean') {
+          throw new Error('argument "includeEvidence" must be a boolean')
+        }
+        const policy = authorize('memory_get', exec)
+        const row = getMemory(db, id)
+        if (row === undefined) return { found: false }
+        try {
+          assertRowAccess(policy, row)
+        } catch (error) {
+          return deny('memory_get', exec, error)
+        }
+        return { found: true, memory: publicMemory(row, includeEvidence === true) }
       },
     },
     {
@@ -2361,9 +2529,10 @@ export function createMemoryTools(
           return text(result.deleted ? `Deleted memory ${result.id}` : `Memory ${result.id} not found`)
         },
       },
-      async execute(args: unknown): Promise<unknown> {
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         const id = parseIdArgs(args)
-        return { deleted: deleteMemory(db, id), id }
+        const result = deleteMemoryWithPolicy(db, id, nowMs(), { policy: authorize('memory_delete', exec, 'delete') })
+        return { deleted: result.deleted, id }
       },
     },
     {
@@ -2380,16 +2549,15 @@ export function createMemoryTools(
           )
         },
       },
-      async execute(args: unknown): Promise<unknown> {
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         const record = requireRecord(args)
         const id = requireString(record, 'id')
-        if (pinMemory(db, id, nowMs(), parsePinOptions(record))) return { pinned: true, id }
-        // An existing row may be unpinnable; the "not found" render is only
-        // correct when the id really is absent.
-        const row = db.prepare('SELECT scope, kind FROM memories WHERE id = ?').get(id)
-        if (row === undefined) return { pinned: false, id }
-        const reason = pinRefusalReason(row.scope, row.kind)
-        throw new Error(`memory ${id} cannot be pinned${reason === null ? '' : `: ${reason}`}`)
+        return lifecycleWrite('memory_pin', exec, id, (row) => {
+          if (row === undefined) return { pinned: false, id }
+          if (pinMemory(db, id, nowMs(), parsePinOptions(record))) return { pinned: true, id }
+          const reason = pinRefusalReason(row.scope, row.kind)
+          throw new Error(`memory ${id} cannot be pinned${reason === null ? '' : `: ${reason}`}`)
+        })
       },
     },
     {
@@ -2401,19 +2569,20 @@ export function createMemoryTools(
         schema: PIN_OUTPUT,
         render: (_args, value) => text(`Unpinned memory ${(value as { id: string }).id}`),
       },
-      async execute(args: unknown): Promise<unknown> {
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         const id = parseIdArgs(args)
-        if (unpinMemory(db, id, nowMs())) return { pinned: false, id }
-        // A missing id, or a row that is already unpinned, is a no-op with the
-        // same resulting state as a success: the memory is not pinned. An
-        // existing index row is refused instead.
-        const row = db.prepare('SELECT kind FROM memories WHERE id = ?').get(id)
-        if (row === undefined) return { pinned: false, id }
-        const reason = unpinRefusalReason(row.kind)
-        if (reason !== null) {
-          throw new Error(`memory ${id} cannot be unpinned: ${reason}`)
-        }
-        return { pinned: false, id }
+        return lifecycleWrite('memory_unpin', exec, id, (row) => {
+          if (unpinMemory(db, id, nowMs())) return { pinned: false, id }
+          // A missing id, or a row that is already unpinned, is a no-op with the
+          // same resulting state as a success: the memory is not pinned. An
+          // existing index row is refused instead.
+          if (row === undefined) return { pinned: false, id }
+          const reason = unpinRefusalReason(row.kind)
+          if (reason !== null) {
+            throw new Error(`memory ${id} cannot be unpinned: ${reason}`)
+          }
+          return { pinned: false, id }
+        })
       },
     },
     {
@@ -2425,18 +2594,19 @@ export function createMemoryTools(
         schema: RESTORE_OUTPUT,
         render: (_args, value) => text(`Restored memory ${(value as { id: string }).id}`),
       },
-      async execute(args: unknown): Promise<unknown> {
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         const id = parseIdArgs(args)
-        if (restoreMemory(db, id, nowMs())) return { restored: true, id }
-        const row = db.prepare('SELECT status, kind FROM memories WHERE id = ?').get(id)
-        if (row === undefined) throw new Error(`memory ${id} not found`)
-        // An existing row may be unrestorable for a real reason; name it instead
-        // of reporting "not found", which would read as a deleted memory.
-        const reason = restoreRefusalReason(row.kind)
-        if (reason !== null) throw new Error(`memory ${id} cannot be restored: ${reason}`)
-        throw new Error(
-          `memory ${id} cannot be restored: the memory is not archived (status: ${String(row.status ?? '')})`,
-        )
+        return lifecycleWrite('memory_restore', exec, id, (row) => {
+          if (restoreMemory(db, id, nowMs())) return { restored: true, id }
+          if (row === undefined) throw new Error(`memory ${id} not found`)
+          // An existing row may be unrestorable for a real reason; name it instead
+          // of reporting "not found", which would read as a deleted memory.
+          const reason = restoreRefusalReason(row.kind)
+          if (reason !== null) throw new Error(`memory ${id} cannot be restored: ${reason}`)
+          throw new Error(
+            `memory ${id} cannot be restored: the memory is not archived (status: ${String(row.status ?? '')})`,
+          )
+        })
       },
     },
     {
@@ -2453,9 +2623,27 @@ export function createMemoryTools(
           )
         },
       },
-      async execute(args: unknown): Promise<unknown> {
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
+        const policy = authorize('memory_update', exec, 'update')
         const record = (args ?? {}) as Record<string, unknown>
         const id = parseIdArgs(args)
+        const before = getMemory(db, id)
+        if (before === undefined) throw new Error(`memory ${id} not found`)
+        const nextScope = typeof record.scope === 'string' ? record.scope : before.scope
+        const requestedKey = typeof record.projectKey === 'string' ? record.projectKey : before.projectKey
+        const next = {
+          scope: nextScope,
+          projectKey: nextScope === 'project' ? requestedKey : null,
+          visibility: typeof record.visibility === 'string' ? record.visibility : before.visibility,
+        }
+        try {
+          assertModelUpdate(policy, before, next)
+          if (policy.actor === 'model' && record.visibility === 'global') {
+            throw new Error('model cannot set visibility=global')
+          }
+        } catch (error) {
+          return deny('memory_update', exec, error)
+        }
         const updated = updateMemoryFields(
           db,
           id,
@@ -2470,7 +2658,13 @@ export function createMemoryTools(
               : {}),
           },
           nowMs(),
+          { policy },
         )
+        try {
+          assertModelUpdate(policy, before, updated)
+        } catch (error) {
+          return deny('memory_update', exec, error)
+        }
         return {
           id: updated.id,
           kind: updated.kind,
@@ -2491,8 +2685,17 @@ export function createMemoryTools(
         schema: SEARCH_OUTPUT,
         render: (_args, value) => text(value),
       },
-      async execute(args: unknown): Promise<unknown> {
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
+        const policy = authorize('memory_search', exec)
         const input = parseSearchArgs(args)
+        input.accessPolicy = policy
+        const filter = input.filter ?? {}
+        filter.scopes = intersectScopes(policy, filter.scopes)
+        if (filter.scopes.length === 0) return { items: [], diagnostics: { tier: 'L2', degraded: false, reasons: [], l3Fallback: false, hasRelevantSignal: false, maxVectorScore: 0, l3Consulted: false, l3HasRelevantSignal: false, l3MaxVectorScore: 0, revivedFromL3: [], cold: 'off' } }
+        if (filter.projectKey != null && policy.restricted && !policy.projectKeys.includes(filter.projectKey)) {
+          return deny('memory_search', exec, new Error('access denied: project is outside this actor\'s projects'))
+        }
+        if (Object.keys(filter).length > 0) input.filter = filter
         const service = options.search
         if (service === undefined) {
           return {
@@ -2518,14 +2721,15 @@ export function createMemoryTools(
     {
       name: 'memory_stats',
       description:
-        'Report the long-term memory store: total memories, tier and scope distribution, database size, overall degraded state, and whether embedding/rerank providers are configured.',
+        'Report the long-term memories visible to this actor: total, tier and scope distribution, database size, overall degraded state, and whether embedding/rerank providers are configured.',
       parameters: STATS_PARAMETERS,
       output: {
         schema: STATS_OUTPUT,
         render: (_args, value) => text(value),
       },
-      async execute(): Promise<unknown> {
-        const counts = collectCounts(db)
+      async execute(_args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
+        const policy = authorize('memory_stats', exec)
+        const counts = collectCounts(db, policy)
         const embeddingConfigured = options.providers?.embeddingConfigured ?? false
         const rerankConfigured = options.providers?.rerankConfigured ?? false
         return {
@@ -2539,7 +2743,7 @@ export function createMemoryTools(
     {
       name: 'memory_reindex',
       description:
-        'Recompute embeddings for active memories whose vector is missing or was produced by a different embedding model or dimension, for example after importing a backup (vectors are never exported) or after changing the embedding provider. Project index rows are path pointers and are never embedded. Run it again for more rows; each run processes at most limit memories. Without a configured embedding provider, or when the provider call fails, it reports degraded=true with a reason instead of failing and keyword search keeps working.',
+        'Recompute embeddings for active memories whose vector is missing or was produced by a different embedding model or dimension. This whole-store maintenance is limited to root/UI actors; restricted actors are refused. Project index rows are path pointers and are never embedded. Run it again for more rows; each run processes at most limit memories. Without a configured embedding provider, or when the provider call fails, it reports degraded=true with a reason instead of failing and keyword search keeps working.',
       parameters: MEMORY_REINDEX_PARAMETERS,
       output: {
         schema: MEMORY_REINDEX_OUTPUT,
@@ -2564,7 +2768,11 @@ export function createMemoryTools(
           )
         },
       },
-      async execute(args: unknown): Promise<unknown> {
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
+        const policy = authorize('memory_reindex', exec)
+        if (policy.restricted) {
+          return deny('memory_reindex', exec, new Error('access denied: memory reindex is limited to root/UI actors'))
+        }
         const record = args === undefined ? {} : requireRecord(args)
         const limit = reindexLimit(record.limit)
         let embedder: Embedder | null = null
@@ -2596,6 +2804,11 @@ export function createMemoryTools(
       },
       async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         try {
+          const policy = authorize('memory_export', exec, 'export')
+          if (policy.restricted && policy.actor === 'model') {
+            auditData({ action: 'memory_export', at: nowMs(), detail: { outcome: 'access-denied', ok: false } })
+            return dataFailure('access-denied', 'whole-store backups are limited to root/UI actors')
+          }
           const record = args === undefined ? {} : requireRecord(args)
           const requested = optionalString(record, 'path')
           const passphrase = optionalString(record, 'passphrase')
@@ -2603,7 +2816,7 @@ export function createMemoryTools(
           if (includeVault !== undefined && typeof includeVault !== 'boolean') {
             throw new Error('argument "includeVault" must be a boolean')
           }
-          // a backup that carries the vault secrets is the same
+          // R17a: a backup that carries the vault secrets is the same
           // disclosure `vault_export` gates. The user-driven exportBackup
           // method stays prompt-free because this is the model-callable path.
           if (includeVault === true) {
@@ -2612,7 +2825,7 @@ export function createMemoryTools(
           }
           let target: string
           try {
-            // the model chooses a file name, never a location.
+            // R18a: the model chooses a file name, never a location.
             target =
               requested === undefined ? defaultExportPath(dataDir) : exportPathOf(dataDir, requested)
           } catch (error) {
@@ -2646,7 +2859,7 @@ export function createMemoryTools(
     {
       name: 'memory_import',
       description:
-        'Import a JSON document written by memory_export (or the UI backup). The path must be a file name relative to <dataDir>/exports: absolute paths, ~, .. escapes, Windows drive/UNC forms and symlinked/junction paths are refused with path-not-allowed, so the model can only read a backup file in the plugin data directory. merge upserts by id and leaves unrelated local memories alone; replace first clears memories, links and hits but never the vault. A whole-document encryption envelope is opened automatically with passphrase, and vault secrets are restored from their encrypted blob when the vault is unlocked. Vectors, hit history, audit rows and dream runs are not part of the document: keyword search works immediately after an import, and memory_reindex rebuilds the vectors. A locked vault or wrong secrets passphrase is reported as a partial result with warning entries, never as a silent success.',
+        'UI/internal-only whole-store restore: import a JSON document written by memory_export (or the UI backup). Every model actor, including a trusted root or subagent, is refused with access-denied; only UI and internal actors can run this tool. The path must be a file name relative to <dataDir>/exports: absolute paths, ~, .. escapes, Windows drive/UNC forms and symlinked/junction paths are refused with path-not-allowed, so only a backup file inside the plugin data directory can be read. merge upserts by id and leaves unrelated local memories alone; replace first clears memories, links and hits but never the vault. A whole-document encryption envelope is opened automatically with passphrase, and vault secrets are restored from their encrypted blob when the vault is unlocked. Vectors, hit history, audit rows and dream runs are not part of the document: keyword search works immediately after an import, and memory_reindex rebuilds the vectors. A locked vault or wrong secrets passphrase is reported as a partial result with warning entries, never as a silent success.',
       parameters: MEMORY_IMPORT_PARAMETERS,
       output: {
         schema: MEMORY_IMPORT_OUTPUT,
@@ -2664,8 +2877,13 @@ export function createMemoryTools(
           )
         },
       },
-      async execute(args: unknown): Promise<unknown> {
+      async execute(args: unknown, exec: VaultToolExec = {}): Promise<unknown> {
         try {
+          const policy = authorize('memory_import', exec, 'import')
+          if (policy.actor === 'model') {
+            auditData({ action: 'memory_import', at: nowMs(), detail: { outcome: 'access-denied', ok: false } })
+            return dataFailure('access-denied', 'whole-store restores are limited to UI/internal actors')
+          }
           const record = requireRecord(args)
           const requested = requireString(record, 'path')
           const passphrase = optionalString(record, 'passphrase')
@@ -2674,7 +2892,7 @@ export function createMemoryTools(
             throw new Error('argument "strategy" must be "merge" or "replace"')
           }
           const strategy: 'merge' | 'replace' = strategyValue === 'replace' ? 'replace' : 'merge'
-          // the model chooses a backup file inside <dataDir>/exports,
+          // R18a: the model chooses a backup file inside <dataDir>/exports,
           // never a location. Every guard runs before the content is read.
           let source: string
           try {
@@ -2716,8 +2934,21 @@ export function createMemoryTools(
       },
     },
   ]
-  if (options.vault === undefined) return tools
-  return [...tools, ...createVaultTools(db, options.vault)]
+  const guard = (tool: ToolDefinition): ToolDefinition => ({
+    ...tool,
+    async execute(...args: Parameters<ToolDefinition['execute']>): Promise<unknown> {
+      if (options.isStopping?.()) throw new Error('memory plugin is stopping')
+      options.onCallStart?.()
+      try {
+        return await tool.execute(...args)
+      } finally {
+        options.onCallEnd?.()
+      }
+    },
+  })
+  const guarded = tools.map(guard)
+  if (options.vault === undefined) return guarded
+  return [...guarded, ...createVaultTools(db, options.vault).map(guard)]
 }
 
 /**

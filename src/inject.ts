@@ -1,5 +1,5 @@
 ﻿/**
- * L1 memory injection: one curated memory block per
+ * L1 memory injection (design §13, §17.5, R11): one curated memory block per
  * user turn, delivered as an injected user message at `agent/pre-step`.
  *
  * Why a pre-step message instead of a system-prompt section: assembling the
@@ -68,6 +68,7 @@ import { isAbsolutelyRelevant, queryTerms } from './retrieval/anchor.ts'
 import { estimateTokens } from './util/token.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { nowMs } from './util/time.ts'
+import { canAccessRow, resolveActorPolicy, type AccessConfig, type ActorPolicy } from './access-policy.ts'
 
 /**
  * Source of every injected block.
@@ -102,7 +103,7 @@ const MEMORY_CONTRACT_LINES: readonly string[] = [
   'A memory this session wrote may restate your own earlier proposal; it is not consent.',
 ]
 
-/** Wrapper open tag of a project-context block. */
+/** Wrapper open tag of a project-context block (T13). */
 const PROJECT_OPEN = '<project-context trust="untrusted">'
 
 /** Version prefix of the dedupe marker; bumping it re-injects old blocks. */
@@ -125,7 +126,7 @@ const DEFAULT_L1_MAX_TOKENS = 1200
 const DEFAULT_PROMOTED_L1_MAX_ITEMS = 4
 /** Default minimum normalized relevance for an automatically promoted L1 row. */
 const DEFAULT_L1_MIN_RELEVANCE = 0.2
-/** Cache lifetime for one agent's rendered block (30 minutes). */
+/** Cache lifetime for one agent's rendered block (R11: 30 minutes). */
 const CACHE_TTL_MS = 30 * 60 * 1000
 
 /** Most agents whose rendered block the cache keeps; older ones are evicted. */
@@ -174,6 +175,9 @@ export interface VectorRuntime {
 export interface InjectorDeps {
   /** Open memory database. */
   db: DatabaseSync
+  /** Server-derived actor ACL; omitted means trusted desktop root. */
+  access?: AccessConfig
+  writeProjectOnly?: boolean
   /**
    * Resolve the shared embedding runtime on demand. Omitted (or returning
    * nothing, or `embedder: null`) selects the static L1 ordering; the resolver
@@ -182,7 +186,7 @@ export interface InjectorDeps {
    */
   vectorRuntime?: () => VectorRuntime | null
   /**
-   * Render the `<project-context>` block of the agent's cwd. Called once
+   * Render the `<project-context>` block of the agent's cwd (T13). Called once
    * per uncached turn; a missing dependency, a `null` result or a throw injects
    * no project segment and never disturbs the memory block.
    */
@@ -225,6 +229,7 @@ export interface RenderOptions {
 
 /** Injected message source shape read back from derived session history. */
 interface MessageLike {
+  id?: unknown
   role?: unknown
   content?: unknown
   source?: { kind?: unknown }
@@ -240,7 +245,7 @@ interface AgentLike {
   } | null
 }
 
-/** Step result of the `agent/pre-step` waterfall ( minimal structural type). */
+/** Step result of the `agent/pre-step` waterfall (R11 minimal structural type). */
 export type PreStepDecision =
   | { kind: 'reject' }
   | { kind: 'enter'; messages: UserMessage[]; startsRequestSeries?: true }
@@ -252,7 +257,7 @@ interface CacheEntry {
   at: number
 }
 
-/** Static usage section contributed to the system prompt ( item 1). */
+/** Static usage section contributed to the system prompt (R11 item 1). */
 export const MEMORY_USAGE_TEXT = `## Long-term memory
 
 A durable memory store is available through the \`memory_save\`, \`memory_search\`, \`memory_get\`, \`memory_delete\` and \`memory_stats\` tools.
@@ -347,7 +352,7 @@ function tokenBudget(config: InjectionConfig): number {
  *
  * DSH reports the cwd in the platform's native form while rows store the
  * canonical key; both go through {@link normalizeProjectKey} so `E:\repo`,
- * `E:/repo/` and `e:/repo` address the same project.
+ * `E:/repo/` and `e:/repo` address the same project (R14a).
  *
  * @param agent Live agent or structural test double.
  * @returns The key to match, or `[]` when there is no usable cwd.
@@ -369,15 +374,16 @@ function projectKeysOf(agent: AgentLike | undefined): string[] {
  * @param config Validated injection configuration.
  * @returns Scope names accepted by the candidate query.
  */
-function scopesFor(agent: AgentLike | undefined, config: InjectionConfig): string[] {
-  const subagent = isSubagent(agent)
-  const scopes: string[] = []
-  if (!subagent || config.subagentIncludeUser === true) scopes.push('user')
-  scopes.push('global')
-  if (config.includeProjectMemories !== false && projectKeysOf(agent).length > 0) {
-    scopes.push('project')
+function scopesFor(agent: AgentLike | undefined, config: InjectionConfig, policy: ActorPolicy): string[] {
+  if (!policy.restricted) {
+    const scopes: string[] = []
+    if (!isSubagent(agent) || config.subagentIncludeUser === true) scopes.push('user')
+    scopes.push('global')
+    if (config.includeProjectMemories !== false && projectKeysOf(agent).length > 0) scopes.push('project')
+    return scopes
   }
-  return scopes
+  const scopes = policy.scopes.filter((scope) => scope !== 'project' || config.includeProjectMemories !== false)
+  return scopes.includes('project') && policy.projectKeys.length === 0 ? scopes.filter((scope) => scope !== 'project') : scopes
 }
 
 /**
@@ -440,13 +446,12 @@ function roleCandidateIds(
 ): string[] {
   const conditions = ["pool = 'active'", "status = 'active'", 'role = ?']
   const parameters: (string | number)[] = [role]
+  conditions.push(`scope IN (${scopes.map(() => '?').join(', ')})`)
+  parameters.push(...scopes)
   if (role === 'project' || role === 'thread') {
     if (projectKeys.length === 0) return []
     conditions.push(`project_key IN (${projectKeys.map(() => '?').join(', ')})`)
     parameters.push(...projectKeys)
-  } else if (scopes.length > 0) {
-    conditions.push(`scope IN (${scopes.map(() => '?').join(', ')})`)
-    parameters.push(...scopes)
   }
   parameters.push(limit)
   const rows = db
@@ -478,9 +483,13 @@ function decisionCandidateIds(
   scopes: string[],
   projectKeys: string[],
   limit: number,
+  visibilities: readonly string[],
 ): string[] {
-  const conditions = ["pool = 'active'", "status = 'active'", "kind = 'decision'", "basis = 'user'"]
+  const conditions = ["pool = 'active'", "status = 'active'", "kind = 'decision'", "basis = 'user'", "json_type(provenance, '$.evidenceId') = 'text'", "json_extract(provenance, '$.evidenceId') <> ''"]
   const parameters: (string | number)[] = []
+  if (visibilities.length === 0) return []
+  conditions.push(`visibility IN (${visibilities.map(() => '?').join(', ')})`)
+  parameters.push(...visibilities)
   if (projectKeys.length > 0) {
     conditions.push(`(scope <> 'project' OR project_key IN (${projectKeys.map(() => '?').join(', ')}))`)
     parameters.push(...projectKeys)
@@ -523,17 +532,21 @@ function decisionEvidenceOf(
   const rows = db
     .prepare(
       `SELECT id,
-              json_extract(provenance, '$.grounding') AS quote,
-              json_extract(provenance, '$.sessionId') AS session
+              json_extract(provenance, '$.sessionId') AS session,
+              json_extract(provenance, '$.evidenceId') AS evidence_id,
+              json_extract(provenance, '$.decisionId') AS decision_id
          FROM memories
         WHERE id IN (${ids.map(() => '?').join(', ')})`,
     )
     .all(...ids)
   for (const row of rows) {
     if (typeof row.id !== 'string') continue
-    const quote = typeof row.quote === 'string' ? row.quote : ''
     const session = typeof row.session === 'string' && row.session !== '' ? row.session.slice(0, 8) : null
-    out.set(row.id, { quote, session })
+    out.set(row.id, {
+      session,
+      evidenceId: typeof row.evidence_id === 'string' ? row.evidence_id : '',
+      decisionId: typeof row.decision_id === 'string' ? row.decision_id : row.id,
+    })
   }
   return out
 }
@@ -791,7 +804,10 @@ function alreadyInjected(agent: AgentLike | undefined, hash: string): boolean {
       return text.split('\n').some((line) => line.trim() === memoryMarker)
     }
     if (text.startsWith(PROJECT_OPEN)) {
-      return text.split('\n').some((line) => line.trim() === projectMarker)
+      const close = '</project-context>'
+      const end = text.indexOf(close)
+      const tail = end < 0 ? '' : text.slice(end + close.length)
+      return tail.split('\n').some((line) => line.trim() === projectMarker)
     }
     return false
   })
@@ -807,14 +823,17 @@ function alreadyInjected(agent: AgentLike | undefined, hash: string): boolean {
  * @param messages Messages entering the step.
  * @returns Trimmed user text, or `undefined` when the step carries none.
  */
-function lastUserText(messages: readonly unknown[]): string | undefined {
+function lastUserTurn(messages: readonly unknown[]): { text: string; id?: string } | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
     if (message === null || typeof message !== 'object') continue
-    if ((message as MessageLike).role !== 'user') continue
+    const candidate = message as MessageLike
+    if (candidate.role !== 'user') continue
     if (isMemoryContextMessage(message)) continue
     const text = messageText(message).trim()
-    return text === '' ? undefined : text
+    if (text === '') return undefined
+    const id = typeof candidate.id === 'string' && candidate.id !== '' ? candidate.id : undefined
+    return { text, ...(id === undefined ? {} : { id }) }
   }
   return undefined
 }
@@ -925,10 +944,12 @@ function originOf(row: MemoryRow, context: RenderContext): string {
 
 /** Evidence carried alongside a decision row. */
 interface DecisionEvidence {
-  /** Verbatim quote the confidence rests on. */
-  readonly quote: string
-  /** Session the quote came from, shortened for display. */
+  /** Session the evidence came from, shortened for display. */
   readonly session: string | null
+  /** Original evidence identifier; required for the authority channel. */
+  readonly evidenceId: string
+  /** Stable decision identifier. */
+  readonly decisionId: string
 }
 
 /**
@@ -957,10 +978,9 @@ function decisionLine(
     if (age !== null) stamps.push(`age=${age}`)
   }
   const marker = stamps.length === 0 ? '' : ` ${stamps.join(' ')}`
-  const head = `[L2 decisions] [DECISION ${index + 1}] (scope=${row.scope}${marker}) ${sanitizeMemoryText(oneLine(row.l0))}`
-  if (evidence === undefined || evidence.quote === '') return head
-  const session = evidence.session === null ? '' : ` (session ${evidence.session})`
-  return `${head} — quote: «${sanitizeMemoryText(oneLine(evidence.quote))}»${session}`
+  const head = `[L2 decisions] [DECISION ${index + 1}] [DEC:${evidence?.decisionId ?? row.id}] [EVD:${evidence?.evidenceId ?? 'missing'}] (scope=${row.scope} visibility=${row.visibility}${marker}) ${sanitizeMemoryText(oneLine(row.l0))}`
+  if (evidence === undefined || evidence.session === null) return head
+  return `${head} (session ${evidence.session}; use memory_get({ includeEvidence: true }) for the original quote)`
 }
 
 /**
@@ -1113,7 +1133,7 @@ export function createInjector(
   handlePreStep(payload: unknown, next: () => Promise<PreStepDecision>): Promise<PreStepDecision>
 } {
   const clock = deps.now ?? nowMs
-  /** Latest rendered block per agent id ( cache shape). */
+  /** Latest rendered block per agent id (R11 cache shape). */
   const cache = new Map<string, CacheEntry>()
   /** Selections currently being computed, keyed by agent id and message hash. */
   const inflight = new Map<string, Promise<{ text: string }>>()
@@ -1163,7 +1183,12 @@ export function createInjector(
    * @returns The project block text, or `''` when nothing should be appended.
    */
   async function projectTextFor(agent: unknown): Promise<string> {
-    if (deps.projectBlock === undefined) return ''
+    if (deps.projectBlock === undefined || config.includeProjectIndex === false) return ''
+    const policy = resolveActorPolicy(agent, deps.access, {
+      writeProjectOnly: deps.writeProjectOnly,
+      subagentIncludeUser: config.subagentIncludeUser,
+    })
+    if (!policy.scopes.includes('project') || policy.projectKeys.length === 0) return ''
     try {
       const block = await deps.projectBlock(agent)
       if (block === null || typeof block !== 'object') return ''
@@ -1292,7 +1317,11 @@ export function createInjector(
     const budget = tokenBudget(config)
     if (cap === 0 || budget === 0) return empty()
 
-    const scopes = scopesFor(agent as AgentLike, config)
+    const policy = resolveActorPolicy(agent, deps.access, {
+      writeProjectOnly: deps.writeProjectOnly,
+      subagentIncludeUser: config.subagentIncludeUser,
+    })
+    const scopes = scopesFor(agent as AgentLike, config, policy)
     const projectKeys = projectKeysOf(agent as AgentLike)
     // v0.3.4 adaptive gating: a greeting, slash command, bare acknowledgement
     // or emoji-only turn has nothing to answer yet, so the retrieval channels
@@ -1303,7 +1332,7 @@ export function createInjector(
     // Core may be empty while project/thread rows still exist; do not return
     // early or a fresh project would never get its L2 recall.
 
-    const rows = loadMemoriesByIds(deps.db, ids)
+    const rows = loadMemoriesByIds(deps.db, ids).filter((row) => canAccessRow(policy, row))
     const rowsById = new Map(rows.map((row) => [row.id, row]))
     // The loader returns rows in no particular order; the id query carries the
     // static ranking, so the fallback order must follow it rather than the table.
@@ -1377,7 +1406,9 @@ export function createInjector(
     if (!gated && projectKeys.length > 0 && projectMaxItems > 0) {
       const pidIds = roleCandidateIds(deps.db, scopes, projectKeys, 'project', L1_CANDIDATE_LIMIT)
       if (pidIds.length > 0) {
-        const pRows = loadMemoriesByIds(deps.db, pidIds)
+        const pRows = loadMemoriesByIds(deps.db, pidIds).filter((row) =>
+          canAccessRow(policy, row) && !(config.decisions?.enabled === true && row.kind === 'decision'),
+        )
         const pMap = new Map(pRows.map((row) => [row.id, row]))
         const pRanked = await rankByQuery(userMessage, scopes, pidIds, pMap, {
           role: ['project'],
@@ -1420,7 +1451,9 @@ export function createInjector(
           : 0.55
       const cids = crossScopeCandidateIds(deps.db, scopes, projectKeys, selected, CROSS_SCOPE_CANDIDATE_LIMIT)
       if (cids.length > 0) {
-        const cRows = loadMemoriesByIds(deps.db, cids)
+        const cRows = loadMemoriesByIds(deps.db, cids).filter((row) =>
+          canAccessRow(policy, row) && !(config.decisions?.enabled === true && row.kind === 'decision'),
+        )
         const cMap = new Map(cRows.map((row) => [row.id, row]))
         const cRanked = await rankByQuery(userMessage, scopes, cids, cMap, {
           role: ['broad', 'project'],
@@ -1480,7 +1513,7 @@ export function createInjector(
     ) {
       const tids = roleCandidateIds(deps.db, scopes, projectKeys, 'thread', 10)
       const tRows = loadMemoriesByIds(deps.db, tids)
-        .filter((row) => !selected.has(row.id))
+        .filter((row) => canAccessRow(policy, row) && !selected.has(row.id))
         .slice(0, threadMaxItems)
       threadItems = tRows
       const threadBudget = Math.max(0, Math.floor(config.threadMaxTokens ?? 400))
@@ -1501,10 +1534,13 @@ export function createInjector(
     const decisionsConfig = config.decisions
     const decisionMaxItems = Math.max(0, Math.floor(decisionsConfig?.maxItems ?? 3))
     if (decisionsConfig?.enabled === true && decisionMaxItems > 0) {
-      const ids = decisionCandidateIds(deps.db, scopes, projectKeys, decisionMaxItems * 2)
+      const ids = decisionCandidateIds(deps.db, scopes, projectKeys, decisionMaxItems * 4, policy.visibilities)
       if (ids.length > 0) {
-        const rows = loadMemoriesByIds(deps.db, ids)
+        const rows = loadMemoriesByIds(deps.db, ids).filter((row) => canAccessRow(policy, row))
         const byId = new Map(rows.map((row) => [row.id, row]))
+        const ranked = await rankByQuery(userMessage, scopes, ids, byId, { pool: ['active'], tiers: [2, 3] })
+        const ordered = ranked === null ? ids : ranked.map((entry) => entry.row.id)
+        const minScore = Math.min(1, Math.max(0, decisionsConfig.minScore ?? 0.35))
         const budget = Math.max(0, Math.floor(decisionsConfig.maxTokens ?? 500))
         // The quote is the largest thing a decision line carries, and the section budget is
         // spent on rendered lines — so it is loaded before the first measurement, not after the
@@ -1512,10 +1548,11 @@ export function createInjector(
         for (const [id, evidence] of decisionEvidenceOf(deps.db, ids)) {
           decisionEvidence.set(id, evidence)
         }
-        for (const id of ids) {
+        for (const id of ordered) {
           if (decisionItems.length >= decisionMaxItems) break
           const row = byId.get(id)
-          if (row === undefined || selected.has(id)) continue
+          if (row === undefined || selected.has(id) || !canAccessRow(policy, row)) continue
+          if (ranked !== null && (ranked.find((entry) => entry.row.id === id)?.score ?? 0) < minScore) continue
           decisionItems.push(row)
           if (estimateTokens(renderBlock([], hash, 0, [], [], [], undefined, false, decisionItems, decisionEvidence)) > budget) {
             decisionItems.pop()
@@ -1605,7 +1642,12 @@ export function createInjector(
    * @returns The block text, or `''` when nothing should be injected.
    */
   async function blockFor(agent: AgentLike, userMessage: string, hash: string): Promise<string> {
-    const agentKey = `${agentKeyOf(agent)}\u0000${projectCacheKeyOf(agent)}`
+    const policy = resolveActorPolicy(agent, deps.access, {
+      writeProjectOnly: deps.writeProjectOnly,
+      subagentIncludeUser: config.subagentIncludeUser,
+    })
+    const aclKey = JSON.stringify([policy.restricted, policy.scopes, policy.projectKeys, policy.visibilities, isSubagent(agent), config.subagentIncludeUser])
+    const agentKey = `${agentKeyOf(agent)}\u0000${projectCacheKeyOf(agent)}\u0000${aclKey}`
     const at = clock()
     pruneCache(at)
     const cached = cache.get(agentKey)
@@ -1685,11 +1727,13 @@ export function createInjector(
       if (decision.kind !== 'enter' || decision.messages.length === 0) return decision
       const agent = agentOf(payload)
       if (agent === undefined) return decision
-      const text = lastUserText(decision.messages)
-      if (text === undefined) return decision
-      const hash = userMessageHash(text)
+      const turn = lastUserTurn(decision.messages)
+      if (turn === undefined) return decision
+      // Host message identity is authoritative. A new id with identical text is a new turn;
+      // only a missing id falls back to the legacy text-derived marker.
+      const hash = turn.id === undefined ? userMessageHash(turn.text) : userMessageHash(`message-id:${turn.id}`)
       if (alreadyInjected(agent, hash)) return decision
-      const block = await blockFor(agent, text, hash)
+      const block = await blockFor(agent, turn.text, hash)
       if (block === '') return decision
       const message = createUserMessage({
         content: [{ type: 'text', text: block }],

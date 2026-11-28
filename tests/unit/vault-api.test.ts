@@ -1,5 +1,5 @@
 ﻿/**
- * Vault API tests: schema v6, the entry store, placeholder resolution,
+ * Vault API tests (T15): schema v6, the entry store, placeholder resolution,
  * automatic capture, HTTP-only `vault_use`, reveal approval, export/import and
  * the eight vault tools.
  *
@@ -39,7 +39,7 @@ import {
   createAutoCapture,
   exportVault,
   fingerprintOf,
-  httpVaultUse,
+  httpVaultUse as httpVaultUseImpl,
   importVault,
   newVaultId,
   removeVaultEntry,
@@ -47,7 +47,9 @@ import {
   revealVaultEntry,
   type VaultApproval,
   type VaultAuditSink,
+  type VaultDnsLookup,
   type VaultRuntime,
+  type VaultUseOptions,
 } from '../../src/vault/use.ts'
 
 const FAST_SCRYPT = { N: 16384, r: 8, p: 1 }
@@ -85,7 +87,7 @@ function tableColumns(db: DatabaseSync, table: string): string[] {
   )
 }
 
-/** AAD of one vault entry, as specified by the handoff. */
+/** AAD of one vault entry, as specified by the T14 handoff. */
 function aadOf(id: string): Buffer {
   return Buffer.from(`${AAD_PREFIX}${id}:v1`, 'utf8')
 }
@@ -161,7 +163,7 @@ function auditRows(db: DatabaseSync, action: string): Array<{ actor: string; act
 test('schema v6 adds vault entry metadata columns and keeps v5 rows', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 17)
+    assert.equal(SCHEMA_VERSION, 18)
     migrate(db, 5)
     assert.equal(schemaVersionOf(db), '5')
     assert.deepEqual(
@@ -463,6 +465,39 @@ test('createAutoCapture stores a new secret and reuses the id on capture again',
   }
 })
 
+test('createAutoCapture serializes concurrent captures and rechecks inside the write transaction', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  try {
+    // Optional v19 hardening: production does not require this index, but capture
+    // must remain correct when it is present.
+    db.exec(`
+      CREATE UNIQUE INDEX idx_vault_entries_auto_fingerprint_test
+      ON vault_entries(fingerprint)
+      WHERE auto = 1 AND fingerprint IS NOT NULL
+    `)
+    const capture = createAutoCapture({ db, runtime, now: () => 1000 })
+    const placeholders = await Promise.all(
+      Array.from({ length: 12 }, () =>
+        capture.capture({ value: TEST_SECRET, pattern: 'openai-key' }),
+      ),
+    )
+
+    assert.equal(new Set(placeholders).size, 1, 'every caller receives the same entry')
+    assert.equal(countVaultEntries(db), 1, 'the transaction recheck prevents duplicate inserts')
+    const id = placeholders[0].slice('{{vault:'.length, -2)
+    assert.equal(getVaultEntry(db, id)!.uses, 11, 'each deduplicated capture counts as a use')
+    const rows = auditRows(db, 'vault_auto_capture')
+    assert.equal(rows.length, 12)
+    assert.equal(
+      rows.filter((row) => (JSON.parse(row.detail ?? '{}') as { deduplicated?: boolean }).deduplicated).length,
+      11,
+    )
+  } finally {
+    db.close()
+  }
+})
+
 test('createAutoCapture does not store anything while the vault is locked', async () => {
   const db = makeDb()
   const runtime = makeRuntime()
@@ -612,6 +647,43 @@ function fakeFetch(
   return { fetchImpl, calls }
 }
 
+const publicLookup: VaultDnsLookup = async () => [{ address: '93.184.216.34', family: 4 }]
+
+/** A resolver whose answer can be released after its caller has stopped waiting. */
+function deferredDnsLookup(): {
+  lookup: VaultDnsLookup
+  started: Promise<void>
+  resolve(address: string): void
+} {
+  let notifyStarted!: () => void
+  let resolveAnswers!: (answers: Array<{ address: string; family: 4 | 6 }>) => void
+  const started = new Promise<void>((resolve) => {
+    notifyStarted = resolve
+  })
+  const answers = new Promise<Array<{ address: string; family: 4 | 6 }>>((resolve) => {
+    resolveAnswers = resolve
+  })
+  return {
+    started,
+    async lookup() {
+      notifyStarted()
+      return await answers
+    },
+    resolve(address) {
+      resolveAnswers([{ address, family: address.includes(':') ? 6 : 4 }])
+    },
+  }
+}
+
+/** Keep direct API tests offline while exercising the production DNS policy. */
+function httpVaultUse(
+  deps: Parameters<typeof httpVaultUseImpl>[0],
+  input: Parameters<typeof httpVaultUseImpl>[1],
+): ReturnType<typeof httpVaultUseImpl> {
+  const options: VaultUseOptions = { lookup: publicLookup, ...deps.options }
+  return httpVaultUseImpl({ ...deps, options }, input)
+}
+
 test('newVaultId returns a URL-safe random id', () => {
   const first = newVaultId()
   const second = newVaultId()
@@ -680,6 +752,413 @@ test('httpVaultUse enforces the per-entry host allowlist and the method whitelis
   }
 })
 
+test('httpVaultUse rejects every non-global destination before opening the secret', async () => {
+  const db = makeDb()
+  const base = makeRuntime()
+  let opened = 0
+  const runtime: VaultRuntime = {
+    ...base,
+    openEntry(blob, aad) {
+      opened += 1
+      return base.openEntry(blob, aad)
+    },
+  }
+  const { sink } = makeAuditSink()
+  const { fetchImpl, calls } = fakeFetch(() => new Response('ok'))
+  try {
+    const privateUrls = [
+      'http://10.1.2.3/',
+      'http://172.16.0.1/',
+      'http://10.20.30.40/',
+      'http://[fd00::1]/',
+    ]
+    const nonGlobalUrls = [
+      'http://0.0.0.0/',
+      'http://127.0.0.1/',
+      'http://169.254.1.1/',
+      'http://100.64.0.1/',
+      'http://100.127.255.254/',
+      'http://192.0.0.1/',
+      'http://192.0.2.1/',
+      'http://198.18.0.1/',
+      'http://198.19.255.254/',
+      'http://203.0.113.1/',
+      'http://224.0.0.1/',
+      'http://240.0.0.1/',
+      'http://255.255.255.255/',
+      'http://[::]/',
+      'http://[::1]/',
+      'http://[::808:808]/',
+      'http://[fe80::1]/',
+      'http://[100::1]/',
+      'http://[2001::1]/',
+      'http://[2001:2::1]/',
+      'http://[2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff]/',
+      'http://[2001:db8::1]/',
+      'http://[2002::1]/',
+      'http://[3fff::1]/',
+      'http://[3fff:fff::1]/',
+      'http://[ff02::1]/',
+      'http://[::ffff:127.0.0.1]/',
+      'http://[64:ff9b::7f00:1]/',
+      'http://[64:ff9b::a9fe:a9fe]/',
+      'http://[64:ff9b::808:808]/',
+      'http://[64:ff9b:1::7f00:1]/',
+    ]
+    for (const [index, url] of [...privateUrls, ...nonGlobalUrls].entries()) {
+      const id = `blocked-default-${index}`
+      addSealedEntry(db, runtime, id, TEST_SECRET, { allowlist: [new URL(url).host] })
+      await assert.rejects(
+        () => httpVaultUse({ db, runtime, fetchImpl, audit: sink }, { id, url }),
+        (error: unknown) => error instanceof VaultUseError && error.code === 'address-not-allowed',
+        url,
+      )
+    }
+    for (const [index, url] of nonGlobalUrls.entries()) {
+      const id = `blocked-private-option-${index}`
+      addSealedEntry(db, runtime, id, TEST_SECRET, { allowlist: [new URL(url).host] })
+      await assert.rejects(
+        () =>
+          httpVaultUse(
+            { db, runtime, fetchImpl, audit: sink, options: { allowPrivateNetworks: true } },
+            { id, url },
+          ),
+        (error: unknown) => error instanceof VaultUseError && error.code === 'address-not-allowed',
+        `${url} (allowPrivateNetworks=true)`,
+      )
+    }
+
+    const privateLookup: VaultDnsLookup = async () => [{ address: '10.0.0.8', family: 4 }]
+    addSealedEntry(db, runtime, 'dns-private', TEST_SECRET, { allowlist: ['internal.example'] })
+    await assert.rejects(
+      () =>
+        httpVaultUse(
+          { db, runtime, fetchImpl, audit: sink, options: { lookup: privateLookup } },
+          { id: 'dns-private', url: 'https://internal.example/' },
+        ),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'address-not-allowed',
+    )
+    assert.equal(calls.length, 0, 'a blocked destination is never contacted')
+    assert.equal(opened, 0, 'network policy runs before decryption')
+  } finally {
+    db.close()
+  }
+})
+
+test('httpVaultUse rejects non-global DNS answers even with private networks enabled', async () => {
+  const db = makeDb()
+  const base = makeRuntime()
+  let opened = 0
+  const runtime: VaultRuntime = {
+    ...base,
+    openEntry(blob, aad) {
+      opened += 1
+      return base.openEntry(blob, aad)
+    },
+  }
+  const { sink } = makeAuditSink()
+  const { fetchImpl, calls } = fakeFetch(() => new Response('ok'))
+  try {
+    addSealedEntry(db, runtime, 'dns-blocked', TEST_SECRET, { allowlist: ['target.example'] })
+    const addresses = [
+      '100.64.0.1',
+      '192.0.0.1',
+      '198.18.0.1',
+      '224.0.0.1',
+      '240.0.0.1',
+      '64:ff9b::7f00:1',
+      '64:ff9b::a9fe:a9fe',
+      '64:ff9b::808:808',
+      '64:ff9b:1::7f00:1',
+      '2001::1',
+      '2001:2::1',
+      '2001:db8::1',
+      '2002::1',
+      '3fff::1',
+      'ff02::1',
+    ]
+    for (const address of addresses) {
+      const lookup: VaultDnsLookup = async () => [
+        { address, family: address.includes(':') ? 6 : 4 },
+      ]
+      await assert.rejects(
+        () =>
+          httpVaultUse(
+            {
+              db,
+              runtime,
+              fetchImpl,
+              audit: sink,
+              options: { lookup, allowPrivateNetworks: true },
+            },
+            { id: 'dns-blocked', url: 'https://target.example/' },
+          ),
+        (error: unknown) => error instanceof VaultUseError && error.code === 'address-not-allowed',
+        address,
+      )
+    }
+    assert.equal(calls.length, 0)
+    assert.equal(opened, 0, 'every DNS answer is checked before decryption')
+  } finally {
+    db.close()
+  }
+})
+
+test('httpVaultUse permits global unicast IPv4 and IPv6 literals', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const { sink } = makeAuditSink()
+  const { fetchImpl, calls } = fakeFetch(() => new Response('ok'))
+  try {
+    for (const [index, url] of [
+      'http://8.8.8.8/',
+      'http://93.184.216.34/',
+      'http://[2001:4860:4860::8888]/',
+      'http://[2606:4700:4700::1111]/',
+    ].entries()) {
+      const id = `public-${index}`
+      addSealedEntry(db, runtime, id, TEST_SECRET, { allowlist: [new URL(url).host] })
+      const result = await httpVaultUse(
+        { db, runtime, fetchImpl, audit: sink },
+        { id, url },
+      )
+      assert.equal(result.status, 200, url)
+    }
+    assert.equal(calls.length, 4)
+  } finally {
+    db.close()
+  }
+})
+
+test('httpVaultUse supports explicit private-network and CIDR exceptions', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const { sink } = makeAuditSink()
+  const { fetchImpl, calls } = fakeFetch(() => new Response('ok'))
+  try {
+    for (const [index, url] of ['http://10.0.0.1/', 'http://[fd00::1]/'].entries()) {
+      const id = `private-${index}`
+      addSealedEntry(db, runtime, id, TEST_SECRET, { allowlist: [new URL(url).host] })
+      const result = await httpVaultUse(
+        { db, runtime, fetchImpl, audit: sink, options: { allowPrivateNetworks: true } },
+        { id, url },
+      )
+      assert.equal(result.status, 200)
+    }
+
+    const loopback = 'http://127.0.0.1/'
+    addSealedEntry(db, runtime, 'loopback', TEST_SECRET, { allowlist: ['127.0.0.1'] })
+    await assert.rejects(
+      () =>
+        httpVaultUse(
+          { db, runtime, fetchImpl, audit: sink, options: { allowPrivateNetworks: true } },
+          { id: 'loopback', url: loopback },
+        ),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'address-not-allowed',
+      'allowPrivateNetworks does not silently include loopback',
+    )
+    const allowed = await httpVaultUse(
+      {
+        db,
+        runtime,
+        fetchImpl,
+        audit: sink,
+        options: { allowedCidrs: ['127.0.0.0/8'] },
+      },
+      { id: 'loopback', url: loopback },
+    )
+    assert.equal(allowed.status, 200)
+
+    const exceptions = [
+      ['http://100.64.0.1/', '100.64.0.0/10'],
+      ['http://192.0.0.1/', '192.0.0.0/24'],
+      ['http://[64:ff9b::7f00:1]/', '64:ff9b::/96'],
+      ['http://[64:ff9b::7f00:1]/', '127.0.0.0/8'],
+      ['http://[64:ff9b:1::7f00:1]/', '64:ff9b:1::/48'],
+      ['http://[2001:2::1]/', '2001::/23'],
+      ['http://[3fff::1]/', '3fff::/20'],
+      ['http://[ff02::1]/', 'ff00::/8'],
+    ] as const
+    for (const [index, [url, cidr]] of exceptions.entries()) {
+      const id = `cidr-${index}`
+      addSealedEntry(db, runtime, id, TEST_SECRET, { allowlist: [new URL(url).host] })
+      const result = await httpVaultUse(
+        {
+          db,
+          runtime,
+          fetchImpl,
+          audit: sink,
+          options: { allowPrivateNetworks: true, allowedCidrs: [cidr] },
+        },
+        { id, url },
+      )
+      assert.equal(result.status, 200, `${url} requires the explicit ${cidr} exception`)
+    }
+    assert.equal(calls.length, 3 + exceptions.length)
+  } finally {
+    db.close()
+  }
+})
+
+test('httpVaultUse fails closed on mixed DNS answers and invalid network options', async () => {
+  const db = makeDb()
+  const runtime = makeRuntime()
+  const { sink } = makeAuditSink()
+  const { fetchImpl, calls } = fakeFetch(() => new Response('ok'))
+  try {
+    addSealedEntry(db, runtime, 'mixed', TEST_SECRET, { allowlist: ['mixed.example'] })
+    const mixedLookup: VaultDnsLookup = async () => [
+      { address: '93.184.216.34', family: 4 },
+      { address: '10.20.30.41', family: 4 },
+    ]
+    await assert.rejects(
+      () =>
+        httpVaultUse(
+          { db, runtime, fetchImpl, audit: sink, options: { lookup: mixedLookup } },
+          { id: 'mixed', url: 'https://mixed.example/' },
+        ),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'address-not-allowed',
+    )
+    await assert.rejects(
+      () =>
+        httpVaultUse(
+          {
+            db,
+            runtime,
+            fetchImpl,
+            audit: sink,
+            options: { allowedCidrs: ['not-a-cidr'] },
+          },
+          { id: 'mixed', url: 'https://mixed.example/' },
+        ),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'invalid-network-options',
+    )
+    const failedLookup: VaultDnsLookup = async () => {
+      throw new Error('DNS unavailable')
+    }
+    await assert.rejects(
+      () =>
+        httpVaultUse(
+          { db, runtime, fetchImpl, audit: sink, options: { lookup: failedLookup } },
+          { id: 'mixed', url: 'https://mixed.example/' },
+        ),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'dns-failed',
+    )
+    assert.equal(calls.length, 0)
+  } finally {
+    db.close()
+  }
+})
+
+test('httpVaultUse enforces the DNS deadline when the resolver ignores abort', { timeout: 1000 }, async () => {
+  const db = makeDb()
+  const base = makeRuntime()
+  let opened = 0
+  const runtime: VaultRuntime = {
+    ...base,
+    openEntry(blob, aad) {
+      opened += 1
+      return base.openEntry(blob, aad)
+    },
+  }
+  const audit = makeAuditSink()
+  const { fetchImpl, calls } = fakeFetch(() => new Response('ok'))
+  const pending = deferredDnsLookup()
+  try {
+    addSealedEntry(db, runtime, 'dns-timeout', TEST_SECRET, { allowlist: ['slow.example'] })
+    const request = httpVaultUse(
+      {
+        db,
+        runtime,
+        fetchImpl,
+        audit: audit.sink,
+        timeoutMs: 20,
+        options: { lookup: pending.lookup },
+      },
+      { id: 'dns-timeout', url: 'https://slow.example/' },
+    )
+    await pending.started
+    await assert.rejects(
+      () => request,
+      (error: unknown) => error instanceof VaultUseError && error.code === 'timeout',
+    )
+    pending.resolve('93.184.216.34')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(opened, 0, 'a late DNS answer never opens the secret')
+    assert.equal(calls.length, 0, 'a late DNS answer never reaches fetch')
+    const rows = audit.rows.filter((entry) => entry.action === 'vault_use')
+    assert.equal(rows.length, 1, 'the late answer adds no second outcome')
+    assert.equal((rows[0].detail as { error?: string }).error, 'timeout')
+  } finally {
+    db.close()
+  }
+})
+
+test('httpVaultUse cancels DNS immediately and ignores a late answer', { timeout: 1000 }, async () => {
+  const db = makeDb()
+  const base = makeRuntime()
+  let opened = 0
+  const runtime: VaultRuntime = {
+    ...base,
+    openEntry(blob, aad) {
+      opened += 1
+      return base.openEntry(blob, aad)
+    },
+  }
+  const audit = makeAuditSink()
+  const { fetchImpl, calls } = fakeFetch(() => new Response('ok'))
+  const pending = deferredDnsLookup()
+  let lookupCalls = 0
+  const lookup: VaultDnsLookup = (hostname, options) => {
+    lookupCalls += 1
+    return pending.lookup(hostname, options)
+  }
+  try {
+    addSealedEntry(db, runtime, 'dns-cancel', TEST_SECRET, { allowlist: ['slow.example'] })
+    const deps = {
+      db,
+      runtime,
+      fetchImpl,
+      audit: audit.sink,
+      timeoutMs: 10_000,
+      options: { lookup },
+    }
+    const alreadyAborted = new AbortController()
+    alreadyAborted.abort()
+    await assert.rejects(
+      () =>
+        httpVaultUse(deps, {
+          id: 'dns-cancel',
+          url: 'https://slow.example/',
+          signal: alreadyAborted.signal,
+        }),
+      (error: unknown) => error instanceof VaultUseError && error.code === 'cancelled',
+    )
+    assert.equal(lookupCalls, 0, 'an already-aborted call never starts DNS')
+
+    const controller = new AbortController()
+    const request = httpVaultUse(
+      deps,
+      { id: 'dns-cancel', url: 'https://slow.example/', signal: controller.signal },
+    )
+    await pending.started
+    controller.abort()
+    await assert.rejects(
+      () => request,
+      (error: unknown) => error instanceof VaultUseError && error.code === 'cancelled',
+    )
+    pending.resolve('93.184.216.34')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(opened, 0, 'cancellation prevents decryption')
+    assert.equal(calls.length, 0, 'cancellation prevents fetch')
+    const rows = audit.rows.filter((entry) => entry.action === 'vault_use')
+    assert.equal(rows.length, 2)
+    assert.ok(rows.every((entry) => (entry.detail as { error?: string }).error === 'cancelled'))
+  } finally {
+    db.close()
+  }
+})
+
 test('httpVaultUse injects the secret into the URL and headers of a manual-redirect request', async () => {
   const db = makeDb()
   const runtime = makeRuntime()
@@ -728,6 +1207,7 @@ test('httpVaultUse injects the secret into the URL and headers of a manual-redir
       method: 'POST',
       status: 201,
       ok: true,
+      dnsRebindingResidual: true,
     })
     assert.doesNotMatch(JSON.stringify(audits[0]), new RegExp(TEST_SECRET.slice(0, 12)))
   } finally {
@@ -1159,6 +1639,10 @@ function decodeExportBlob(blob: string): Record<string, unknown> {
   return JSON.parse(Buffer.from(blob, 'base64').toString('utf8')) as Record<string, unknown>
 }
 
+function encodeExportBlob(envelope: Record<string, unknown>): string {
+  return Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64')
+}
+
 test('exportVault encrypts plaintext entries under a fresh passphrase key', async () => {
   const db = makeDb()
   const runtime = makeRuntime()
@@ -1328,6 +1812,75 @@ test('importVault separates a wrong passphrase from a corrupt export blob', asyn
   }
 })
 
+test('importVault rejects oversized blobs, plaintext, entry counts and scrypt costs before writing', async () => {
+  const source = makeDb()
+  const sourceRuntime = makeRuntime()
+  const target = makeDb()
+  const targetRuntime = makeRuntime()
+  try {
+    addSealedEntry(source, sourceRuntime, 'entry-1', TEST_SECRET)
+    addSealedEntry(source, sourceRuntime, 'entry-2', 'another-secret-value')
+    const exported = await exportVault({
+      db: source,
+      runtime: sourceRuntime,
+      passphrase: 'pass',
+      scrypt: FAST_SCRYPT,
+    })
+    const deps = {
+      db: target,
+      runtime: targetRuntime,
+      passphrase: 'pass',
+      blob: exported.blob,
+    }
+    const limitExceeded = (error: unknown): boolean =>
+      error instanceof VaultExportError && error.code === 'import-limit-exceeded'
+
+    await assert.rejects(
+      () => importVault({ ...deps, limits: { maxBlobBytes: exported.blob.length - 1 } }),
+      limitExceeded,
+    )
+    await assert.rejects(
+      () => importVault({ ...deps, limits: { maxPlaintextBytes: 1 } }),
+      limitExceeded,
+    )
+    await assert.rejects(
+      () => importVault({ ...deps, limits: { maxEntries: 1 } }),
+      limitExceeded,
+    )
+
+    const envelope = decodeExportBlob(exported.blob)
+    for (const field of ['N', 'r', 'p'] as const) {
+      const expensive = { ...envelope, [field]: Number(envelope[field]) + 1 }
+      const scryptLimit =
+        field === 'N'
+          ? { maxScryptN: Number(envelope.N) }
+          : field === 'r'
+            ? { maxScryptR: Number(envelope.r) }
+            : { maxScryptP: Number(envelope.p) }
+      await assert.rejects(
+        () =>
+          importVault({
+            ...deps,
+            blob: encodeExportBlob(expensive),
+            limits: scryptLimit,
+          }),
+        limitExceeded,
+        `${field} is capped before scrypt runs`,
+      )
+    }
+    await assert.rejects(
+      () => importVault({ ...deps, limits: { maxEntries: -1 } }),
+      (error: unknown) =>
+        error instanceof VaultExportError && error.code === 'invalid-import-limits',
+    )
+    assert.equal(countVaultEntries(target), 0)
+    assert.equal(auditRows(target, 'vault_import').length, 0)
+  } finally {
+    source.close()
+    target.close()
+  }
+})
+
 test('removeVaultEntry deletes as the user without an approval prompt', () => {
   const db = makeDb()
   const runtime = makeRuntime()
@@ -1481,14 +2034,14 @@ interface VaultToolHarness {
   warnings: string[]
   /** Mount (or unmount) the approval service after `apply`, like a host would. */
   setApproval(value: VaultApproval | undefined): void
-  dispose(): void
+  dispose(): Promise<void>
 }
 
 /** Minimal host around `apply` for the vault tools. */
 function makeToolHarness(options: { approval?: VaultApproval; logger?: boolean } = {}): VaultToolHarness {
   const tools = new Map<string, RegisteredVaultTool>()
   const warnings: string[] = []
-  const disposers: Array<() => void> = []
+  const disposers: Array<() => void | Promise<void>> = []
   let approval = options.approval
   const ctx = {
     effect(effect: () => () => void) {
@@ -1531,8 +2084,8 @@ function makeToolHarness(options: { approval?: VaultApproval; logger?: boolean }
     setApproval(value: VaultApproval | undefined) {
       approval = value
     },
-    dispose() {
-      while (disposers.length > 0) disposers.pop()!()
+    async dispose() {
+      while (disposers.length > 0) await disposers.pop()!()
     },
   }
 }
@@ -1586,10 +2139,10 @@ test('apply registers all eight vault tools and reports a disabled vault', async
       const result = await vaultTool(disabled, 'vault_list').execute({})
       assert.deepEqual(result, { ok: false, error: 'vault-disabled' })
     } finally {
-      disabled.dispose()
+      await disabled.dispose()
     }
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
@@ -1616,7 +2169,7 @@ test('every vault tool fails closed while the vault is locked', async () => {
       assert.equal(result.error, 'vault-locked', `${name} reports vault-locked`)
     }
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
@@ -1670,7 +2223,7 @@ test('vault_add stores the secret without returning it and vault_list stays meta
       db.close()
     }
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
@@ -1713,7 +2266,7 @@ test('a model cannot self-authorize a host through vault_add (R17b)', async () =
       { ok: false, error: 'host-not-allowed' },
     )
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
@@ -1741,7 +2294,7 @@ test('vault_add deduplicates by fingerprint and counts a reuse as a use', async 
       db.close()
     }
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
@@ -1767,7 +2320,7 @@ test('vault_add audits a redacted, control-free, bounded label', async () => {
       db.close()
     }
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
@@ -1827,7 +2380,7 @@ test('vault_rotate re-encrypts with a new nonce and vault_delete removes the ent
       db.close()
     }
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
@@ -1846,20 +2399,20 @@ test('vault_use injects the secret and returns a redacted summary through the to
     })) as { id: string }
     const db = openDb(dataDir)
     try {
-      setVaultAllowlist(db, added.id, ['api.example.com'])
+      setVaultAllowlist(db, added.id, ['93.184.216.34'])
     } finally {
       db.close()
     }
 
     const used = (await vaultTool(harness, 'vault_use').execute({
       id: added.id,
-      url: 'https://api.example.com/v1?key={{secret}}',
+      url: 'https://93.184.216.34/v1?key={{secret}}',
       method: 'get',
       headers: { 'x-api-key': '{{secret}}' },
     })) as Record<string, unknown>
     assert.equal(used.ok, true)
     assert.equal(used.status, 200)
-    assert.equal(used.host, 'api.example.com')
+    assert.equal(used.host, '93.184.216.34')
     assert.equal(used.truncated, false)
     assert.ok(!JSON.stringify(used).includes(TEST_SECRET), 'the tool summary never carries the secret')
 
@@ -1878,14 +2431,14 @@ test('vault_use injects the secret and returns a redacted summary through the to
     assert.deepEqual(
       (await vaultTool(harness, 'vault_use').execute({
         id: added.id,
-        url: 'https://api.example.com/',
+        url: 'https://93.184.216.34/',
         method: 'TRACE',
       })) as { ok: boolean; error: string },
       { ok: false, error: 'invalid-method' },
     )
     assert.equal(calls.length, 1, 'only the accepted request was sent')
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
@@ -1912,7 +2465,7 @@ test('vault_reveal goes through the approval service on every call', async () =>
     assert.equal(requests[0].toolName, 'vault_reveal')
     assert.equal(requests[0].callId, 'call-7')
 
-    // the tool execution signal is forwarded to the approval request.
+    // R17d: the tool execution signal is forwarded to the approval request.
     const controller = new AbortController()
     await vaultTool(harness, 'vault_reveal').execute(
       { id: 'entry-1' },
@@ -1946,7 +2499,7 @@ test('vault_reveal goes through the approval service on every call', async () =>
         { ok: false, error: 'approval-denied' },
       )
     } finally {
-      deniedHarness.dispose()
+      await deniedHarness.dispose()
     }
 
     const noAgentHarness = makeToolHarness({ approval: fakeApproval('allowed-once').approval })
@@ -1960,10 +2513,10 @@ test('vault_reveal goes through the approval service on every call', async () =>
         { ok: false, error: 'approval-unavailable' },
       )
     } finally {
-      noAgentHarness.dispose()
+      await noAgentHarness.dispose()
     }
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
@@ -1996,7 +2549,7 @@ test('vault_reveal resolves the approval service at call time', async () => {
       { ok: true, secret: TEST_SECRET },
     )
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
@@ -2041,7 +2594,7 @@ test('vault_export refuses without approval and never returns a blob (R17a)', as
       db.close()
     }
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
@@ -2064,7 +2617,7 @@ test('vault_delete refuses without approval and keeps the entry (R17a)', async (
       )) as { ok: boolean; error: string },
       { ok: false, error: 'approval-denied' },
     )
-    // an aborted call withdraws the prompt and reports cancelled.
+    // R17d: an aborted call withdraws the prompt and reports cancelled.
     const aborted = new AbortController()
     aborted.abort()
     assert.deepEqual(
@@ -2088,7 +2641,7 @@ test('vault_delete refuses without approval and keeps the entry (R17a)', async (
       db.close()
     }
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
@@ -2126,17 +2679,17 @@ test('vault_export and vault_import round-trip entries through the tools', async
       { ok: false, error: 'wrong-export-passphrase' },
     )
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 
-test('plugin unload locks the injected vault runtime (R17e)', () => {
+test('plugin unload locks the injected vault runtime (R17e)', async () => {
   const dataDir = makeDataDir()
   const runtime = makeRuntime()
   const harness = makeToolHarness()
   applyTools(harness, { dataDir, runtime })
   assert.equal(runtime.isUnlocked(), true)
-  harness.dispose()
+  await harness.dispose()
   assert.equal(runtime.isUnlocked(), false, 'unload zeroizes the vault key')
 })
 

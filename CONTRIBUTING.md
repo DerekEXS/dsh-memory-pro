@@ -36,6 +36,10 @@ Tests must be honest:
 - **Clean up.** Remove temporary directories and close every database handle.
 - **Assert behavior, not implementation.** A test that only restates a constant or a private call is
   not useful.
+- **Keep shipped claims testable.** Run `node --test tests/unit/docs-claims.test.ts tests/unit/skill.test.ts`
+  after changing README, configuration/security docs, CHANGELOG or the recall Skill. Documentation
+  must say that automatic injection renders only `l0`, `l1` is read through `memory_get`/detail views,
+  decisions are extraction-only, and `broad` can reach the cross-scope injection channel.
 
 ## Code style
 
@@ -72,7 +76,8 @@ refactor: split retrieval scoring
 - One logical change per commit; keep the subject imperative and under ~72 characters.
 - Do not commit `node_modules/`, `dist/`, `vault-key.json`, database files,
   exported backup files or any credential. Check `git status` before committing.
-- Update `CHANGELOG.md` for user-visible changes.
+- Update `CHANGELOG.md` for user-visible changes. Do not describe configured CI jobs as passing
+  without an actual remote run.
 - Documentation is English-first with a Chinese counterpart (`README.md` + `README.zh-CN.md`,
   `docs/en/**` + `docs/zh/**`).
 
@@ -91,17 +96,19 @@ A branch without a recorded review is not merged; a release without one is not c
 
 ## Release checklist
 
-- [ ] `npm ci && npm test` green (no skipped failures hidden behind a red suite).
-- [ ] `npm run typecheck` and `npm run build` clean.
+- [ ] `npm ci && npm test` green on Linux and Windows; native LanceDB job green.
+- [ ] `npm run typecheck`, `npm run build`, and `node client/build-pages.mjs --check` clean.
 - [ ] `npm pack --dry-run` lists only the published files: `dist/`, `client/`, `cordis.patch.yml`,
       `README*`, `docs/`, `CHANGELOG.md`, `CONTRIBUTING.md`, `LICENSE` (no `tests/`, no
-      `node_modules/`, no database or vault key files).
+      `.scratch/`, no `node_modules/`, no database or vault key files).
 - [ ] Version bumped in `package.json` and `CHANGELOG.md` updated with a dated entry.
 - [ ] README and both language documentation sets updated for any behavior/configuration change.
 - [ ] Code review passed over the release range.
-- [ ] Browser verification done in DSH Web: settings section, all four Memory tabs, vault unlock/lock,
-      dream run.
+- [ ] Browser verification done in DSH Web: settings section, all four Memory tabs, evidence viewer,
+      vault unlock/lock, dream run.
 - [ ] No secrets, user data, session content or machine paths in the repository.
+- [ ] Release is cut from a fresh sanitized copy; never push the raw development branch or its tags
+      into the public/sanitized release line.
 
 ## Reporting issues
 

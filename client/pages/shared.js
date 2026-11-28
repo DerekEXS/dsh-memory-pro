@@ -657,6 +657,50 @@ function Badge(props) {
   return h('span', { style }, props.children)
 }
 
+/** A non-empty string field, or `undefined` when the Host omitted it. */
+function identifierText(value) {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  return text === '' ? undefined : text
+}
+
+/**
+ * Read DEC/EVD identifiers from either the v0.8 top-level projection or the
+ * legacy/current provenance object. Keeping the fallback lets the browser show
+ * identifiers before every Remote projection has been upgraded.
+ */
+function evidenceIdsOf(item) {
+  const source = item !== null && typeof item === 'object' ? item : {}
+  const provenance =
+    source.provenance !== null && typeof source.provenance === 'object' && !Array.isArray(source.provenance)
+      ? source.provenance
+      : {}
+  return {
+    decisionId: identifierText(source.decisionId) ?? identifierText(provenance.decisionId),
+    evidenceId: identifierText(source.evidenceId) ?? identifierText(provenance.evidenceId),
+  }
+}
+
+/** Compact identifier for dense cards; the complete value remains in the tooltip. */
+function compactIdentifier(value) {
+  return value.length <= 24 ? value : `${value.slice(0, 15)}…${value.slice(-4)}`
+}
+
+/** DEC/EVD badges shared by search rows and the role board. */
+function EvidenceIds(props) {
+  const ids = evidenceIdsOf(props.item)
+  return h(
+    React.Fragment,
+    null,
+    ids.decisionId === undefined
+      ? null
+      : h(Badge, { title: ids.decisionId }, `${props.t('decisionIdShort')}: ${compactIdentifier(ids.decisionId)}`),
+    ids.evidenceId === undefined
+      ? null
+      : h(Badge, { title: ids.evidenceId }, `${props.t('evidenceIdShort')}: ${compactIdentifier(ids.evidenceId)}`),
+  )
+}
+
 /** Card-like section with an optional action row. */
 function Section(props) {
   return h(
@@ -891,6 +935,8 @@ module.exports = {
   Checkbox,
   Tabs,
   Badge,
+  EvidenceIds,
+  evidenceIdsOf,
   Section,
   KeyValues,
   DataTable,

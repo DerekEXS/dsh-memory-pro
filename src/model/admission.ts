@@ -19,6 +19,7 @@
  *   injected verbatim, which changed the label and nothing else.
  */
 import type { Candidate } from './extractor.ts'
+import { hasDecisionEvidence, resolveEvidence } from './evidence.ts'
 import type { ExtractionTurn } from './prompts.ts'
 
 /**
@@ -39,7 +40,7 @@ const SENTENCE_FINAL: readonly string[] = ['。', '！', '？', '!', '?', '；',
  *
  * A closed set means this is a filter, not a consent detector. Anything outside it passes:
  * rhetorical questions, indirect speech acts, negation mid-clause, languages not listed.
- * That limit is stated in the design () rather than papered over.
+ * That limit is stated in the design (§6) rather than papered over.
  */
 export const QUESTION_MARKERS: readonly string[] = [
   '吗', '呢', '要不要', '是不是', '能不能', '好不好', '可不可以', '是否',
@@ -299,6 +300,9 @@ export function admissionRefusal(
   options: { explicitlyRequested?: boolean } = {},
 ): string | null {
   const quote = (candidate.grounding ?? '').trim()
+  // Decisions are the authority-bearing kind. Missing evidence is never repaired,
+  // inferred from the summary, or demoted to a fact: it is dropped.
+  if (!hasDecisionEvidence(candidate.kind, candidate)) return 'decision has no evidence'
   // An empty quote satisfies `String.includes('')` for every message — the one way this
   // check could be trivially defeated, and a branch the parser genuinely produces.
   if (quote === '') return 'no grounding'
@@ -313,6 +317,21 @@ export function admissionRefusal(
     (message) => typeof message.text === 'string' && message.text.toLowerCase().includes(lower),
   )
   if (hits.length === 0) return 'grounding not in the input'
+  if (candidate.kind === 'decision') {
+    const evidence = resolveEvidence(candidate)
+    // A real quote inside invented context is still not original evidence. The
+    // complete decision evidence span must also have been shown to the model.
+    if (
+      evidence !== undefined &&
+      !messages.some(
+        (message) =>
+          typeof message.text === 'string' &&
+          message.text.toLowerCase().includes(evidence.text.toLowerCase()),
+      )
+    ) {
+      return 'decision evidence not in the input'
+    }
+  }
   const userHits = hits.filter((message) => message.role === 'user')
   const assistantHits = hits.filter((message) => message.role === 'assistant')
   // When the operator lets the extractor see assistant turns, those turns may only support the

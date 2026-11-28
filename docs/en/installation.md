@@ -16,9 +16,11 @@ There is **no postinstall script, no required native dependency and no network a
 installation**. The one optional dependency, `@lancedb/lancedb` (the cold-pool vector mirror), is
 declared under `optionalDependencies`: it is never loaded unless `retrieval.cold.enabled` is on, and
 an install that skips optional packages (`npm ci --omit=optional`) or runs on a platform without a
-prebuilt N-API binary keeps working with the exact SQLite L3 scan. This repository's CI installs with
-`npm ci --omit=optional` for exactly that reason; enabling the mirror is the only reason to install
-the native stack (a plain `npm install`, or `npm install @lancedb/lancedb`).
+prebuilt N-API binary keeps working with the exact SQLite L3 scan. The default Linux and Windows CI
+jobs install with `npm ci --omit=optional` for exactly that reason. A separate Node 24 job installs the
+real optional package and verifies native persistence and retrieval after reopening the table;
+Windows also has a dedicated Node 24 gate. Enabling the mirror is the only reason to install the
+native stack (a plain `npm install`, or `npm install @lancedb/lancedb`).
 
 Supported platforms: Windows, macOS, Linux.
 
@@ -44,12 +46,11 @@ plugin_manager install_bundle   target: dsh-memory-pro
 
 ```bash
 npm ci
-npm run build
-npm pack                       # dsh-memory-pro-0.1.0.tgz
+npm pack                       # prepack validates; dsh-memory-pro-0.8.0.tgz
 ```
 
 ```text
-plugin_manager install_bundle   target: file:/absolute/path/to/dsh-memory-pro-0.1.0.tgz
+plugin_manager install_bundle   target: file:/absolute/path/to/dsh-memory-pro-0.8.0.tgz
 ```
 
 A `file:` spec installs the tarball into the active profile. Keep the path absolute and outside the
@@ -58,7 +59,7 @@ temporary directory you will delete afterwards.
 ### Mounting manually
 
 If the DSH build predates bundle installation, install the package with the profile's package manager
-(for example `npm install /absolute/path/to/dsh-memory-pro-0.1.0.tgz` inside the profile directory)
+(for example `npm install /absolute/path/to/dsh-memory-pro-0.8.0.tgz` inside the profile directory)
 and add the same `insert` row to the profile's `cordis.patch.yml`. The plugin's `name` must resolve to
 the installed package.
 

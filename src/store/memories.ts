@@ -3,12 +3,13 @@ import { canMergeInto } from '../model/kind-policy.ts'
 import { newId } from '../util/ids.ts'
 import { nowMs } from '../util/time.ts'
 import { cjkBigram } from '../util/token.ts'
+import { hashMemorySummary } from '../model/evidence.ts'
 
-/** Scopes a memory can belong to. */
+/** Scopes a memory can belong to (design §6). */
 export const MEMORY_SCOPES = ['global', 'user', 'project'] as const
 export type MemoryScope = (typeof MEMORY_SCOPES)[number]
 
-/** Memory kinds produced by extraction or by hand. */
+/** Memory kinds produced by extraction or by hand (design §6). */
 export const MEMORY_KINDS = [
   'fact',
   'preference',
@@ -38,7 +39,7 @@ export interface SaveMemoryInput {
   l0: string
   /** Structured overview used by `memory_get` and detail views. */
   l1: string
-  /** Optional full text; defaults to NULL. */
+  /** Optional full text; defaults to NULL (design §8.2). */
   l2?: string | null
   /** Required when `scope` is `project`. */
   projectKey?: string | null
@@ -67,9 +68,8 @@ export interface SaveMemoryInput {
   /** v0.2 writer source: desktop/acp/wechat/... */
   source?: string | null
   /**
-   * Include `l2` in the FTS source text. Project index rows opt in: their
-   * `l1` is only a structural overview, so a searchable body is the difference
-   * between "FTS finds the file" and "FTS finds the headings".
+   * Legacy scanner flag retained for source compatibility. Project index rows
+   * are never indexed; ordinary semantic rows always include `l2` as evidence.
    */
   indexBody?: boolean
 }
@@ -132,7 +132,7 @@ export interface MemoryRow {
   lastUsedAt: number | null
   /** v0.2 time the row entered the cold pool. */
   coldSince: number | null
-  /** Manually pinned: exempt from automatic tier transitions. */
+  /** Manually pinned: exempt from automatic tier transitions (design §7.3). */
   pinned: boolean
   /** v9 pin lifetime mode; `null` when the row has no pin semantics. */
   pinMode: 'permanent' | 'decaying' | null
@@ -142,7 +142,7 @@ export interface MemoryRow {
    * Who may see this memory: `project` / `shared` / `global`.
    *
    * Distinct from `scope`, which records the environment it was learned in. Retrieval
-   * keys on this; see v0.5.0
+   * keys on this; see v0.5.0 design §4.
    */
   visibility: string
   l0: string
@@ -202,7 +202,7 @@ export function saveMemory(db: DatabaseSync, input: SaveMemoryInput): string {
  * Insert one memory together with its embedding.
  *
  * The vector and its signature land in the same `INSERT`, so a reader can never
- * observe a row whose bytes belong to another model. The caller
+ * observe a row whose bytes belong to another model (design §8.2). The caller
  * normally runs inside the extraction transaction; this function never opens a
  * transaction of its own.
  *
@@ -278,12 +278,16 @@ function insertMemory(
   const pool: MemoryPool = 'active'
   const threadKey = input.threadKey?.trim() || null
   const source = input.source?.trim() || null
-  const searchText = buildSearchText({
-    l0: input.l0,
-    l1: input.l1,
-    ...(input.indexBody === true ? { body: input.l2 ?? '' } : {}),
-    tags: [...tags],
-  })
+  const visibility = input.visibility ?? (projectKey !== null ? 'project' : 'shared')
+  const searchText =
+    kind === 'project_index'
+      ? ''
+      : buildSearchText({
+          l0: input.l0,
+          l1: input.l1,
+          ...(input.l2 === undefined || input.l2 === null ? {} : { body: input.l2 }),
+          tags: [...tags],
+        })
 
   // Migration tests write rows against v1/v2 fixtures before the v7 columns
   // exist; keep the legacy INSERT shape for those databases instead of making
@@ -316,22 +320,48 @@ function insertMemory(
     return id
   }
 
-  db.prepare(
-    `INSERT INTO memories (
-       id, scope, kind, project_key, tier, status, l0, l1, l2, category,
-       importance, confidence, tags, provenance, search_text, created_at, updated_at,
-       last_hit_at, last_injected_at, hit_count, promote_score, embedding_signature, vector,
-       pool, role, thread_key, source, last_used_at, cold_since
-     ) VALUES (?, ?, ?, ?, 2, 'active', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?,
-               ?, ?, ?, ?, NULL, NULL)`,
-  ).run(
+  const columns = [
+    'id',
+    'scope',
+    'kind',
+    'project_key',
+    'tier',
+    'status',
+    'l0',
+    'l1',
+    'l2',
+    'category',
+    'importance',
+    'confidence',
+    'tags',
+    'provenance',
+    'search_text',
+    'created_at',
+    'updated_at',
+    'last_hit_at',
+    'last_injected_at',
+    'hit_count',
+    'promote_score',
+    'embedding_signature',
+    'vector',
+    'pool',
+    'role',
+    'thread_key',
+    'source',
+    'last_used_at',
+    'cold_since',
+  ]
+  const values: Array<string | number | null | Uint8Array> = [
     id,
     scope,
     kind,
     projectKey,
+    2,
+    'active',
     input.l0,
     input.l1,
     input.l2 ?? null,
+    null,
     input.importance ?? 0.5,
     input.confidence ?? 0.5,
     JSON.stringify(tags),
@@ -339,27 +369,32 @@ function insertMemory(
     searchText,
     now,
     now,
+    null,
+    null,
+    0,
+    0,
     signature,
     vector,
     pool,
     role,
     threadKey,
     source,
-  )
-
-  // Retrieval keys on `visibility`, so it must be decided at write time rather than
-  // left to the column default — a default of `project` silently excluded user-scope
-  // knowledge from the shared channel it belongs in. Only non-default values need a
-  // second statement, and only from v10 onward, where the column exists.
-  const visibility = input.visibility ?? (projectKey !== null ? 'project' : 'shared')
-  if (visibility !== 'project' && hasColumn(db, 'memories', 'visibility')) {
-    db.prepare('UPDATE memories SET visibility = ? WHERE id = ?').run(visibility, id)
+    null,
+    null,
+  ]
+  // These columns arrive in later schema versions. Append them to the same
+  // INSERT when present so readers never observe a half-written row.
+  if (hasColumn(db, 'memories', 'visibility')) {
+    columns.push('visibility')
+    values.push(visibility)
   }
-  // Whose words this row rests on, written the same way `visibility` is: a second statement only
-  // when there is something to say, and only when the column exists.
-  if (input.basis !== undefined && hasColumn(db, 'memories', 'basis')) {
-    db.prepare('UPDATE memories SET basis = ? WHERE id = ?').run(input.basis, id)
+  if (hasColumn(db, 'memories', 'basis')) {
+    columns.push('basis')
+    values.push(input.basis ?? null)
   }
+  db.prepare(
+    `INSERT INTO memories (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
+  ).run(...values)
 
   return id
 }
@@ -504,17 +539,74 @@ export function clearMemoryVector(db: DatabaseSync, id: string): void {
   db.prepare('UPDATE memories SET vector = NULL, embedding_signature = NULL WHERE id = ?').run(id)
 }
 
+/** Embed the final summary text of one memory after a merge or rewrite. */
+export type MemorySummaryEmbedder = (text: string) => Promise<Uint8Array>
+
 /**
- * Permanently delete one memory. The `memories_ad` trigger removes its FTS row,
- * and the row is deleted with one statement so no read-then-write window remains.
+ * Refresh one memory's vector from its final `l0 + l1` summary.
+ *
+ * Call this after `applyMerge` commits. `applyMerge` clears the old vector in the
+ * same update as the text change, so a failed or unavailable embedding leaves a
+ * legal FTS-only row instead of a stale vector describing the previous text.
+ *
+ * @param db Open database.
+ * @param id Memory id.
+ * @param embedSummary Encodes the final summary, or `null` when embedding is off.
+ * @param signature Signature of the produced vector.
+ * @returns `true` only when a vector was stored; `false` when it was cleared,
+ *   failed, or the row no longer exists.
+ */
+export async function refreshMemoryVector(
+  db: DatabaseSync,
+  id: string,
+  embedSummary: MemorySummaryEmbedder | null | undefined,
+  signature: string | null,
+): Promise<boolean> {
+  const row = db.prepare('SELECT l0, l1 FROM memories WHERE id = ?').get(id)
+  if (row === undefined) return false
+  if (embedSummary === null || embedSummary === undefined) {
+    clearMemoryVector(db, id)
+    return false
+  }
+  try {
+    const vector = await embedSummary(`${asText(row.l0)}\n${asText(row.l1)}`)
+    if (!(vector instanceof Uint8Array) || vector.byteLength === 0) {
+      throw new Error('memory summary embedding must be a non-empty Uint8Array')
+    }
+    return setMemoryVector(db, id, Buffer.from(vector), signature)
+  } catch {
+    clearMemoryVector(db, id)
+    return false
+  }
+}
+
+/**
+ * Permanently delete one memory and its dependent hits and links.
+ *
+ * The `memories_ad` trigger removes its FTS row. A savepoint makes the cascade
+ * atomic whether the caller already owns a transaction or not.
  *
  * @param db Open database.
  * @param id Memory id.
  * @returns `true` when a row was deleted, `false` when the id was already gone.
  */
 export function deleteMemory(db: DatabaseSync, id: string): boolean {
-  const result = db.prepare('DELETE FROM memories WHERE id = ?').run(id)
-  return Number(result.changes) > 0
+  db.exec('SAVEPOINT memory_delete')
+  try {
+    db.prepare('DELETE FROM memory_hits WHERE memory_id = ?').run(id)
+    db.prepare('DELETE FROM memory_links WHERE from_id = ? OR to_id = ?').run(id, id)
+    const result = db.prepare('DELETE FROM memories WHERE id = ?').run(id)
+    db.exec('RELEASE memory_delete')
+    return Number(result.changes) > 0
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK TO memory_delete')
+      db.exec('RELEASE memory_delete')
+    } catch {
+      // The original failure is the one worth reporting.
+    }
+    throw error
+  }
 }
 
 /** Whether a value is a plain object. */
@@ -577,6 +669,17 @@ function mergeProvenance(
   const grounding = storedGrounding !== '' ? storedGrounding : append.grounding
   if (typeof grounding === 'string' && grounding !== '') merged.grounding = grounding
 
+  if (typeof append.grounding === 'string' && append.grounding !== '') {
+    const history = Array.isArray(base.evidenceHistory) ? [...base.evidenceHistory] : []
+    history.push({
+      sessionId: append.sessionId ?? null,
+      messageIds: [...(append.messageIds ?? [])],
+      grounding: append.grounding,
+      speaker: append.speaker ?? null,
+    })
+    merged.evidenceHistory = history.slice(-20)
+  }
+
   // A row that already records the owner speaking keeps that record: merging a later assistant
   // turn into it must not downgrade whose words the row rests on.
   const storedSpeaker = typeof base.speaker === 'string' ? base.speaker : ''
@@ -608,10 +711,12 @@ export function applyMerge(db: DatabaseSync, id: string, patch: MergePatch): boo
   // that rewrites text: the extraction flush already downgrades its own merges, but the dreaming
   // engine reaches the same rows by another path, and one guard at the write beats two at the
   // call sites — the second of which would eventually be forgotten.
-  const targetRow = db.prepare('SELECT kind FROM memories WHERE id = ?').get(id)
-  if (targetRow !== undefined && !canMergeInto(String(targetRow.kind ?? ''))) {
+  const existing = db
+    .prepare('SELECT kind, l0, l1, l2, tags, provenance FROM memories WHERE id = ?')
+    .get(id)
+  if (existing !== undefined && !canMergeInto(String(existing.kind ?? ''))) {
     throw new Error(
-      `memory ${id} records an event (${String(targetRow.kind)}); merging would rewrite it`,
+      `memory ${id} records an event (${String(existing.kind)}); merging would rewrite it`,
     )
   }
   if (typeof patch.l0 !== 'string' || patch.l0.trim() === '') {
@@ -632,15 +737,39 @@ export function applyMerge(db: DatabaseSync, id: string, patch: MergePatch): boo
       ? patch.updatedAt
       : nowMs()
 
-  const existing = db.prepare('SELECT provenance FROM memories WHERE id = ?').get(id)
   if (existing === undefined) return false
 
   const provenance = mergeProvenance(existing.provenance, patch.provenanceAppend)
+  const provenanceRecord = provenanceRecordOf(existing.provenance)
+  const revisedProvenance = JSON.stringify({
+    ...provenanceRecord,
+    ...(provenance === null ? {} : JSON.parse(provenance)),
+    summaryRevision: (typeof provenanceRecord.summaryRevision === 'number' ? provenanceRecord.summaryRevision : 0) + 1,
+    summaryUpdatedAt: updatedAt,
+    summaryModel: 'merge',
+    summaryPreviousHash: hashMemorySummary({
+      l0: asText(existing.l0),
+      l1: asText(existing.l1),
+      tags: decodeTags(existing.tags),
+    }),
+    ...(typeof provenanceRecord.evidenceId === 'string' ? { summaryOf: provenanceRecord.evidenceId } : {}),
+  })
+  const finalL2 = fullText ?? asNullableText(existing.l2)
+  const searchText =
+    existing.kind === 'project_index'
+      ? ''
+      : buildSearchText({
+          l0: patch.l0.trim(),
+          l1: patch.l1.trim(),
+          ...(finalL2 === null ? {} : { body: finalL2 }),
+          tags,
+        })
   const result = db
     .prepare(
       `UPDATE memories
           SET l0 = ?, l1 = ?, l2 = COALESCE(?, l2), tags = ?, importance = ?,
-              provenance = ?, search_text = ?, updated_at = ?
+              provenance = ?, search_text = ?, updated_at = ?,
+              vector = NULL, embedding_signature = NULL
         WHERE id = ?`,
     )
     .run(
@@ -649,8 +778,8 @@ export function applyMerge(db: DatabaseSync, id: string, patch: MergePatch): boo
       fullText,
       JSON.stringify(tags),
       importance,
-      provenance,
-      buildSearchText({ l0: patch.l0.trim(), l1: patch.l1.trim(), tags }),
+      revisedProvenance,
+      searchText,
       updatedAt,
       id,
     )
@@ -658,7 +787,7 @@ export function applyMerge(db: DatabaseSync, id: string, patch: MergePatch): boo
 }
 
 /**
- * Archive one memory without deleting it.
+ * Archive one memory without deleting it (design §7.3: forgetting is reversible).
  *
  * Only an active row is archived, so a repeated call reports `false` and cannot
  * move the `updated_at` timestamp of an already archived memory.

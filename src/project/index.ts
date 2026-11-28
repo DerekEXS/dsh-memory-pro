@@ -1,5 +1,5 @@
 /**
- * Incremental project knowledge index.
+ * Incremental project knowledge index (design §6, §10, §19.1-7, T13).
  *
  * `project_index` memories are pointers, not copies: one row per indexed file
  * with `l0 = "path — title"`, a short structural overview in `l1` and the first
@@ -19,7 +19,7 @@
  *
  * Rows are pointers the agent must not lose to maintenance, so they are written
  * `pinned = 1` (and refreshed back to it): the mechanical dream phase never
- * demotes or forgets a pinned memory. A truncated scan (`maxFiles`) only
+ * demotes or forgets a pinned memory (R14b). A truncated scan (`maxFiles`) only
  * saw part of the tree, and an incomplete scan (an unreadable root, directory or
  * file) could not see all of it either, so neither one archives the rows it did
  * not see: unseen is not the same as deleted. A path with more than one row
@@ -27,7 +27,7 @@
  * decoded is reported instead of guessed at.
  *
  * Repository text is untrusted, so `l0`/`l1`/`l2` pass through the secret
- * scanner before storage: a `credentials.json` or `secrets.yaml` inside
+ * scanner before storage (R14d): a `credentials.json` or `secrets.yaml` inside
  * the tree never lands verbatim, and the FTS source is built from the redacted
  * text. The body is part of `search_text` for index rows, so a word that only
  * appears in the file body is still findable.
@@ -50,7 +50,7 @@ import { nowMs } from '../util/time.ts'
 import type { ProjectFile, ScanResult } from './scan.ts'
 import { scanProject } from './scan.ts'
 
-/** Kind of a project index memory. */
+/** Kind of a project index memory (design §6). */
 export const PROJECT_INDEX_KIND = 'project_index'
 
 /** `meta` key of the JSON root registry. */
@@ -202,7 +202,7 @@ interface ExistingIndexRow {
 /**
  * Normalize a project root into the key stored in `project_key`.
  *
- * Thin named wrapper around the shared {@link normalizeProjectKey}: every
+ * Thin named wrapper around the shared {@link normalizeProjectKey} (R14a): every
  * component that derives or compares a project key goes through the same
  * function, so a stored row, the session cwd and a `/memory project` argument
  * always address the same project.
@@ -338,7 +338,7 @@ function overviewOf(file: ProjectFile, title: string): string {
  * Build the insert input of one project file.
  *
  * Repository text is untrusted, so every stored field is scanned for
- * credentials before it lands in the database: a `credentials.json` or
+ * credentials before it lands in the database (R14d): a `credentials.json` or
  * `secrets.yaml` inside the indexed tree must not become a plaintext row, nor a
  * searchable FTS source. The change-detection hash still covers the raw text, so
  * a secret rotation still counts as a content change.
@@ -366,7 +366,7 @@ function indexInputOf(projectKey: string, file: ProjectFile): SaveMemoryInput {
     importance: 0.4,
     confidence: 0.9,
     // The body is searchable for project-index rows so FTS can find a word that
-    // only appears in the file text, not only in its title or headings.
+    // only appears in the file text, not only in its title or headings (T13).
     indexBody: true,
     provenance: {
       path: file.path,
@@ -489,7 +489,7 @@ function applyBatch(
         const id = saveMemory(db, indexInputOf(projectKey, action.file))
         // `saveMemory` stamps the wall clock and starts unpinned; the refresh
         // supplies the event time of the whole run, and pins the row so the
-        // mechanical dream can never demote or forget a project pointer.
+        // mechanical dream can never demote or forget a project pointer (R14b).
         db.prepare(
           'UPDATE memories SET pinned = 1, created_at = ?, updated_at = ? WHERE id = ?',
         ).run(now, now, id)
@@ -666,6 +666,7 @@ export async function refreshProjects(
         maxFileBytes: opts.config.maxFileBytes,
         gitignore: opts.config.gitignore,
         ignoreDirs: opts.config.ignoreDirs,
+        signal: opts.signal,
       })
       if (isAborted(opts.signal)) break
       const stats = await syncProjectIndex(db, {

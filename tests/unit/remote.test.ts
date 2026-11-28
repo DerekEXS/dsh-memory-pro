@@ -1,5 +1,5 @@
 /**
- * Remote service: the `memory` wire namespace that the settings page
+ * Remote service (Task 16): the `memory` wire namespace that the settings page
  * and the memory browser call.
  *
  * The tests use a real Cordis root context (a `TypertRemoteService` registers
@@ -24,12 +24,19 @@ import * as zod from 'zod'
 import { Config, type PluginConfig } from '../../src/config.ts'
 import type { DreamStats } from '../../src/dream/mechanical.ts'
 import { apply } from '../../src/index.ts'
+import { exportJson } from '../../src/export.ts'
+import {
+  buildMemoryProvenance,
+  createDecisionEvidenceIds,
+  hashMemorySummary,
+} from '../../src/model/evidence.ts'
 import {
   MUTABLE_SETTINGS_PATHS,
   REMOTE_METHOD_NAMES,
   MemoryRemote,
   applySettingsOverrides,
   createMemoryRemote,
+  markRemoteMethods,
   type DreamSchedulerLike,
   type RemoteDeps,
   type SettingsOverrides,
@@ -65,6 +72,11 @@ interface FixtureOptions {
   unlocked?: boolean
   /** Fake vault convenience: `initialized`. */
   initialized?: boolean
+  /** Lifecycle state used to exercise the shared Remote entry guard. */
+  isStopping?: () => boolean
+  /** Activity hooks used to verify the shared unload counter contract. */
+  onCallStart?: () => void
+  onCallEnd?: () => void
 }
 
 /** Options of the scripted vault session test double. */
@@ -186,6 +198,9 @@ function makeFixture(options: FixtureOptions = {}): Fixture {
     vaultStatus: () => session.status(),
     vaultSession: session,
     ...(options.scheduler === undefined ? {} : { scheduler: options.scheduler }),
+    ...(options.isStopping === undefined ? {} : { isStopping: options.isStopping }),
+    ...(options.onCallStart === undefined ? {} : { onCallStart: options.onCallStart }),
+    ...(options.onCallEnd === undefined ? {} : { onCallEnd: options.onCallEnd }),
   }
   const remote = createMemoryRemote(new Context(), deps)
   return { dir, db, config, remote, session }
@@ -207,7 +222,7 @@ function seed(fixture: Fixture): { globalId: string; projectId: string; archived
     kind: 'decision',
     l0: 'Beta project decision',
     l1: 'A project decision for the remote tests',
-    projectKey: '/work/beta',
+    projectKey: 'c:/work/beta',
     tags: ['beta'],
     importance: 0.4,
   })
@@ -251,6 +266,77 @@ test('the service exposes the memory namespace and every method carries a Remote
   } finally {
     fixture.db.close()
   }
+})
+
+test('every Remote method refuses new work once plugin stopping begins', async () => {
+  let stopping = false
+  const fixture = makeFixture({ isStopping: () => stopping })
+  try {
+    await fixture.remote.stats()
+    stopping = true
+    const methods = fixture.remote as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>
+    for (const name of REMOTE_METHOD_NAMES) {
+      await assert.rejects(
+        () => methods[name]!(),
+        (error: unknown) => error instanceof RemoteError && error.code === 'memory/stopped',
+        name,
+      )
+    }
+    assert.equal(fixture.db.prepare('SELECT COUNT(*) AS total FROM memories').get()?.total, 0)
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('Remote activity hooks balance successful and failed calls', async () => {
+  const counts = { started: 0, ended: 0, active: 0, peak: 0 }
+  let stopping = false
+  const fixture = makeFixture({
+    isStopping: () => stopping,
+    onCallStart: () => {
+      counts.started += 1
+      counts.active += 1
+      counts.peak = Math.max(counts.peak, counts.active)
+    },
+    onCallEnd: () => {
+      counts.ended += 1
+      counts.active -= 1
+    },
+  })
+  try {
+    await fixture.remote.stats()
+    assert.deepEqual(counts, { started: 1, ended: 1, active: 0, peak: 1 })
+    await assert.rejects(
+      () => fixture.remote.getMemory({ id: 'missing-id' }),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/not-found',
+    )
+    assert.deepEqual(counts, { started: 2, ended: 2, active: 0, peak: 1 })
+    stopping = true
+    await assert.rejects(
+      () => fixture.remote.stats(),
+      (error: unknown) => error instanceof RemoteError && error.code === 'memory/stopped',
+    )
+    assert.deepEqual(counts, { started: 2, ended: 2, active: 0, peak: 1 })
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('markRemoteMethods keeps guard-only callbacks compatible', async () => {
+  let guarded = 0
+  const prototype = {
+    async work(fail: boolean): Promise<number> {
+      if (fail) throw new Error('work failed')
+      return 42
+    },
+  }
+  markRemoteMethods(prototype, ['work'], () => {
+    guarded += 1
+  })
+  const instance = Object.create(prototype) as typeof prototype
+  assert.equal(await instance.work(false), 42)
+  await assert.rejects(() => instance.work(true), /work failed/)
+  assert.equal(guarded, 2)
 })
 
 test('getSettings returns a public summary without any secret material', async () => {
@@ -503,7 +589,7 @@ test('listMemories pages, clamps the limit, filters and honours an FTS query', a
     assert.equal((await fixture.remote.listMemories({ status: 'archived' })).total, 1)
     assert.equal((await fixture.remote.listMemories({ scope: 'project' })).total, 1)
     assert.equal((await fixture.remote.listMemories({ kind: 'decision' })).total, 1)
-    assert.equal((await fixture.remote.listMemories({ project: '/work/beta' })).total, 1)
+    assert.equal((await fixture.remote.listMemories({ project: 'C:/work/beta' })).total, 1)
     assert.equal((await fixture.remote.listMemories({ query: 'Alpha' })).total, 1)
     assert.equal((await fixture.remote.listMemories({ query: 'zzz-no-match' })).total, 0)
     // `tags` matches any requested tag against the stored JSON array.
@@ -632,7 +718,6 @@ test('updateMemory rewrites text and FTS, clears a stale vector and audits', asy
       id: ids.globalId,
       l0: 'Renamed alpha fact',
       l1: 'Rewritten overview',
-      l2: '',
       tags: ['renamed'],
       importance: 5,
       kind: 'lesson',
@@ -645,7 +730,7 @@ test('updateMemory rewrites text and FTS, clears a stale vector and audits', asy
     assert.ok(row)
     assert.equal(row!.l0, 'Renamed alpha fact')
     assert.equal(row!.l1, 'Rewritten overview')
-    assert.equal(row!.l2, null, 'an empty l2 clears the body')
+    assert.equal(row!.l2, 'Alpha detail body', 'original evidence is preserved')
     assert.deepEqual(row!.tags, ['renamed'])
     assert.equal(row!.importance, 1)
     assert.equal(row!.kind, 'lesson')
@@ -658,7 +743,7 @@ test('updateMemory rewrites text and FTS, clears a stale vector and audits', asy
       .prepare("SELECT detail FROM audit_log WHERE action = 'memory.update'")
       .get() as { detail: string }
     const detail = JSON.parse(audit.detail) as { fields: string[]; vectorStale: boolean }
-    assert.deepEqual(detail.fields.sort(), ['importance', 'kind', 'l0', 'l1', 'l2', 'tags'])
+    assert.deepEqual(detail.fields.sort(), ['importance', 'kind', 'l0', 'l1', 'tags'])
     assert.equal(detail.vectorStale, true)
   } finally {
     fixture.db.close()
@@ -929,7 +1014,7 @@ test('client halves parse, locale copy is complete and the manifest exports the 
     assert.ok(settingsSource.includes(marker), `settings.js renders ${marker}`)
   }
 
-  //  surfaces: the role board reads the role columns and drives pin/unpin,
+  // T17 surfaces: the role board reads the role columns and drives pin/unpin,
   // the vault page never reads a secret/ciphertext field from a response and
   // masks its input, and the dream page uses the health/history/run methods.
   const rolesSource = readFileSync(join(root, 'client', 'pages', 'roles.js'), 'utf8')
@@ -1623,7 +1708,7 @@ test('shared table rows activate from the keyboard with Enter and Space', async 
 })
 
 // ---------------------------------------------------------------------------
-// tier board, vault session, dream control and health
+// Task 17: tier board, vault session, dream control and health
 // ---------------------------------------------------------------------------
 
 /** Save one memory and return its id. */
@@ -2678,7 +2763,7 @@ test('dreamHistory projects the merge-candidate report and defaults old runs to 
         warningsTruncated: 0,
       },
     }
-    // A run written by this build carries the count; a run stored before
+    // A run written by this build carries the count; a run stored before Task 7
     // has no such field and must still project.
     fixture.db
       .prepare('INSERT INTO dream_runs (started_at, finished_at, trigger, stats) VALUES (?, ?, ?, ?)')
@@ -2875,6 +2960,31 @@ test('health reports database, count, vault, dream, provider, alert and hit stat
     degraded.db.prepare = original
     degraded.db.close()
   }
+})
+
+test('health counts recent empty extractions and warns when any are recent', async () => {
+  const fixture = makeFixture()
+  try {
+    assert.equal((await fixture.remote.health()).counts.extractEmptyRecent, 0)
+    const now = Date.now()
+    recordAudit(fixture.db, {
+      actor: 'extraction', action: 'extract-empty', at: now - 25 * 60 * 60 * 1000,
+      detail: { empty: true },
+    })
+    const oldOnly = await fixture.remote.health()
+    assert.equal(oldOnly.counts.extractEmptyRecent, 0, 'the old observation is outside the 24-hour window')
+    assert.equal(oldOnly.alerts.some((alert) => alert.code === 'extract-empty'), false)
+
+    recordAudit(fixture.db, {
+      actor: 'extraction', action: 'extract-empty', at: now, detail: { empty: true },
+    })
+    const warned = await fixture.remote.health()
+    assert.equal(warned.counts.extractEmptyRecent, 1)
+    assert.deepEqual(
+      warned.alerts.find((alert) => alert.code === 'extract-empty'),
+      { code: 'extract-empty', severity: 'warn', detail: '1' },
+    )
+  } finally { fixture.db.close() }
 })
 
 test('health caps recent hits at the ten newest active rows', async () => {
@@ -3541,4 +3651,164 @@ test('advanced pages expose localization and formatting helpers', async () => {
   assert.equal(pages.dream.formatBytes(1536), '1.5 KB')
   assert.equal(pages.dream.formatBytes(1024 * 1024), '1.0 MB')
   assert.equal(pages.dream.formatBytes(Number.NaN), '—')
+})
+
+test('UI body writes redact secrets before storage', async () => {
+  const fixture = makeFixture()
+  try {
+    const secret = 'sk-proj-UI_SECRET_MARKER_0123456789'
+    const id = saveMemory(fixture.db, { scope: 'user', kind: 'fact', l0: 'before', l1: 'before' })
+    await fixture.remote.updateMemory({ id, l0: `key ${secret}`, l1: `detail ${secret}`, l2: `body ${secret}` })
+    const row = getMemory(fixture.db, id)!
+    assert.match(row.l0, /\[REDACTED:/)
+    assert.match(row.l1, /\[REDACTED:/)
+    assert.match(row.l2!, /\[REDACTED:/)
+    assert.doesNotMatch(JSON.stringify(row), /UI_SECRET_MARKER/)
+  } finally { fixture.db.close() }
+})
+
+test('UI cannot overwrite existing original evidence', async () => {
+  const fixture = makeFixture()
+  try {
+    const id = saveMemory(fixture.db, {
+      scope: 'user', kind: 'fact', l0: 'summary', l1: 'detail', l2: 'immutable evidence',
+      provenance: { evidenceId: 'EVD-ui-1', grounding: 'immutable evidence' },
+    })
+    await assert.rejects(() => fixture.remote.updateMemory({ id, l2: 'replacement evidence' }), /immutable/)
+    assert.equal(getMemory(fixture.db, id)?.l2, 'immutable evidence')
+  } finally {
+    fixture.db.close()
+  }
+})
+
+test('UI cross-family kind changes clear authority but preserve evidence identity', async () => {
+  const fixture = makeFixture()
+  try {
+    const id = saveMemory(fixture.db, {
+      scope: 'user', kind: 'decision', l0: 'decision', l1: 'summary', basis: 'user',
+      provenance: { evidenceId: 'EVD-1', decisionId: 'DEC-1', grounding: 'quote', speakerEvidence: 'quote', speaker: 'user' },
+    })
+    await fixture.remote.updateMemory({ id, kind: 'fact' })
+    const row = getMemory(fixture.db, id)!
+    const stored = fixture.db.prepare('SELECT basis FROM memories WHERE id = ?').get(id) as { basis: string | null }
+    assert.equal(stored.basis, null)
+    assert.equal((row.provenance as any).grounding, undefined)
+    assert.equal((row.provenance as any).speakerEvidence, undefined)
+    assert.equal((row.provenance as any).evidenceId, 'EVD-1')
+    await assert.rejects(() => fixture.remote.updateMemory({ id, kind: 'decision', l2: 'rewrite evidence' }), /immutable/)
+  } finally { fixture.db.close() }
+})
+
+test('UI refuses fact/event promotion to decision without changing authority', async () => {
+  const fixture = makeFixture()
+  try {
+    for (const kind of ['fact', 'event'] as const) {
+      const id = saveMemory(fixture.db, {
+        scope: 'user', kind, l0: `${kind} candidate`, l1: 'summary', basis: 'user',
+        provenance: { evidenceId: 'EVD-legacy', grounding: 'original quote', speaker: 'user' },
+      })
+      await assert.rejects(
+        () => fixture.remote.updateMemory({ id, kind: 'decision' }),
+        (error: unknown) => error instanceof RemoteError && error.code === 'memory/invalid-input',
+      )
+      const row = getMemory(fixture.db, id)!
+      const stored = fixture.db.prepare('SELECT basis FROM memories WHERE id = ?').get(id) as { basis: string | null }
+      assert.equal(row.kind, kind)
+      assert.equal(stored.basis, 'user')
+      assert.equal((row.provenance as any).grounding, 'original quote')
+    }
+  } finally { fixture.db.close() }
+})
+
+test('UI kind policy refuses machine kinds and pinned cross-family changes', async () => {
+  const fixture = makeFixture()
+  try {
+    const factId = saveMemory(fixture.db, { scope: 'user', kind: 'fact', l0: 'fact', l1: 'summary' })
+    fixture.db.prepare('UPDATE memories SET pinned = 1 WHERE id = ?').run(factId)
+    await assert.rejects(() => fixture.remote.updateMemory({ id: factId, kind: 'event' }), /pinned/)
+    assert.equal(getMemory(fixture.db, factId)!.kind, 'fact')
+    await fixture.remote.updateMemory({ id: factId, kind: 'preference' })
+    assert.equal(getMemory(fixture.db, factId)!.kind, 'preference', 'same-family edits remain available')
+
+    const indexId = saveMemory(fixture.db, {
+      scope: 'project', projectKey: 'e:/repo', kind: 'project_index', l0: 'index', l1: 'summary',
+    })
+    await assert.rejects(() => fixture.remote.updateMemory({ id: indexId, kind: 'fact' }), /machine-managed/)
+    await assert.rejects(() => fixture.remote.updateMemory({ id: factId, kind: 'project_index' }), /machine-managed/)
+
+    const decisionId = saveMemory(fixture.db, { scope: 'user', kind: 'decision', l0: 'decision', l1: 'summary' })
+    await assert.rejects(() => fixture.remote.updateMemory({ id: decisionId, kind: 'event' }), /fact or preference/)
+    await fixture.remote.updateMemory({ id: decisionId, kind: 'preference' })
+    assert.equal(getMemory(fixture.db, decisionId)!.kind, 'preference')
+  } finally { fixture.db.close() }
+})
+
+test('UI summary edits leave legacy rows without incorrect revision metadata', async () => {
+  const fixture = makeFixture()
+  try {
+    const id = saveMemory(fixture.db, {
+      scope: 'user', kind: 'fact', l0: 'legacy', l1: 'old overview', provenance: { sessionId: 'legacy-session' },
+    })
+    await fixture.remote.updateMemory({ id, l0: 'edited legacy', l1: 'new overview' })
+    assert.deepEqual(getMemory(fixture.db, id)!.provenance, { sessionId: 'legacy-session' })
+  } finally { fixture.db.close() }
+})
+
+test('UI summary edits use the evidence revision helper and preserve original evidence', async () => {
+  const fixture = makeFixture()
+  try {
+    const ids = createDecisionEvidenceIds()
+    const provenance = buildMemoryProvenance({
+      ...ids,
+      evidence: { text: 'Use journald', quote: 'journald' },
+      summaryModel: 'extractor',
+      summaryUpdatedAt: 1000,
+    })
+    const id = saveMemory(fixture.db, {
+      scope: 'user', kind: 'decision', l0: 'Use journald', l1: 'old overview', l2: 'Use journald',
+      tags: ['old'], provenance,
+    })
+    await fixture.remote.updateMemory({ id, l0: 'Use journald everywhere', l1: 'new overview', tags: ['new'] })
+    const row = getMemory(fixture.db, id)!
+    const revised = row.provenance as Record<string, unknown>
+    assert.equal(row.l2, 'Use journald')
+    assert.equal(revised.evidenceId, ids.evidenceId)
+    assert.equal(revised.decisionId, ids.decisionId)
+    assert.equal(revised.summaryRevision, 2)
+    assert.equal(revised.summaryModel, 'ui')
+    assert.equal(revised.summaryPreviousHash, hashMemorySummary({
+      l0: 'Use journald', l1: 'old overview', tags: ['old'],
+    }))
+  } finally { fixture.db.close() }
+})
+
+test('UI backup import redacts secrets without corrupting evidence identifiers', async () => {
+  const source = makeFixture()
+  const target = makeFixture()
+  const secret = 'sk-proj-IMPORT_SECRET_MARKER_0123456789'
+  try {
+    const ids = createDecisionEvidenceIds()
+    const id = saveMemory(source.db, {
+      scope: 'user', kind: 'fact', l0: `key ${secret}`, l1: `overview ${secret}`,
+      l2: `evidence ${secret}`, tags: [`tag-${secret}`],
+      provenance: buildMemoryProvenance({
+        ...ids,
+        evidence: { text: `quote ${secret}`, quote: `quote ${secret}` },
+      }),
+    })
+    const backup = await exportJson(source.db, { pretty: true })
+    await target.remote.importBackup({ text: backup.text, strategy: 'merge' })
+    const row = getMemory(target.db, id)!
+    assert.match(row.l0, /\[REDACTED:/)
+    assert.match(row.l1, /\[REDACTED:/)
+    assert.match(row.l2!, /\[REDACTED:/)
+    // DEC/EVD identifiers are stable references, not high-entropy credentials.
+    assert.equal((row.provenance as any).evidenceId, ids.evidenceId)
+    assert.equal((row.provenance as any).decisionId, ids.decisionId)
+    assert.equal((row.provenance as any).summaryOf, ids.evidenceId)
+    assert.doesNotMatch(JSON.stringify(row), /IMPORT_SECRET_MARKER/)
+  } finally {
+    source.db.close()
+    target.db.close()
+  }
 })

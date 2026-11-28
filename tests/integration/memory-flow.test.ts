@@ -23,7 +23,7 @@ interface RegisteredTool {
 interface Harness {
   ctx: Context
   registered: Map<string, RegisteredTool>
-  dispose(): void
+  dispose(): Promise<void>
 }
 
 const createdDirs: string[] = []
@@ -45,7 +45,7 @@ after(() => {
  */
 function makeHarness(): Harness {
   const registered = new Map<string, RegisteredTool>()
-  const disposers: Array<() => void> = []
+  const disposers: Array<() => void | Promise<void>> = []
   const ctx = {
     effect(effect: () => () => void) {
       disposers.push(effect())
@@ -72,8 +72,8 @@ function makeHarness(): Harness {
   return {
     ctx: ctx as unknown as Context,
     registered,
-    dispose() {
-      while (disposers.length > 0) disposers.pop()!()
+    async dispose() {
+      while (disposers.length > 0) await disposers.pop()!()
     },
   }
 }
@@ -204,7 +204,7 @@ test('save three memories, search one, record hits and report stats', async () =
     assert.equal(
       found.diagnostics.maxVectorScore,
       0,
-      'the absolute evidence is visible even when the vector path is degraded',
+      'the R8 evidence is visible even when the vector path is degraded',
     )
     assert.equal(found.diagnostics.l3Consulted, false)
     assert.equal(found.diagnostics.l3HasRelevantSignal, false)
@@ -237,7 +237,75 @@ test('save three memories, search one, record hits and report stats', async () =
     assert.equal(snapshot.embeddingConfigured, false)
     assert.equal(snapshot.rerankConfigured, false)
   } finally {
-    harness.dispose()
+    await harness.dispose()
+  }
+})
+
+test('actor ACL confines a delegated model to its project and disables mutations', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness()
+  const agent = {
+    session: { header: { cwd: 'E:/repo', delegationDepth: 1 } },
+  }
+  try {
+    apply(
+      harness.ctx,
+      Config({
+        dataDir,
+        embedding: { enabled: false },
+        rerank: { enabled: false },
+        write: { source: 'acp' },
+        access: {
+          readScopes: ['project'],
+          writeScopes: ['project'],
+          allowDelete: false,
+          allowUpdate: false,
+          allowImport: false,
+          allowExport: false,
+        },
+      }),
+    )
+    const seed = openDb(dataDir)
+    const userId = saveMemory(seed, { scope: 'user', kind: 'fact', l0: 'Private user fact', l1: 'must not leak' })
+    const otherProjectId = saveMemory(seed, {
+      scope: 'project', projectKey: 'E:/other', kind: 'fact', l0: 'Other project fact', l1: 'must not leak',
+    })
+    seed.close()
+
+    const save = harness.registered.get('memory_save')!
+    const saved = await save.execute(
+      {
+        scope: 'project', projectKey: 'E:/repo', kind: 'fact',
+        l0: 'Allowed project fact', l1: 'visible to this actor', source: 'forged-source',
+      },
+      { agent },
+    ) as SavedMemory
+    await assert.rejects(
+      save.execute({ scope: 'user', kind: 'fact', l0: 'Denied user fact', l1: 'no' }, { agent }),
+      /access denied/,
+    )
+    await assert.rejects(harness.registered.get('memory_get')!.execute({ id: userId }, { agent }), /access denied/)
+    await assert.rejects(harness.registered.get('memory_get')!.execute({ id: otherProjectId }, { agent }), /access denied/)
+    await assert.rejects(harness.registered.get('memory_delete')!.execute({ id: saved.id }, { agent }), /access denied/)
+    await assert.rejects(harness.registered.get('memory_update')!.execute({ id: saved.id, l0: 'Changed' }, { agent }), /access denied/)
+    const deniedImport = await harness.registered.get('memory_import')!.execute({}, { agent }) as { ok: boolean; error?: string }
+    assert.equal(deniedImport.ok, false)
+    assert.equal(deniedImport.error, 'access-denied')
+    const deniedExport = await harness.registered.get('memory_export')!.execute({}, { agent }) as { ok: boolean; error?: string }
+    assert.equal(deniedExport.ok, false)
+    assert.equal(deniedExport.error, 'access-denied')
+
+    const found = await harness.registered.get('memory_search')!.execute({ query: 'Allowed' }, { agent }) as SearchResult
+    assert.deepEqual(found.items.map((item) => item.id), [saved.id])
+    const db = openDb(dataDir)
+    try {
+      const row = db.prepare('SELECT source FROM memories WHERE id = ?').get(saved.id) as { source: string }
+      assert.equal(row.source, 'acp', 'the configured writer source overrides model input')
+    } finally {
+      db.close()
+    }
+  } finally {
+    await harness.dispose()
   }
 })
 
@@ -289,7 +357,7 @@ test('memory_search can restrict to one kind or one project', async () => {
     )) as SearchResult
     assert.deepEqual(projectOnly.items.map((item) => item.id), [project.id])
   } finally {
-    harness.dispose()
+    await harness.dispose()
   }
 })
 

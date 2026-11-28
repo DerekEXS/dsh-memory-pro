@@ -1,5 +1,5 @@
 /**
- * Turn assembly and the debounced extraction queue.
+ * Turn assembly and the debounced extraction queue (design §8.1, M3).
  *
  * `agent/turn-stopping` fires once per finished turn, but a session produces
  * many turns per minute and a user/assistant exchange usually spans a couple of
@@ -45,6 +45,8 @@ export interface TurnPayload {
   messages: ExtractionTurn[]
   /** Ids of the messages the text came from, in conversation order. */
   messageIds: string[]
+  /** Original collector ids retained only for the extractor's minNewMessages guard. */
+  thresholdMessageIds?: string[]
   /** DSH agent id, carried into provenance when known. */
   agentId?: string
   /** Scope the turn belongs to; the extraction pipeline derives storage scope from it. */
@@ -52,11 +54,18 @@ export interface TurnPayload {
   /** Project key (session cwd) for a `project`-scoped turn. */
   projectKey?: string
   /**
-   * Set when a trigger word (an explicit "remember this") appeared in the turn
-   * text: the write path then keeps every candidate of the turn regardless of
-   * the extractor's own `keep` verdict.
+   * Deprecated batch-level flag retained only for source compatibility with
+   * older callers. The queue converts it to a message-scoped authorization
+   * while detaching the payload; merged payloads never set it.
    */
   forceKeep?: boolean
+  /**
+   * Message ids whose turn explicitly requested force-keep. Admission must
+   * authorize a candidate only when every message containing its grounding is
+   * in this set, so a merged batch cannot widen one turn's authorization to
+   * another turn.
+   */
+  forceKeepMessageIds?: string[]
 }
 
 /** The timer functions the queue uses; injectable for deterministic tests. */
@@ -77,6 +86,24 @@ export interface TurnQueueOptions {
   scheduler?: TurnQueueScheduler
   /** Observe a failed `onFlush` (log, health page); defaults to silence. */
   onError?: (error: unknown, payload: TurnPayload) => void
+  /** Maximum turns retained in one session's pending or parked buffer. */
+  maxBufferedTurns?: number
+  /** Maximum UTF-8 bytes retained in one session's pending or parked buffer. */
+  maxBufferedBytes?: number
+  /** Observe an explicit buffer overflow; defaults to a value-free console warning. */
+  onBufferOverflow?: (info: TurnBufferOverflow) => void
+  /** Maximum time `stop()` waits for in-flight deliveries; defaults to 5 seconds. */
+  stopTimeoutMs?: number
+  /** Observe that `stop()` reached its wait limit; defaults to a value-free console warning. */
+  onStopTimeout?: (result: TurnQueueStopResult) => void
+}
+
+/** The bounded outcome of stopping a queue; running deliveries are never cancelled. */
+export interface TurnQueueStopResult {
+  /** Whether the wait limit elapsed before every delivery settled. */
+  timedOut: boolean
+  /** Delivery chains still running when `stop()` returned. */
+  inFlight: number
 }
 
 /** Debounced, per-session turn buffer. */
@@ -91,16 +118,40 @@ export interface TurnQueue {
   flush(sessionId?: string): void
   /** Deliver every pending payload immediately. */
   flushAll(): void
-  /** Cancel every timer and drop pending payloads; later pushes are ignored. */
-  stop(): void
+  /**
+   * Cancel every timer, drop pending payloads and wait up to `stopTimeoutMs`.
+   * Repeated calls return the same result; a timeout leaves running deliveries alive.
+   */
+  stop(): Promise<TurnQueueStopResult>
   /** Number of sessions with a pending payload. */
   size(): number
+}
+
+/** One explicit, value-free report that a session buffer exceeded its cap. */
+export interface TurnBufferOverflow {
+  sessionId: string
+  buffer: 'pending' | 'parked'
+  turns: number
+  bytes: number
+  maxTurns: number
+  maxBytes: number
+  droppedTurns: number
+  droppedBytes: number
 }
 
 /** One session's buffered turn and its armed timer. */
 interface PendingTurn {
   payload: TurnPayload
   timer?: ReturnType<typeof setTimeout>
+  turns: number
+  bytes: number
+}
+
+/** One session's ordered waiting buffer while another delivery is in flight. */
+interface ParkedTurn {
+  payload: TurnPayload
+  turns: number
+  bytes: number
 }
 
 /** Trim a value into a non-empty string, or return `undefined`. */
@@ -183,10 +234,11 @@ function detachPayload(payload: TurnPayload): TurnPayload | undefined {
     const value = nonEmptyString(id)
     if (value !== undefined && !messageIds.includes(value)) messageIds.push(value)
   }
+  const messages = detachMessages(payload.messages)
   const detached: TurnPayload = {
     sessionId,
     text: typeof payload.text === 'string' ? payload.text.trim() : '',
-    messages: detachMessages(payload.messages),
+    messages,
     messageIds,
   }
   if (payload.scopeHint === 'user' || payload.scopeHint === 'project') {
@@ -196,8 +248,70 @@ function detachPayload(payload: TurnPayload): TurnPayload | undefined {
   if (agentId !== undefined) detached.agentId = agentId
   const projectKey = nonEmptyString(payload.projectKey)
   if (projectKey !== undefined) detached.projectKey = projectKey
-  if (payload.forceKeep === true) detached.forceKeep = true
+  const forceKeepMessageIds: string[] = []
+  for (const id of Array.isArray(payload.forceKeepMessageIds)
+    ? payload.forceKeepMessageIds
+    : []) {
+    const value = nonEmptyString(id)
+    if (value !== undefined && !forceKeepMessageIds.includes(value)) {
+      forceKeepMessageIds.push(value)
+    }
+  }
+  // Older callers only have the batch-level flag. Scope it to the ids carried by
+  // that one payload instead of allowing a later merge to inherit a blanket
+  // authorization for the whole batch.
+  if (forceKeepMessageIds.length === 0 && payload.forceKeep === true) {
+    for (const id of messageIds) {
+      if (!forceKeepMessageIds.includes(id)) forceKeepMessageIds.push(id)
+    }
+    for (const message of messages) {
+      if (message.id !== undefined && !forceKeepMessageIds.includes(message.id)) {
+        forceKeepMessageIds.push(message.id)
+      }
+    }
+  }
+  if (forceKeepMessageIds.length > 0) detached.forceKeepMessageIds = forceKeepMessageIds
   return detached
+}
+
+/** UTF-8 bytes retained for one payload, including the admission message set. */
+function payloadBytes(payload: TurnPayload): number {
+  let bytes = Buffer.byteLength(payload.text, 'utf8')
+  for (const message of payload.messages) {
+    bytes += Buffer.byteLength(message.text, 'utf8') + Buffer.byteLength(message.role, 'utf8')
+    if (message.id !== undefined) bytes += Buffer.byteLength(message.id, 'utf8')
+  }
+  return bytes
+}
+
+/**
+ * Whether one candidate is covered by a turn-scoped force-keep authorization.
+ *
+ * The check is deliberately conservative: if the same quote occurs in both an
+ * authorized and an unauthorized message, the candidate cannot be proven to
+ * belong to the authorized turn and is not forced.
+ *
+ * @param payload Merged payload being persisted.
+ * @param grounding Candidate quote.
+ * @param messages Messages actually sent to the extractor.
+ * @returns `true` only when every quote hit is explicitly authorized.
+ */
+export function isForceKeepCandidate(
+  payload: TurnPayload,
+  grounding: string | undefined,
+  messages: readonly ExtractionTurn[],
+): boolean {
+  const authorized = new Set(payload.forceKeepMessageIds ?? [])
+  if (authorized.size === 0) return false
+  const quote = typeof grounding === 'string' ? grounding.trim().toLowerCase() : ''
+  if (quote === '') return false
+  const hits = messages.filter(
+    (message) => typeof message.text === 'string' && message.text.toLowerCase().includes(quote),
+  )
+  return (
+    hits.length > 0 &&
+    hits.every((message) => message.id !== undefined && authorized.has(message.id))
+  )
 }
 
 /**
@@ -225,7 +339,9 @@ function mergeInto(into: TurnPayload, next: TurnPayload): void {
   // drop the later turn's user message. Admission would then compare quotes against a set that
   // no longer contains what the user just said.
   into.messages = mergeMessages(into.messages, next.messages)
-  if (next.forceKeep === true) into.forceKeep = true
+  const authorized = new Set(into.forceKeepMessageIds ?? [])
+  for (const id of next.forceKeepMessageIds ?? []) authorized.add(id)
+  if (authorized.size > 0) into.forceKeepMessageIds = [...authorized]
 }
 
 /**
@@ -249,12 +365,27 @@ export function createTurnQueue(options: TurnQueueOptions): TurnQueue {
     typeof options.debounceMs === 'number' && Number.isFinite(options.debounceMs)
       ? Math.max(0, Math.floor(options.debounceMs))
       : 0
+  const maxBufferedTurns =
+    typeof options.maxBufferedTurns === 'number' && Number.isFinite(options.maxBufferedTurns)
+      ? Math.max(0, Math.floor(options.maxBufferedTurns))
+      : 256
+  const maxBufferedBytes =
+    typeof options.maxBufferedBytes === 'number' && Number.isFinite(options.maxBufferedBytes)
+      ? Math.max(0, Math.floor(options.maxBufferedBytes))
+      : 4 * 1024 * 1024
+  const stopTimeoutMs =
+    typeof options.stopTimeoutMs === 'number' && Number.isFinite(options.stopTimeoutMs)
+      ? Math.max(0, Math.floor(options.stopTimeoutMs))
+      : 5_000
   const pending = new Map<string, PendingTurn>()
   /** Sessions whose delivery is still running. */
   const running = new Set<string>()
-  /** Payloads that arrived while their session was busy; at most one per session. */
-  const parked = new Map<string, TurnPayload>()
+  /** Ordered payloads that arrived while their session was busy. */
+  const parked = new Map<string, ParkedTurn>()
+  /** Every asynchronous delivery chain, used by `stop()` to drain the queue. */
+  const active = new Set<Promise<void>>()
   let stopped = false
+  let stopPromise: Promise<TurnQueueStopResult> | undefined
 
   /** Report one delivery failure without letting it escape the queue. */
   function report(error: unknown, payload: TurnPayload): void {
@@ -265,41 +396,142 @@ export function createTurnQueue(options: TurnQueueOptions): TurnQueue {
     }
   }
 
-  /** Deliver one payload through `onFlush`, containing sync and async throws. */
-  function deliver(payload: TurnPayload): void {
-    // One delivery per session at a time. Two flushes of one session would both find the turn
-    // unrecorded — the pipeline's "already extracted" check runs before an await — and both would
-    // write it. A parked payload is delivered when the running one settles; by then the turn is
-    // recorded and the pipeline skips it.
-    if (running.has(payload.sessionId)) {
-      parked.set(payload.sessionId, payload)
+  /** Report a buffer cap without ever including conversation text. */
+  function reportOverflow(
+    sessionId: string,
+    buffer: 'pending' | 'parked',
+    turns: number,
+    bytes: number,
+    droppedBytes: number,
+  ): void {
+    const info: TurnBufferOverflow = {
+      sessionId,
+      buffer,
+      turns,
+      bytes,
+      maxTurns: maxBufferedTurns,
+      maxBytes: maxBufferedBytes,
+      droppedTurns: 1,
+      droppedBytes,
+    }
+    try {
+      if (options.onBufferOverflow !== undefined) options.onBufferOverflow(info)
+      else {
+        console.warn(
+          '[dsh-memory-pro] extraction queue buffer overflow; dropped one turn',
+          info,
+        )
+      }
+    } catch {
+      // A broken observer must not break queue delivery.
+    }
+  }
+
+  /** Current retained turns/bytes for one session across both buffers. */
+  function bufferedUsage(sessionId: string): { turns: number; bytes: number } {
+    const waiting = pending.get(sessionId)
+    const busy = parked.get(sessionId)
+    return {
+      turns: (waiting?.turns ?? 0) + (busy?.turns ?? 0),
+      bytes: (waiting?.bytes ?? 0) + (busy?.bytes ?? 0),
+    }
+  }
+
+  /** Merge one payload into the ordered busy-session buffer. */
+  function park(payload: TurnPayload): void {
+    const bytes = payloadBytes(payload)
+    const usage = bufferedUsage(payload.sessionId)
+    if (usage.turns + 1 > maxBufferedTurns || usage.bytes + bytes > maxBufferedBytes) {
+      reportOverflow(
+        payload.sessionId,
+        'parked',
+        usage.turns + 1,
+        usage.bytes + bytes,
+        bytes,
+      )
       return
     }
+    const existing = parked.get(payload.sessionId)
+    if (existing === undefined) {
+      parked.set(payload.sessionId, { payload, turns: 1, bytes })
+      return
+    }
+    mergeInto(existing.payload, payload)
+    existing.turns += 1
+    existing.bytes += bytes
+  }
+
+  /** Remove and return one session's merged parked payload. */
+  function takeParked(sessionId: string): TurnPayload | undefined {
+    const entry = parked.get(sessionId)
+    if (entry === undefined) return undefined
+    parked.delete(sessionId)
+    return entry.payload
+  }
+
+  /** Deliver one payload through `onFlush`, containing sync and async throws. */
+  function deliver(payload: TurnPayload): void {
+    if (stopped) return
+    // One delivery per session at a time. Busy-session pushes merge into one
+    // ordered parked payload, so A busy + B + C becomes one B+C delivery rather
+    // than losing C in a single-slot overwrite.
+    if (running.has(payload.sessionId)) {
+      park(payload)
+      return
+    }
+    running.add(payload.sessionId)
     let result: Promise<void> | void
     try {
       result = options.onFlush(payload)
     } catch (error) {
+      running.delete(payload.sessionId)
       report(error, payload)
       return
     }
-    if (result === undefined || result === null || typeof result.then !== 'function') return
-    running.add(payload.sessionId)
-    const done = (): void => {
+    if (result === undefined || result === null || typeof result.then !== 'function') {
       running.delete(payload.sessionId)
-      const next = parked.get(payload.sessionId)
-      if (next === undefined) return
-      parked.delete(payload.sessionId)
-      deliver(next)
+      const next = takeParked(payload.sessionId)
+      if (next !== undefined && !stopped) deliver(next)
+      return
     }
-    void result.then(done, (error: unknown) => {
-      report(error, payload)
-      done()
-    })
+    const task = (async (): Promise<void> => {
+      try {
+        await result
+      } catch (error) {
+        report(error, payload)
+      }
+      while (!stopped) {
+        const next = takeParked(payload.sessionId)
+        if (next === undefined) break
+        let nextResult: Promise<void> | void
+        try {
+          nextResult = options.onFlush(next)
+        } catch (error) {
+          report(error, next)
+          continue
+        }
+        if (nextResult === undefined || nextResult === null || typeof nextResult.then !== 'function') {
+          continue
+        }
+        try {
+          await nextResult
+        } catch (error) {
+          report(error, next)
+        }
+      }
+    })()
+    active.add(task)
+    const cleanup = (): void => {
+      active.delete(task)
+      running.delete(payload.sessionId)
+    }
+    void task.then(cleanup, cleanup)
   }
 
   /** Arm a fresh timer for one session. */
   function schedule(sessionId: string): ReturnType<typeof setTimeout> {
     return scheduler.setTimeout(() => {
+      if (stopped) return
       const entry = pending.get(sessionId)
       if (entry === undefined) return
       pending.delete(sessionId)
@@ -318,14 +550,34 @@ export function createTurnQueue(options: TurnQueueOptions): TurnQueue {
     if (stopped) return
     const detached = detachPayload(payload)
     if (detached === undefined) return
+    // A busy session has no quiet-period signal yet: park immediately so every
+    // turn that arrives before A settles is merged into the same B+C payload.
+    if (running.has(detached.sessionId)) {
+      park(detached)
+      return
+    }
+    const bytes = payloadBytes(detached)
+    const usage = bufferedUsage(detached.sessionId)
+    if (usage.turns + 1 > maxBufferedTurns || usage.bytes + bytes > maxBufferedBytes) {
+      reportOverflow(
+        detached.sessionId,
+        'pending',
+        usage.turns + 1,
+        usage.bytes + bytes,
+        bytes,
+      )
+      return
+    }
     const existing = pending.get(detached.sessionId)
     if (existing !== undefined) {
       disarm(existing)
       mergeInto(existing.payload, detached)
+      existing.turns += 1
+      existing.bytes += bytes
       existing.timer = schedule(detached.sessionId)
       return
     }
-    const entry: PendingTurn = { payload: detached }
+    const entry: PendingTurn = { payload: detached, turns: 1, bytes }
     entry.timer = schedule(detached.sessionId)
     pending.set(detached.sessionId, entry)
   }
@@ -348,11 +600,46 @@ export function createTurnQueue(options: TurnQueueOptions): TurnQueue {
     deliver(entry.payload)
   }
 
-  function stop(): void {
+  function stop(): Promise<TurnQueueStopResult> {
+    if (stopPromise !== undefined) return stopPromise
     stopped = true
     for (const entry of pending.values()) disarm(entry)
     pending.clear()
     parked.clear()
+    const inFlight = [...active]
+    if (inFlight.length === 0) {
+      stopPromise = Promise.resolve({ timedOut: false, inFlight: 0 })
+      return stopPromise
+    }
+    stopPromise = new Promise<TurnQueueStopResult>((resolve) => {
+      let settled = false
+      const finish = (timedOut: boolean): void => {
+        if (settled) return
+        settled = true
+        scheduler.clearTimeout(timer)
+        const result = { timedOut, inFlight: active.size }
+        if (timedOut) {
+          try {
+            if (options.onStopTimeout !== undefined) options.onStopTimeout(result)
+            else {
+              console.warn(
+                `[dsh-memory-pro] extraction queue stop timed out after ${stopTimeoutMs}ms; ` +
+                  `${result.inFlight} delivery chain(s) are still running`,
+              )
+            }
+          } catch {
+            // A broken observer must not prevent the bounded stop from returning.
+          }
+        }
+        resolve(result)
+      }
+      const timer = scheduler.setTimeout(() => finish(true), stopTimeoutMs)
+      void Promise.allSettled(inFlight).then(
+        () => finish(false),
+        () => finish(false),
+      )
+    })
+    return stopPromise
   }
 
   return {
@@ -600,12 +887,15 @@ export function createTurnCollector(deps: TurnCollectorDeps): {
       const text = built.text.trim()
       if (text === '') return
       const forceKeep = keepOpen
+      const forceKeepMessageIds = forceKeep
+        ? built.turns.flatMap((turn) => (turn.id === undefined ? [] : [turn.id]))
+        : []
 
       const header = session?.header
       const agentId = nonEmptyString(agent.id)
       // The header cwd is the platform's native spelling; the turn carries the
       // canonical project key so extraction, injection and retrieval all address
-      // the same project.
+      // the same project (R14a).
       const rawCwd = nonEmptyString(header?.cwd)
       let projectKey: string | undefined
       if (rawCwd !== undefined) {
@@ -623,7 +913,7 @@ export function createTurnCollector(deps: TurnCollectorDeps): {
         scopeHint: projectKey === undefined ? 'user' : 'project',
         ...(agentId === undefined ? {} : { agentId }),
         ...(projectKey === undefined ? {} : { projectKey }),
-        ...(forceKeep ? { forceKeep: true } : {}),
+        ...(forceKeepMessageIds.length > 0 ? { forceKeepMessageIds } : {}),
       })
     } catch {
       // Never let one unreadable payload disturb the turn boundary.

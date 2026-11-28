@@ -15,20 +15,26 @@ import type { PluginConfig } from './config.ts'
 import type { DreamStats } from './dream/mechanical.ts'
 import { createDreamRunner, createDreamScheduler, type DreamTimer } from './dream/scheduler.ts'
 import { runSemantic, type SemanticConfig, type SemanticStats } from './dream/semantic.ts'
-import { createTurnCollector, createTurnQueue, readAgentMessages, type TurnPayload } from './events.ts'
-import { MEMORY_USAGE_TEXT, createInjector, type PreStepDecision } from './inject.ts'
+import {
+  createTurnCollector,
+  createTurnQueue,
+  isForceKeepCandidate,
+  readAgentMessages,
+  type TurnPayload,
+} from './events.ts'
+import { MEMORY_USAGE_TEXT, createInjector, isSubagent, type PreStepDecision } from './inject.ts'
 import { createEmbedder, type Embedder } from './model/embedding.ts'
 import { admitByGrounding, withoutConstructedReality } from './model/admission.ts'
 import { canMergeInto } from './model/kind-policy.ts'
 import { buildExtractionUserText, type ExtractionTurn } from './model/prompts.ts'
 import { decideAdmission, decideDedup, type CandidateRef, type DedupDecision } from './model/dedupe.ts'
+import { createExtractor, MAX_TAG_CHARS, MAX_TAGS, type Candidate, type LlmJsonGenerator } from './model/extractor.ts'
 import {
-  createExtractor,
-  MAX_TAG_CHARS,
-  MAX_TAGS,
-  type Candidate,
-  type LlmJsonGenerator,
-} from './model/extractor.ts'
+  buildMemoryProvenance,
+  createDecisionEvidenceIds,
+  createEvidenceId,
+  resolveEvidence,
+} from './model/evidence.ts'
 import { createReranker } from './model/rerank.ts'
 import { renderProjectBlock, type ProjectBlock } from './project/block.ts'
 import {
@@ -58,11 +64,18 @@ import { recordAudit } from './store/audit.ts'
 import { openDb, resolveDataDir } from './store/db.ts'
 import { searchFts } from './store/fts.ts'
 import { loadMemoriesByIds } from './store/hits.ts'
-import { hasExtractedTurn, recordExtractedTurn, setWatermark, watermarkOf } from './store/turns.ts'
+import {
+  hasExtractedTurn,
+  recordEmptyExtraction,
+  recordExtractedTurn,
+  setWatermark,
+  watermarkOf,
+} from './store/turns.ts'
 import {
   addMemoryLink,
   applyMerge,
   archiveMemory,
+  clearMemoryVector,
   getMemory,
   saveMemory,
   saveMemoryWithVector,
@@ -72,7 +85,7 @@ import {
   type SaveMemoryInput,
 } from './store/memories.ts'
 import { countVaultEntries } from './store/vault.ts'
-import { registerMemoryTools, type VaultToolsOptions } from './tools.ts'
+import { createMemoryTools, type VaultToolsOptions } from './tools.ts'
 import { createMemoryRemote, type VaultSession, type VaultStatusView } from './remote.ts'
 import { applySettingsOverrides, readSettingsOverrides } from './remote.ts'
 import { applyRevivals } from './tiers.ts'
@@ -166,6 +179,23 @@ function pipelineConfigOf(config: PluginConfig): PipelineConfig {
     blendWeight: config.rerank.blendWeight,
     hitDedupWindowMinutes: config.tiers.hitDedupWindowMinutes,
   }
+}
+
+/** Whether the resolved access block differs from the trusted desktop defaults. */
+function hasCustomAccess(config: PluginConfig): boolean {
+  const access = config.access
+  const fullScopes = (values: readonly string[]): boolean => {
+    const set = new Set(values)
+    return set.size === values.length && ['global', 'user', 'project'].every((scope) => set.has(scope))
+  }
+  return (
+    !fullScopes(access.readScopes) ||
+    !fullScopes(access.writeScopes) ||
+    !access.allowDelete ||
+    !access.allowUpdate ||
+    !access.allowImport ||
+    !access.allowExport
+  )
 }
 
 /**
@@ -301,7 +331,7 @@ interface RetrievalRuntime {
  * @param db Open memory database.
  * @param config Validated plugin configuration.
  * @param ctx Plugin context used to resolve credentials lazily.
- * @param coldIndex Optional L3 vector mirror; omitted when the
+ * @param coldIndex Optional L3 vector mirror (Task 19/M8); omitted when the
  *   feature is disabled.
  * @returns The pipeline, embedder and vector index every reader shares.
  */
@@ -452,7 +482,7 @@ function warnExtraction(ctx: Context, message: string, error?: unknown): void {
 let pluginLogger: RuntimeLogger | undefined
 
 /**
- * Structural view of one host slash-command registration.
+ * Structural view of one host slash-command registration (design §7 UI, M4).
  *
  * The commands service belongs to the interactive host and is not one of this
  * plugin's required injections, so it is discovered through `ctx.get` and its
@@ -558,7 +588,7 @@ function countOf(value: unknown): number {
 }
 
 /**
- * One-line store summary printed by `/memory`.
+ * One-line store summary printed by `/memory` (design §7.3 report surface).
  *
  * @param db Open memory database.
  * @returns Active memory totals by tier plus the latest dream run.
@@ -739,6 +769,8 @@ interface PreparedWrite {
   vector: Float32Array | undefined
   /** Existing row a `MERGE`/`SUPERSEDE` targets, when it still exists. */
   target: MemoryRow | undefined
+  /** Writer source for a newly created row. */
+  writeSource?: string
 }
 
 /** Everything one extracted batch needs to be written. */
@@ -765,6 +797,8 @@ interface PersistDeps {
   similarity: SimilarityRuntime | null
   /** Generator used for dedupe decisions (the extraction route). */
   generate: LlmJsonGenerator
+  /** Writer source recorded on new rows; empty preserves the store default. */
+  writeSource?: string
   /** v0.2 write policy: ACP workers may only add project-scoped memories. */
   writePolicy?: { projectOnly: boolean }
   /**
@@ -818,12 +852,21 @@ function scopeOf(payload: TurnPayload): { scope: MemoryScope; projectKey: string
  * @returns The provenance object stored in the JSON column.
  */
 function provenanceOf(candidate: Candidate, payload: TurnPayload): Record<string, unknown> {
-  return {
+  const decisionIds = candidate.kind === 'decision' ? createDecisionEvidenceIds() : undefined
+  const evidenceId = candidate.evidenceId ?? decisionIds?.evidenceId ?? createEvidenceId()
+  return buildMemoryProvenance({
     sessionId: payload.sessionId,
     messageIds: payload.messageIds,
-    ...(candidate.grounding === undefined ? {} : { grounding: candidate.grounding }),
+    evidence: candidate.evidence,
+    l2: candidate.l2,
+    grounding: candidate.grounding,
+    evidenceId,
+    ...(candidate.kind === 'decision'
+      ? { decisionId: candidate.decisionId ?? decisionIds?.decisionId }
+      : {}),
     ...(candidate.basis === undefined ? {} : { speaker: candidate.basis }),
-  }
+    summaryUpdatedAt: nowMs(),
+  })
 }
 
 /**
@@ -836,15 +879,57 @@ function provenanceOf(candidate: Candidate, payload: TurnPayload): Record<string
  * @param payload The flushed turn.
  * @returns The message id, or `undefined` when the host supplied none.
  */
-function turnKeyOf(payload: TurnPayload): string | undefined {
-  for (let index = payload.messages.length - 1; index >= 0; index -= 1) {
-    const message = payload.messages[index]
-    if (message?.role !== 'user') continue
-    const id = typeof message.id === 'string' ? message.id : ''
-    if (id !== '') return id
-    break
+function turnKeysOf(payload: TurnPayload): string[] {
+  const keys: string[] = []
+  for (const message of payload.messages) {
+    if (message.role !== 'user' || typeof message.id !== 'string' || message.id === '') continue
+    if (!keys.includes(message.id)) keys.push(message.id)
   }
-  return undefined
+  return keys
+}
+
+function turnKeyOf(payload: TurnPayload): string | undefined {
+  return turnKeysOf(payload).at(-1)
+}
+
+/** Drop already-claimed turns from a merged payload while preserving causal order. */
+export function filterUnclaimedTurns(db: DatabaseSync, payload: TurnPayload): TurnPayload | undefined {
+  const watermark = watermarkOf(db, payload.sessionId)
+  const userIds = payload.messages.flatMap((message) =>
+    message.role === 'user' && typeof message.id === 'string' && message.id !== '' ? [message.id] : [],
+  )
+  const claimed = new Set(userIds.filter((id) => hasExtractedTurn(db, id) || watermark === id))
+  const messages: ExtractionTurn[] = []
+  let include = false
+  let hasUser = false
+  for (const message of payload.messages) {
+    if (message.role === 'user') {
+      const id = typeof message.id === 'string' ? message.id : ''
+      include = id === '' || !claimed.has(id)
+      if (include) hasUser = true
+    }
+    if (include) messages.push(message)
+  }
+  if (!hasUser) return undefined
+  const ranges = userIds.flatMap((id, index) => {
+    const start = payload.messageIds.indexOf(id)
+    if (start < 0) return []
+    const next = userIds[index + 1]
+    const end = next === undefined ? payload.messageIds.length : payload.messageIds.indexOf(next)
+    return [{ id, start, end: end < 0 ? payload.messageIds.length : end }]
+  })
+  const messageIds = ranges
+    .filter((range) => !claimed.has(range.id))
+    .flatMap((range) => payload.messageIds.slice(range.start, range.end))
+  const forceKeepMessageIds = payload.forceKeepMessageIds?.filter((id) => messageIds.includes(id))
+  return {
+    ...payload,
+    text: messages.filter((message) => message.role === 'user').map((message) => message.text).join('\n'),
+    messages,
+    messageIds,
+    thresholdMessageIds: [...payload.messageIds],
+    ...(forceKeepMessageIds === undefined ? {} : { forceKeepMessageIds }),
+  }
 }
 
 /**
@@ -861,13 +946,15 @@ function memoryInputOf(
   payload: TurnPayload,
   scope: MemoryScope,
   projectKey: string | undefined,
+  source: string | undefined,
 ): SaveMemoryInput {
+  const evidence = resolveEvidence(candidate)
   return {
     scope,
     kind: candidate.kind,
     l0: candidate.l0,
     l1: candidate.l1,
-    ...(candidate.l2 === undefined ? {} : { l2: candidate.l2 }),
+    ...(evidence === undefined ? {} : { l2: evidence.text }),
     ...(projectKey === undefined ? {} : { projectKey }),
     tags: candidate.tags,
     importance: candidate.importance,
@@ -875,6 +962,10 @@ function memoryInputOf(
     provenance: provenanceOf(candidate, payload),
     ...(candidate.basis === undefined ? {} : { basis: candidate.basis }),
     ...(scope === 'project' ? { role: 'project' as const } : {}),
+    ...(source === undefined || source.trim() === '' ? {} : { source: source.trim() }),
+    // Semantic summaries and their original evidence are both searchable;
+    // automatic injection still renders only the summary fields.
+    indexBody: true,
   }
 }
 
@@ -897,7 +988,7 @@ function createMemoryRow(
   projectKey: string | undefined,
   signature: string,
 ): string {
-  const input = memoryInputOf(write.candidate, payload, scope, projectKey)
+  const input = memoryInputOf(write.candidate, payload, scope, projectKey, write.writeSource)
   if (write.vector === undefined) return saveMemory(db, input)
   return saveMemoryWithVector(db, input, encodeVector(write.vector), signature)
 }
@@ -1072,7 +1163,7 @@ function applyPreparedWrite(
   now: number,
 ): void {
   const { candidate, decision, target } = write
-  const forceKeep = payload.forceKeep === true
+  const forceKeep = isForceKeepCandidate(payload, candidate.grounding, payload.messages)
 
   if (decision.action === 'CREATE') {
     const id = createMemoryRow(db, write, payload, scope, projectKey, signature)
@@ -1137,9 +1228,8 @@ function applyPreparedWrite(
     const applied = applyMerge(db, target.id, {
       l0: decision.mergedL0 ?? candidate.l0,
       l1: decision.mergedL1 ?? candidate.l1,
-      // A candidate that carries full text is better evidence than the row's
-      // old one; without it the stored text survives the merge.
-      ...(candidate.l2 === undefined ? {} : { l2: candidate.l2 }),
+      // Original evidence on the target is immutable. A merge versions only
+      // the summary layer; incoming quotes remain append-only provenance.
       tags: mergedTagsOf(target.tags, decision.tags, candidate.tags),
       importance: Math.max(target.importance, candidate.importance),
       provenanceAppend: {
@@ -1165,10 +1255,13 @@ function applyPreparedWrite(
       })
       return
     }
-    // The stored vector described the text before the merge; replacing it with
-    // the candidate's vector keeps the row searchable under its new content.
+    // The stored vector described the text before the merge. Replace it with
+    // the final summary's embedding, or clear it when no embedding is available;
+    // leaving the old vector beside new text is never a valid state.
     if (write.vector !== undefined) {
       setMemoryVector(db, target.id, encodeVector(write.vector), signature)
+    } else {
+      clearMemoryVector(db, target.id)
     }
     recordAudit(db, {
       actor: AUDIT_ACTOR,
@@ -1199,17 +1292,21 @@ function applyPreparedWrite(
 }
 
 /**
- * Record a turn as extracted.
+ * Claim one turn inside the caller's open `BEGIN IMMEDIATE` transaction.
  *
- * `extracted_turns` and `session_watermarks` answer "has this turn been read already", so the
- * record and the rows it describes belong together: a record that outlives a failed write drops
- * the turn, and rows that outlive a failed record are extracted a second time. Call this inside
- * the write transaction when there is one, and on its own when the turn produced no rows.
- *
- * @param db Open database.
- * @param turnKey Turn identity, or `undefined` when the host supplied no message id.
- * @param sessionId Session the turn belongs to.
- * @param at Commit time, epoch milliseconds; defaults to now.
+ * The insert is deliberately the first write of an extraction transaction. A
+ * conflict means another process already committed this turn, so the caller
+ * must commit no memory rows and skip the batch.
+ */
+function claimTurns(db: DatabaseSync, turnKeys: readonly string[], sessionId: string, at: number): boolean {
+  for (const turnKey of turnKeys) {
+    if (!recordExtractedTurn(db, turnKey, sessionId, at)) return false
+  }
+  return true
+}
+
+/**
+ * Record a successful turn watermark inside the transaction that claimed it.
  */
 function markTurnExtracted(
   db: DatabaseSync,
@@ -1218,8 +1315,21 @@ function markTurnExtracted(
   at: number = nowMs(),
 ): void {
   if (turnKey === undefined) return
-  recordExtractedTurn(db, turnKey, sessionId, at)
   setWatermark(db, sessionId, turnKey, at)
+}
+
+/**
+ * Commit a legitimate empty extraction atomically with its turn claim.
+ *
+ * A conflict is a successful no-op: another process completed the same turn.
+ * Unexpected failures roll back both tables so the turn remains retryable.
+ */
+function completeEmptyExtraction(
+  db: DatabaseSync,
+  turnKeys: readonly string[],
+  sessionId: string,
+): boolean {
+  return recordEmptyExtraction(db, { sessionId, turnKeys, at: nowMs() })
 }
 
 /**
@@ -1250,6 +1360,11 @@ function applyPreparedWrites(
   const now = nowMs()
   db.exec('BEGIN IMMEDIATE')
   try {
+    const turnKeys = turnKeysOf(payload)
+    if (!claimTurns(db, turnKeys, payload.sessionId, now)) {
+      db.exec('ROLLBACK')
+      return
+    }
     for (const write of prepared) {
       applyPreparedWrite(db, write, payload, scope, projectKey, signature, now)
     }
@@ -1268,7 +1383,7 @@ function applyPreparedWrites(
 /**
  * Run the admission/dedupe/write pipeline of one finished turn.
  *
- * Order matters and mirrors: the caller has already replaced
+ * Order matters and mirrors design §8.1: the caller has already replaced
  * secrets, the extractor has returned candidates, admission drops the weak ones,
  * every admitted candidate is embedded and compared with the same scope, the
  * dedupe model classifies it, and only then does one transaction write the
@@ -1282,11 +1397,10 @@ function applyPreparedWrites(
  */
 async function persistCandidates(deps: PersistDeps): Promise<void> {
   const { db, ctx, payload, candidates, admittedMessages, extraction, similarity, generate } = deps
-  void admittedMessages
-  // A trigger word outranks the extractor's own noise verdict for the whole
-  // turn and raises the importance floor. The mapped copy is only used for
-  // admission: `memoryInputOf` builds the stored input field by field, so
-  // `keep` never leaks into the store.
+  // A trigger word outranks the extractor's own noise verdict only for the
+  // message range that authorized it. The mapped copy is used for admission;
+  // `memoryInputOf` builds the stored input field by field, so `keep` never
+  // leaks into the store.
   // Every candidate must quote something the model was actually given. The collector already
   // filtered by `role`, so this is not a speaker question any more — it is "did you copy this
   // from the input", and a quote invented or carried over from another turn fails here.
@@ -1297,34 +1411,36 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
   // model was told they describe reality. A hypothetical wearing `preference` reads back as
   // fact, and no quote check can tell it apart — the words really were the user's.
   const grounded = withoutConstructedReality(
-    admitByGrounding(candidates, deps.admittedMessages, {
-      explicitlyRequested: payload.forceKeep === true,
-    }),
+    candidates.flatMap((candidate) =>
+      admitByGrounding([candidate], admittedMessages, {
+        explicitlyRequested: isForceKeepCandidate(
+          payload,
+          candidate.grounding,
+          admittedMessages,
+        ),
+      }),
+    ),
   )
-  // forceKeep raises the importance floor and overrides the extractor's own keep verdict. It
-  // does not bypass grounding: "记住这个" is an instruction to remember, not permission to
-  // remember things the user never said.
-  const considered =
-    payload.forceKeep === true
-      ? grounded.map((candidate) => ({
-          ...candidate,
-          keep: true,
-          importance: Math.max(candidate.importance, 0.7),
-        }))
-      : grounded
+  // Force-keep is turn/message scoped. A merged batch cannot let one turn's
+  // explicit "remember this" authorize another turn's candidates.
+  const considered = grounded.map((candidate) =>
+    isForceKeepCandidate(payload, candidate.grounding, deps.admittedMessages)
+      ? { ...candidate, keep: true, importance: Math.max(candidate.importance, 0.7) }
+      : candidate,
+  )
   const admitted = considered.filter((candidate) =>
     decideAdmission(candidate, extraction.admission),
   )
   if (admitted.length === 0) {
-    // A response of `{"memories":[]}` means "nothing worth remembering", not a failure. Recording
-    // the turn here keeps the rest of it from re-calling the model on every turn-stopping.
-    markTurnExtracted(db, deps.turnKey, payload.sessionId)
+    // A response of `{"memories":[]}` means "nothing worth remembering", not a failure. The
+    // claim and watermark commit together so retries cannot re-call the model for this turn.
+    completeEmptyExtraction(db, turnKeysOf(payload), payload.sessionId)
     return
   }
 
   const { scope, projectKey } = scopeOf(payload)
   if (deps.writePolicy?.projectOnly === true && scope !== 'project') {
-    markTurnExtracted(db, deps.turnKey, payload.sessionId)
+    completeEmptyExtraction(db, turnKeysOf(payload), payload.sessionId)
     return
   }
   const topK =
@@ -1382,11 +1498,29 @@ async function persistCandidates(deps: PersistDeps): Promise<void> {
         ? undefined
         : getMemory(db, decided.targetId)
     const resolved = usableDecision(decided, target)
+    if (resolved.decision.action === 'MERGE') {
+      // The target vector must describe the final merged summary, not the
+      // incoming candidate. A failed re-embed is represented by `undefined` and
+      // clears the old vector inside the write transaction.
+      vector = undefined
+      if (similarity !== null) {
+        try {
+          const values = await similarity.embedder.embedOne(
+            `${resolved.decision.mergedL0 ?? candidate.l0}\n${resolved.decision.mergedL1 ?? candidate.l1}`,
+            { inputType: 'document' },
+          )
+          vector = new Float32Array(values)
+        } catch (error) {
+          if (similarityFailure === undefined) similarityFailure = error
+        }
+      }
+    }
     prepared.push({
       candidate,
       decision: resolved.decision,
       vector,
       target: resolved.target,
+      writeSource: deps.writeSource,
     })
   }
 
@@ -1433,15 +1567,17 @@ export interface ApplyDeps {
   /** Vault capture used to store detected secrets before extraction sees them. */
   autoCaptureHook?: AutoCaptureHook
   /**
-   * Vault runtime built by the host ( after unlock, or a test double). Omitted
+   * Vault runtime built by the host (T16 after unlock, or a test double). Omitted
    * means the plugin creates its own lazy keyguard-backed runtime, which starts
-   * locked.
+   * locked (R16a).
    */
   vaultRuntime?: VaultRuntime
   /** Fetch implementation for `vault_use`; tests inject a fake. */
   vaultFetchImpl?: typeof fetch
   /** Test-only scrypt cost override for keyguard init/unlock and vault export/import. */
   vaultScrypt?: Pick<ScryptParams, 'N' | 'r' | 'p'>
+  /** Test-only project scanner seam; production uses the real bounded scanner. */
+  projectScan?: typeof scanProject
   /**
    * Timer primitives for the dream scheduler. Production resolves the host
    * timer service (`ctx.timer`); tests inject a fake timer or omit both, in
@@ -1471,6 +1607,32 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   pluginLogger = createRuntimeLogger({ dir: join(dataDir, 'logs') })
   pluginLogger.info('plugin starting', { dataDir })
   const lockPath = join(dataDir, 'memory.lock')
+  /** Set once unload begins; background schedulers refuse new work after this. */
+  let stopping = false
+  const stopController = new AbortController()
+  const projectStopController = new AbortController()
+  const DRAIN_TIMEOUT_MS = 5_000
+  let activeCalls = 0
+  let callsDrained: Promise<void> = Promise.resolve()
+  let resolveCallsDrained: (() => void) | undefined
+  const startCall = (): void => {
+    activeCalls += 1
+    if (activeCalls === 1) {
+      callsDrained = new Promise((resolve) => {
+        resolveCallsDrained = resolve
+      })
+    }
+  }
+  const endCall = (): void => {
+    activeCalls -= 1
+    if (activeCalls === 0) {
+      resolveCallsDrained?.()
+      resolveCallsDrained = undefined
+    }
+  }
+  const waitForCalls = async (): Promise<void> => {
+    while (activeCalls > 0) await callsDrained
+  }
 
   // Settings saved from the Web settings page are persisted in
   // `meta.settings_overrides` and the page promises they take effect after a
@@ -1496,6 +1658,25 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   if ('enabled' in config.dream.semantic) {
     pluginLogger?.warn('dream.semantic.enabled is deprecated; use dream.semantic.mode')
   }
+  const removedConfigFields: Array<[string, unknown]> = [
+    ['injection.threadIdleHours', (config.injection as Record<string, unknown>).threadIdleHours],
+    ['extraction.thinking', (config.extraction as Record<string, unknown>).thinking],
+    ['extraction.captureAssistant', (config.extraction as Record<string, unknown>).captureAssistant],
+    ['vault.passphraseCacheHours', (config.vault as Record<string, unknown>).passphraseCacheHours],
+    ['vault.revealRequiresApproval', (config.vault as Record<string, unknown>).revealRequiresApproval],
+    ['vault.useAllowlistRequired', (config.vault as Record<string, unknown>).useAllowlistRequired],
+  ]
+  for (const [field, value] of removedConfigFields) {
+    if (value === undefined) continue
+    pluginLogger?.warn(
+      field.startsWith('vault.')
+        ? `${field} is deprecated and ignored; vault disclosure approval and allowlist checks remain mandatory`
+        : `${field} is deprecated and ignored`,
+    )
+  }
+  if (config.injection.decisions.enabled) {
+    pluginLogger?.warn('injection.decisions.enabled is not supported in v0.8.0; the channel remains disabled')
+  }
   pluginLogger.info('plugin loaded', {
     dataDir,
     appliedOverrides: effective.applied.length,
@@ -1507,7 +1688,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     l1MaxTokens: config.injection.l1MaxTokens,
   })
 
-  // Optional L3 vector mirror. `retrieval.cold.enabled` is off by
+  // Optional L3 vector mirror (Task 19/M8). `retrieval.cold.enabled` is off by
   // default, so a bare install never imports the native dependency and never
   // writes a mirror. Only LanceDB is served by retrieval: the pipeline keeps the
   // exact SQLite L3 scan for every other backend, so `auto` without the package
@@ -1555,9 +1736,9 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     coldIndex = createLazyColdIndex('lancedb', () => load)
   }
 
-  // Encrypted vault. The keyguard instance is created on first
+  // Encrypted vault (design §11, T15). The keyguard instance is created on first
   // use: loading the plugin never reads `vault-key.json` or spawns a protector,
-  // and the vault starts locked. 's unlock UI calls into this runtime;
+  // and the vault starts locked (R16a). T16's unlock UI calls into this runtime;
   // `deps.vaultRuntime` lets the UI (and tests) inject an unlocked one.
   const vaultEnabled = config.vault.enabled !== false
   const vaultConfig: VaultConfig = {
@@ -1603,7 +1784,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
    * The service may be mounted after this plugin applies; a value captured once
    * here would make `vault_reveal`/`vault_export`/`vault_delete` permanently
    * report `approval-unavailable`. A throwing lookup fails closed like an absent
-   * service.
+   * service (R17a).
    */
   const approvalService = (): VaultApproval | undefined => {
     try {
@@ -1618,13 +1799,18 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     ? {
         runtime: vaultRuntime,
         approval: approvalService,
+        use: {
+          allowPrivateNetworks: config.vault.use.allowPrivateNetworks,
+          allowedCidrs: config.vault.use.allowedCidrs,
+        },
+        importLimits: config.vault.importLimits,
         ...(deps.vaultFetchImpl === undefined ? {} : { fetchImpl: deps.vaultFetchImpl }),
         ...(deps.vaultScrypt === undefined ? {} : { scrypt: deps.vaultScrypt }),
       }
     : { runtime: null }
 
   /**
-   * Public vault state for the Host Remote settings view.
+   * Public vault state for the Host Remote settings view (T16).
    *
    * Only status flags and the protector kind travel: no key material, no
    * passphrase, no key-file path. A status read never instantiates the keyguard,
@@ -1651,7 +1837,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   }
 
   /**
-   * The one vault session every path shares.
+   * The one vault session every path shares (T17).
    *
    * The Remote's unlock/lock calls, the `vault_*` tools and automatic capture
    * all delegate to the same `vaultRuntime` (the lazily created keyguard in
@@ -1693,13 +1879,23 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       fingerprintVaultSecret(vaultRuntime, secret),
   }
 
-  // Project knowledge index (). Root registration,
+  // Project knowledge index (T13, design §10/§19.1-7). Root registration,
   // background refresh and block rendering live beside the injector because both
   // the pre-step and `/memory project` need them; none of it touches a model.
   const projectConfig = config.project
   const projectEnabled = projectConfig.enabled !== false
-  /** Last refresh attempt per normalized root, for the `refreshMinutes` rule. */
+  const projectScanner = deps.projectScan ?? scanProject
+  /** Last successful refresh per normalized root, for the `refreshMinutes` rule. */
   const projectLastRefresh = new Map<string, number>()
+  /** One in-flight refresh per root; concurrent callers share the same promise. */
+  const projectRefreshes = new Map<string, Promise<ProjectRootRefresh>>()
+
+  interface ProjectRootRefresh {
+    indexed: number
+    errors: string[]
+    warnings: string[]
+    stats?: ProjectSyncStats
+  }
 
   /**
    * Register the project of one agent and report its normalized key.
@@ -1725,7 +1921,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
    * @returns The block, or `null` when disabled, keyless or unindexed.
    */
   const projectBlockFor = async (agent: unknown): Promise<ProjectBlock | null> => {
-    // the injection master switch covers both blocks. A disabled injector
+    // R14c: the injection master switch covers both blocks. A disabled injector
     // must not still append a project segment to the step.
     if (config.injection.enabled === false) return null
     if (!projectEnabled || config.injection.includeProjectIndex === false) return null
@@ -1751,36 +1947,114 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   }
 
   /**
-   * Refresh one set of roots now and stamp the staleness clock.
+   * Refresh one normalized root, sharing any in-flight refresh for that root.
    *
-   * @param roots Roots to refresh; normalized and deduplicated.
-   * @param signal Optional cancellation forwarded to the refresh.
-   * @returns Indexed-row and error counts of the refresh.
+   * Each root owns its success timestamp and failure result. The promise is
+   * tracked until it settles so unload can wait before closing SQLite.
    */
+  const refreshProjectRoot = (
+    root: string,
+    signal?: AbortSignal,
+    manual = false,
+  ): Promise<ProjectRootRefresh> => {
+    if (stopping || !projectEnabled) {
+      return Promise.resolve({ indexed: 0, errors: [], warnings: [] })
+    }
+    const effectiveSignal = signal === undefined
+      ? projectStopController.signal
+      : AbortSignal.any([signal, projectStopController.signal])
+    let projectKey: string
+    try {
+      projectKey = normalizeProjectKey(root)
+    } catch (error) {
+      return Promise.resolve({
+        indexed: 0,
+        errors: [error instanceof Error ? error.message : String(error)],
+        warnings: [],
+      })
+    }
+    const existing = projectRefreshes.get(projectKey)
+    if (existing !== undefined) return existing
+
+    let task: Promise<ProjectRootRefresh>
+    task = (async (): Promise<ProjectRootRefresh> => {
+      try {
+        if (manual) {
+          const scanned = await projectScanner(root, {
+            maxFiles: projectConfig.maxFiles,
+            maxFileBytes: projectConfig.maxFileBytes,
+            gitignore: projectConfig.gitignore,
+            ignoreDirs: projectConfig.ignoreDirs,
+            signal: effectiveSignal,
+          })
+          const stats = await syncProjectIndex(db, {
+            projectKey,
+            root,
+            files: scanned.files,
+            skipped: scanned.skipped,
+            truncated: scanned.truncated,
+            incomplete: scanned.incomplete,
+            unreadable: scanned.unreadable,
+          })
+          return {
+            indexed: stats.added + stats.updated,
+            errors: [],
+            warnings: stats.warnings,
+            stats,
+          }
+        }
+        return await refreshProjects(db, {
+          roots: [projectKey],
+          scan: projectScanner,
+          config: {
+            maxFiles: projectConfig.maxFiles,
+            maxFileBytes: projectConfig.maxFileBytes,
+            gitignore: projectConfig.gitignore,
+            ignoreDirs: projectConfig.ignoreDirs,
+          },
+          signal: effectiveSignal,
+        })
+      } catch (error) {
+        return {
+          indexed: 0,
+          errors: [error instanceof Error ? error.message : String(error)],
+          warnings: [],
+        }
+      }
+    })()
+      .then((result) => {
+        // A stamp records a successful scan for this root only. A failed root is
+        // retried on the next pre-step without delaying any sibling root.
+        if (result.errors.length === 0) projectLastRefresh.set(projectKey, nowMs())
+        return result
+      })
+      .finally(() => {
+        if (projectRefreshes.get(projectKey) === task) projectRefreshes.delete(projectKey)
+      })
+    projectRefreshes.set(projectKey, task)
+    return task
+  }
+
+  /** Refresh several roots independently and aggregate their reports. */
   const refreshProjectRoots = async (
     roots: readonly string[],
     signal?: AbortSignal,
   ): Promise<{ indexed: number; errors: string[]; warnings: string[] }> => {
-    if (!projectEnabled || roots.length === 0) return { indexed: 0, errors: [], warnings: [] }
-    const normalized = [...new Set(roots.map((root) => normalizeProjectKey(root)))]
-    const result = await refreshProjects(db, {
-      roots: normalized,
-      scan: scanProject,
-      config: {
-        maxFiles: projectConfig.maxFiles,
-        maxFileBytes: projectConfig.maxFileBytes,
-        gitignore: projectConfig.gitignore,
-        ignoreDirs: projectConfig.ignoreDirs,
-      },
-      signal,
-    })
-    const at = nowMs()
-    // A stamp records a *successful* scan: a failed refresh must be retried on
-    // the next pre-step instead of waiting out the whole refresh window.
-    if (result.errors.length === 0) {
-      for (const root of normalized) projectLastRefresh.set(root, at)
+    if (stopping || !projectEnabled || roots.length === 0) {
+      return { indexed: 0, errors: [], warnings: [] }
     }
-    return result
+    const normalized = [...new Set(roots.map((root) => normalizeProjectKey(root)))]
+    const results = await Promise.all(normalized.map((root) => refreshProjectRoot(root, signal)))
+    return {
+      indexed: results.reduce((sum, result) => sum + result.indexed, 0),
+      errors: results.flatMap((result) => result.errors),
+      warnings: results.flatMap((result) => result.warnings),
+    }
+  }
+
+  /** Wait until every project refresh that was in flight at unload has settled. */
+  const waitForProjectRefreshes = async (): Promise<void> => {
+    await Promise.allSettled([...projectRefreshes.values()])
   }
 
   /**
@@ -1792,7 +2066,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
    * rather than hidden for a whole `refreshMinutes` window.
    */
   const scheduleStaleProjectRefresh = (): void => {
-    if (!projectEnabled) return
+    if (stopping || !projectEnabled) return
     const roots = readProjectRoots(db)
     if (roots.length === 0) return
     const now = nowMs()
@@ -1820,7 +2094,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     (runtime ??= createRetrievalRuntime(db, config, ctx, coldIndex))
   const search = async (input: SearchInput): Promise<SearchOutput> => {
     const output = await retrieval().pipeline.search(input)
-    // An L3 answer revives its memories immediately: the
+    // An L3 answer revives its memories immediately (design §7.1/R10): the
     // pipeline already recorded the hit, this moves the tier back to L2. The
     // answer exists by now, so a failed revival is a warning, never a failure.
     if (output.diagnostics.revivedFromL3.length > 0) {
@@ -1851,45 +2125,19 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       // The project segment is rendered from the index rows of the agent cwd;
       // when the project was never indexed (or is disabled) this is `null`.
       projectBlock: projectBlockFor,
+      ...(hasCustomAccess(config) ? { access: config.access } : {}),
+      writeProjectOnly: config.write.projectOnly,
     },
-    config.injection,
+    {
+      ...config.injection,
+      // The authoritative decision channel is deliberately closed in v0.8.0,
+      // even if a persisted override asks for it.
+      decisions: { ...config.injection.decisions, enabled: false },
+    },
   )
 
-  ctx.effect(() => () => {
-    runtime = null
-    db.close()
-  }, 'dsh-memory-pro: close memory database')
-
-  // The cold mirror can hold a native handle (LanceDB); release it on unload.
-  // `close()` is asynchronous but unloading is not: the call is dispatched and
-  // its rejection swallowed, because a closed optional mirror must never make
-  // the unload path fail.
-  if (coldIndex !== undefined) {
-    const mirror = coldIndex
-    ctx.effect(
-      () => () => {
-        void mirror.close().catch(() => undefined)
-      },
-      'dsh-memory-pro: close the cold vector index',
-    )
-  }
-
-  // plugin unload zeroizes the vault master key. The internally created
-  // keyguard is locked directly — never instantiated just to be locked — and an
-  // injected runtime ( UI after unlock) is locked through its own facade so
-  // the key does not outlive the tools that could use it. Disposal is
-  // last-registered-first, so this runs before the database closes.
-  ctx.effect(
-    () => () => {
-      try {
-        if (deps.vaultRuntime === undefined) keyguardVault?.lock()
-        else deps.vaultRuntime.lock()
-      } catch {
-        // Unloading must not fail because a lock implementation did.
-      }
-    },
-    'dsh-memory-pro: lock the vault on unload',
-  )
+  // Background work is drained by the final unload effect registered after
+  // every producer exists. SQLite must remain open until those producers stop.
 
   // Project roots are learned from live sessions: the first pre-step of a cwd
   // registers it (bounded registry) and schedules a background refresh when the
@@ -1915,13 +2163,13 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
   )
 
   // The host owns the listener's lifetime once the fiber unloads; keeping the
-  // disposer in an effect makes that explicit.
+  // disposer in an effect makes that explicit (R11).
   ctx.effect(
     () => ctx.on('agent/pre-step', injector.handlePreStep),
     'dsh-memory-pro: inject l1 memories',
   )
 
-  // Dream maintenance (): the mechanical phase runs behind a
+  // Dream maintenance (M4, design §12): the mechanical phase runs behind a
   // cross-process lock, triggered daily, after an idle window, or manually via
   // `/memory dream`. The semantic (LLM) phase follows it in the same run. The
   // scheduler only arms timers when the host exposes a timer service (or a test
@@ -1981,6 +2229,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     dream: config.dream,
     now: nowMs,
     logger: dreamLogger,
+    signal: stopController.signal,
     ...(semanticPhase === undefined ? {} : { semantic: semanticPhase }),
     // The L3 mirror is refreshed by the mechanical phase after the tier batch.
     // The signature is read at run time because the embedder is created lazily;
@@ -1999,25 +2248,37 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           coldLimit: coldConfig.maxEntries,
         }),
   })
+  const activeDreamRuns = new Set<Promise<unknown>>()
   const runDreamLogged = async (trigger: Parameters<typeof runDream>[0]) => {
     const startedAt = Date.now()
     pluginLogger?.info('dream run start', { trigger })
+    const task = (async (): Promise<DreamStats> => {
+      try {
+        const stats = await runDream(trigger)
+        pluginLogger?.info('dream run done', {
+          trigger,
+          durationMs: Date.now() - startedAt,
+          stats,
+        })
+        return stats
+      } catch (error) {
+        pluginLogger?.error('dream run failed', {
+          trigger,
+          durationMs: Date.now() - startedAt,
+          error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        })
+        throw error
+      }
+    })()
+    activeDreamRuns.add(task)
     try {
-      const stats = await runDream(trigger)
-      pluginLogger?.info('dream run done', {
-        trigger,
-        durationMs: Date.now() - startedAt,
-        stats,
-      })
-      return stats
-    } catch (error) {
-      pluginLogger?.error('dream run failed', {
-        trigger,
-        durationMs: Date.now() - startedAt,
-        error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-      })
-      throw error
+      return await task
+    } finally {
+      activeDreamRuns.delete(task)
     }
+  }
+  const waitForDreamRuns = async (): Promise<void> => {
+    await Promise.allSettled([...activeDreamRuns])
   }
   const dreamTimer = deps.schedulerTimer ?? hostTimerOf(ctx)
   const dreamScheduler = createDreamScheduler({
@@ -2029,10 +2290,11 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     now: nowMs,
     logger: dreamLogger,
   })
-  ctx.effect(() => () => dreamScheduler.stop(), 'dsh-memory-pro: stop the dream scheduler')
   if (config.dream.enabled && dreamTimer !== undefined) dreamScheduler.start()
+  const runDreamNow = (): Promise<DreamStats | null> =>
+    stopping ? Promise.resolve(null) : dreamScheduler.runNow()
 
-  // Host Remote surface of the client UI: the `memory` namespace backs
+  // Host Remote surface of the client UI (T16/T17): the `memory` namespace backs
   // the settings, memory browser, tier board, vault and dream pages. Structural
   // test contexts implement only the services a test uses and have no Cordis
   // service registry, so the service is mounted only where a real context can
@@ -2050,10 +2312,13 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           vaultSession,
           vaultRuntime,
           scheduler: {
-            runNow: () => dreamScheduler.runNow(),
+            runNow: () => runDreamNow(),
             isRunning: () => dreamScheduler.isRunning(),
           },
           ...(coldIndex === undefined ? {} : { coldIndex }),
+          isStopping: () => stopping,
+          onCallStart: startCall,
+          onCallEnd: endCall,
         })
         // The service registration belongs to this plugin fiber; Cordis removes
         // it when the fiber unloads. The effect states (and owns) that lifetime.
@@ -2125,23 +2390,17 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
                 }
               }
               try {
-                // The scan reads the native cwd; the key only identifies the rows.
-                const scanned = await scanProject(cwd, {
-                  maxFiles: projectConfig.maxFiles,
-                  maxFileBytes: projectConfig.maxFileBytes,
-                  gitignore: projectConfig.gitignore,
-                  ignoreDirs: projectConfig.ignoreDirs,
-                })
-                const stats = await syncProjectIndex(db, {
-                  projectKey,
-                  root: cwd,
-                  files: scanned.files,
-                  skipped: scanned.skipped,
-                  truncated: scanned.truncated,
-                  incomplete: scanned.incomplete,
-                  unreadable: scanned.unreadable,
-                })
-                projectLastRefresh.set(projectKey, nowMs())
+                const refreshed = await refreshProjectRoot(cwd, undefined, true)
+                if (refreshed.errors.length > 0) {
+                  return {
+                    kind: 'error',
+                    text: `project index refresh failed: ${redactSecrets(refreshed.errors.join('; '))}`,
+                  }
+                }
+                const stats = refreshed.stats
+                if (stats === undefined) {
+                  return { kind: 'error', text: 'project index refresh returned no report' }
+                }
                 return { kind: 'success', text: projectSummary(projectKey, stats) }
               } catch (error) {
                 return {
@@ -2159,7 +2418,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
                   text: 'dream is disabled: set dream.enabled = true to run maintenance',
                 }
               }
-              const stats = await dreamScheduler.runNow()
+              const stats = await runDreamNow()
               if (stats === null) {
                 return {
                   kind: 'error',
@@ -2184,11 +2443,14 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     }
   }
 
-  // Extraction: collect the last exchange of a finished turn, debounce it
+  // Extraction (M3): collect the last exchange of a finished turn, debounce it
   // per session, redact secrets before the model sees the fragment, ask the
   // configured model for JSON candidates and run the admission/dedupe/write
   // pipeline. Every failure below degrades to one log line so a turn never
   // suffers.
+  const activeExtractionFlushes = new Set<Promise<void>>()
+  let stopExtractionQueue: () => Promise<void> = async () => {}
+  let waitForExtractionFlushes: () => Promise<void> = async () => {}
   if (config.extraction.enabled) {
     const extraction = config.extraction
     const generate = createLlmGenerator(ctx, extraction)
@@ -2196,7 +2458,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     // Capture needs both switches: `vault.enabled` turns the vault feature off,
     // `autoCapture` opts out of hooking extraction only. A capture against the
     // locked default runtime throws `locked`, which the pipeline turns into a
-    // `[REDACTED:<pattern>]` marker.
+    // `[REDACTED:<pattern>]` marker (R16a/R16f).
     const captureEnabled = vaultEnabled && config.vault.autoCapture
     const realAutoCapture = captureEnabled
       ? createAutoCapture({
@@ -2220,12 +2482,16 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         : { embedder: shared.embedder, vectorIndex: shared.vectorIndex }
     }
     // A disabled vault is a deliberate configuration, not a failure, so it is
-    // reported once per plugin instance instead of
+    // reported once per plugin instance (design §11.5.4 health note) instead of
     // on every turn that happens to quote a credential.
     let warnedVaultDisabled = false
     const flushTurn = async (payload: TurnPayload): Promise<void> => {
+      if (stopping) return
       try {
-        // Order is a hard constraint: the extractor must
+        const unclaimed = filterUnclaimedTurns(db, payload)
+        if (unclaimed === undefined) return
+        payload = unclaimed
+        // Order is a hard constraint (design §8.1/§11.5): the extractor must
         // only ever receive the sanitized text.
         // Redact per message, not per blob: admission compares a candidate's quote against
         // the messages the model saw, and the model saw redacted text. Comparing against the
@@ -2299,7 +2565,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         const candidates = await extractor.extract({
           text: sanitized.text,
           sessionId: payload.sessionId,
-          messageIds: payload.messageIds,
+          messageIds: payload.thresholdMessageIds ?? payload.messageIds,
         })
         await persistCandidates({
           db,
@@ -2311,6 +2577,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           similarity: similarityFor(),
           generate,
           writePolicy: config.write,
+          writeSource: config.write.source,
           turnKey,
         })
         pluginLogger?.info('extraction turn persisted', {
@@ -2330,11 +2597,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       } catch (error) {
         pluginLogger?.error('extraction failed', {
           sessionId: payload.sessionId,
-          error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-          detail:
-            error instanceof Error && 'detail' in error
-              ? String((error as { detail?: unknown }).detail ?? '')
-              : undefined,
+          reason: error instanceof Error ? error.name : 'UnknownError',
         })
         try {
           recordAudit(db, {
@@ -2342,7 +2605,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
             action: 'extract-error',
             detail: {
               sessionId: payload.sessionId,
-              reason: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+              reason: error instanceof Error ? error.name : 'UnknownError',
             },
           })
         } catch {
@@ -2353,11 +2616,26 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     }
     const queue = createTurnQueue({
       debounceMs: extraction.debounceMs,
-      onFlush: flushTurn,
+      stopTimeoutMs: Math.max(0, DRAIN_TIMEOUT_MS - 1_000),
+      onStopTimeout: (result) => {
+        warnExtraction(ctx, `extraction queue stop timed out; ${result.inFlight} delivery chain(s) still running`)
+      },
+      onFlush: (payload) => {
+        const task = Promise.resolve().then(() => flushTurn(payload))
+        activeExtractionFlushes.add(task)
+        void task.finally(() => activeExtractionFlushes.delete(task)).catch(() => undefined)
+        return task
+      },
       onError: (error) => {
         warnExtraction(ctx, 'memory extraction delivery failed', error)
       },
     })
+    waitForExtractionFlushes = async (): Promise<void> => {
+      await Promise.allSettled([...activeExtractionFlushes])
+    }
+    stopExtractionQueue = async (): Promise<void> => {
+      await queue.stop()
+    }
     const collector = createTurnCollector({
       queue,
       enabled: true,
@@ -2375,12 +2653,11 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       () => ctx.on('agent/turn-stopping', collector.handleTurnStopping),
       'dsh-memory-pro: extract memories from finished turns',
     )
-    ctx.effect(() => () => queue.stop(), 'dsh-memory-pro: stop the extraction queue')
   }
 
   // Static usage instructions only: they describe the tools and the untrusted
   // contract of the injected block, so they need no agent or session and stay
-  // valid across compaction ( item 1).
+  // valid across compaction (R11 item 1).
   ctx.systemPrompt.section({
     name: 'memory:usage',
     order: config.injection.order,
@@ -2390,7 +2667,8 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
 
   registerMemoryRecallSkill(ctx, config)
 
-  registerMemoryTools(ctx, db, {
+  const customAccess = hasCustomAccess(config)
+  const toolOptions = {
     dataDir,
     search: { search },
     // The includeVault export path asks the same approval service as the vault
@@ -2400,7 +2678,12 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       embeddingConfigured: isEmbeddingConfigured(config),
       rerankConfigured: isRerankConfigured(config),
     },
+    access: config.access,
+    subagentIncludeUser: config.injection.subagentIncludeUser,
     writeProjectOnly: config.write.projectOnly,
+    isStopping: () => stopping,
+    onCallStart: startCall,
+    onCallEnd: endCall,
     vault: vaultTools,
     // `memory_reindex` shares the one retrieval runtime: no second embedder is
     // ever constructed, and a missing provider degrades instead of failing.
@@ -2412,5 +2695,99 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         return null
       }
     },
+  }
+  // A default profile keeps the trusted desktop-root behavior. Explicit ACLs
+  // and delegated subagents use the restricted tool set; authority always comes
+  // from `exec.agent`, never from model arguments.
+  const trustedTools = createMemoryTools(db, { ...toolOptions, access: undefined })
+  const restrictedTools = createMemoryTools(db, toolOptions)
+  const writeAllowedTools = createMemoryTools(db, {
+    ...toolOptions,
+    // Creating a row is governed by writeScopes. `allowUpdate` governs mutating
+    // an existing row (including save+pin), not ordinary memory_save.
+    access: { ...config.access, allowUpdate: true },
   })
+  const restrictedByName = new Map(restrictedTools.map((tool) => [tool.name, tool]))
+  const writeAllowedByName = new Map(writeAllowedTools.map((tool) => [tool.name, tool]))
+  for (const trusted of trustedTools) {
+    const restricted = restrictedByName.get(trusted.name)
+    const writeAllowed = writeAllowedByName.get(trusted.name)
+    ctx.tools.register({
+      ...trusted,
+      async execute(args: unknown, exec: unknown = {}): Promise<unknown> {
+        const agent = (exec as { agent?: unknown } | null)?.agent
+        const aclApplies = restricted !== undefined &&
+          (customAccess || config.write.projectOnly || isSubagent(agent))
+        const pin = args !== null && typeof args === 'object' && !Array.isArray(args) &&
+          (args as Record<string, unknown>).pin === true
+        const tool = aclApplies
+          ? trusted.name === 'memory_save' && !pin && writeAllowed !== undefined
+            ? writeAllowed
+            : restricted
+          : trusted
+        let effectiveArgs = args
+        if (trusted.name === 'memory_save' && config.write.source.trim() !== '') {
+          const record = args !== null && typeof args === 'object' && !Array.isArray(args)
+            ? args as Record<string, unknown>
+            : {}
+          // The configured writer source is server-owned; a model cannot forge it.
+          effectiveArgs = { ...record, source: config.write.source.trim() }
+        }
+        return await tool.execute(effectiveArgs, exec as never)
+      },
+    })
+  }
+
+  // Registered last so Cordis disposes it before the listeners and services.
+  // It stops every producer, drains all in-flight work, and only then releases
+  // the vault/native handle and closes SQLite.
+  let resourcesClosed = false
+  const closeResources = async (): Promise<void> => {
+    if (resourcesClosed) return
+    resourcesClosed = true
+    runtime = null
+    try {
+      if (deps.vaultRuntime === undefined) keyguardVault?.lock()
+      else deps.vaultRuntime.lock()
+    } catch {
+      // Unloading must not fail because a lock implementation did.
+    }
+    if (coldIndex !== undefined) {
+      await coldIndex.close().catch(() => undefined)
+    }
+    db.close()
+  }
+  ctx.effect(
+    () => async () => {
+      if (stopping) return
+      stopping = true
+      stopController.abort()
+      projectStopController.abort()
+      dreamScheduler.stop()
+      const drain = Promise.allSettled([
+        stopExtractionQueue(),
+        waitForExtractionFlushes(),
+        waitForDreamRuns(),
+        waitForProjectRefreshes(),
+        waitForCalls(),
+      ])
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const drained = await Promise.race([
+        drain.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), DRAIN_TIMEOUT_MS)
+        }),
+      ])
+      if (timer !== undefined) clearTimeout(timer)
+      if (!drained) {
+        pluginLogger?.warn('plugin unload drain timed out; database close deferred until active work settles')
+        void drain.finally(closeResources).catch(() => {
+          warnExtraction(ctx, 'plugin unload database close failed')
+        })
+        return
+      }
+      await closeResources()
+    },
+    'dsh-memory-pro: drain background work and close memory database',
+  )
 }

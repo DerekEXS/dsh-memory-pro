@@ -57,6 +57,30 @@ test('an empty quote is dropped rather than matching everything', () => {
   assert.deepEqual(admitByGrounding([candidate()], messages), [], 'absent grounding too')
 })
 
+test('a decision without original evidence is conservatively dropped', () => {
+  const messages = [userTurn('就按 B 来，用 journald')]
+  const missing = candidate({ kind: 'decision', l0: 'Uses journald', l1: 'd' })
+  assert.equal(admissionRefusal(missing, messages), 'decision has no evidence')
+  assert.deepEqual(admitByGrounding([missing], messages), [], 'never infer evidence from the summary')
+})
+
+test('a decision accepts explicit evidence only when the full source span was in the input', () => {
+  const messages = [userTurn('就按 B 来，用 journald')]
+  const valid = candidate({
+    kind: 'decision',
+    grounding: '用 journald',
+    evidence: { text: '就按 B 来，用 journald', quote: '用 journald' },
+  })
+  assert.equal(admissionRefusal(valid, messages), null)
+  const invented = candidate({
+    kind: 'decision',
+    grounding: '用 journald',
+    evidence: { text: 'The user approved a different plan.', quote: '用 journald' },
+  })
+  assert.equal(admissionRefusal(invented, messages), 'decision evidence not in the input')
+  assert.deepEqual(admitByGrounding([invented], messages), [])
+})
+
 test('a user-grounded candidate is kept', () => {
   const messages = [userTurn('就按 B 来，用 journald')]
   const kept = admitByGrounding(

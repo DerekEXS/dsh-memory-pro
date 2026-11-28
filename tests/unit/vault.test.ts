@@ -1222,9 +1222,9 @@ test('injection text keeps placeholders while a resolver can reveal them', () =>
 test('schema v8 gives vault_entries its final columns on a fresh database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 17)
+    assert.equal(SCHEMA_VERSION, 18)
     migrate(db)
-    assert.equal(schemaVersionOf(db), '17')
+    assert.equal(schemaVersionOf(db), '18')
     const columns = tableColumns(db, 'vault_entries')
     for (const column of [
       'id',
@@ -1334,9 +1334,9 @@ test('config exposes the vault key protector defaults', () => {
   assert.equal(config.vault.keyProtector, 'auto')
   assert.equal(config.vault.autoLockMinutes, 15)
   assert.equal(config.vault.maxEntryBytes, 65536)
-  assert.equal(config.vault.passphraseCacheHours, 0)
-  assert.equal(config.vault.revealRequiresApproval, true)
-  assert.equal(config.vault.useAllowlistRequired, true)
+  assert.equal('passphraseCacheHours' in config.vault, false)
+  assert.equal('revealRequiresApproval' in config.vault, false)
+  assert.equal('useAllowlistRequired' in config.vault, false)
 })
 
 test('config resolves vault overrides while keeping sibling defaults', () => {
@@ -1348,5 +1348,5 @@ test('config resolves vault overrides while keeping sibling defaults', () => {
   assert.equal(config.vault.maxEntryBytes, 4096)
   assert.equal(config.vault.enabled, true)
   assert.equal(config.vault.autoCapture, true)
-  assert.equal(config.vault.passphraseCacheHours, 0)
+  assert.equal('passphraseCacheHours' in config.vault, false)
 })

@@ -5,8 +5,15 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { openDb, resolveDataDir } from '../../src/store/db.ts'
+import { ftsDriftDetected, searchFts } from '../../src/store/fts.ts'
 import { migrate, SCHEMA_VERSION } from '../../src/store/migrations.ts'
-import { buildSearchText, deleteMemory, getMemory, saveMemory } from '../../src/store/memories.ts'
+import {
+  addMemoryLink,
+  buildSearchText,
+  deleteMemory,
+  getMemory,
+  saveMemory,
+} from '../../src/store/memories.ts'
 import { newId } from '../../src/util/ids.ts'
 
 const createdDirs: string[] = []
@@ -22,6 +29,22 @@ function schemaVersionOf(db: DatabaseSync): string | undefined {
     | { value: string }
     | undefined
   return row?.value
+}
+
+/** Count actual FTS postings, not external-content rows. */
+function ftsDocCount(db: DatabaseSync): number {
+  db.exec(
+    `CREATE VIRTUAL TABLE temp.fts_docs
+     USING fts5vocab('main', 'memories_fts', 'instance')`,
+  )
+  try {
+    const row = db.prepare('SELECT COUNT(DISTINCT doc) AS total FROM temp.fts_docs').get() as {
+      total: number
+    }
+    return row.total
+  } finally {
+    db.exec('DROP TABLE temp.fts_docs')
+  }
 }
 
 /**
@@ -110,6 +133,35 @@ test('saveMemory keeps optional l2, tags and provenance', () => {
   }
 })
 
+test('saveMemory writes visibility, basis and source in the initial insert', () => {
+  const db = openDb(makeTempDir())
+  try {
+    db.exec(`
+      CREATE TABLE insert_observed (visibility TEXT, basis TEXT, source TEXT);
+      CREATE TRIGGER observe_memory_insert AFTER INSERT ON memories BEGIN
+        INSERT INTO insert_observed VALUES (NEW.visibility, NEW.basis, NEW.source);
+      END;
+    `)
+    const id = saveMemory(db, {
+      scope: 'user',
+      kind: 'fact',
+      l0: 'Atomic metadata',
+      l1: 'No follow-up update is needed to make this row retrievable.',
+      visibility: 'global',
+      basis: 'manual',
+      source: 'acp',
+    })
+
+    const observed = db.prepare('SELECT visibility, basis, source FROM insert_observed').get()
+    assert.deepEqual({ ...observed }, { visibility: 'global', basis: 'manual', source: 'acp' })
+    const row = getMemory(db, id)
+    assert.equal(row?.visibility, 'global')
+    assert.equal(row?.source, 'acp')
+  } finally {
+    db.close()
+  }
+})
+
 test('saveMemory rejects project scope without a projectKey', () => {
   const db = openDb(makeTempDir())
   try {
@@ -189,6 +241,31 @@ test('deleteMemory reports whether it removed a row', () => {
   }
 })
 
+test('deleteMemory cascades hits and both link directions', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, { scope: 'global', kind: 'fact', l0: 'Delete me', l1: 'd' })
+    const other = saveMemory(db, { scope: 'global', kind: 'fact', l0: 'Keep me', l1: 'k' })
+    db.prepare('INSERT INTO memory_hits (memory_id, at, kind) VALUES (?, ?, ?)').run(id, 1, 'tool')
+    addMemoryLink(db, id, other, 'related', 2)
+    addMemoryLink(db, other, id, 'related', 3)
+
+    assert.equal(deleteMemory(db, id), true)
+    assert.equal(getMemory(db, id), undefined)
+    assert.equal(getMemory(db, other)?.l0, 'Keep me')
+    assert.equal(
+      (db.prepare('SELECT COUNT(*) AS total FROM memory_hits WHERE memory_id = ?').get(id) as { total: number }).total,
+      0,
+    )
+    assert.equal(
+      (db.prepare('SELECT COUNT(*) AS total FROM memory_links WHERE from_id = ? OR to_id = ?').get(id, id) as { total: number }).total,
+      0,
+    )
+  } finally {
+    db.close()
+  }
+})
+
 test('buildSearchText builds the search text from one input object', () => {
   assert.equal(
     buildSearchText({ l0: 'alpha', l1: 'beta', tags: ['gamma', 'delta'] }),
@@ -210,7 +287,7 @@ test('saveMemory maintains search_text and the FTS index', () => {
     })
     const row = getMemory(db, id)
     assert.ok(row)
-    //  tokenizes search_text: Latin runs are lowercased and the trailing
+    // Task 2 tokenizes search_text: Latin runs are lowercased and the trailing
     // period is dropped as punctuation.
     assert.equal(
       row.searchText,
@@ -235,7 +312,7 @@ test('saveMemory maintains search_text and the FTS index', () => {
 test('migrate creates the full current schema and is idempotent on an empty database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 17)
+    assert.equal(SCHEMA_VERSION, 18)
     migrate(db)
     migrate(db)
     migrate(db)
@@ -535,10 +612,8 @@ test('migrate v4 rewrites legacy project keys to one canonical key', () => {
     assert.equal(projectRow.tier, 2, 'an upgraded index row is back in tier 2')
     assert.ok(!JSON.stringify(projectRow).includes(secret), 'the stored text is redacted (R14d)')
     assert.ok(projectRow.l0.includes('[REDACTED:'), projectRow.l0)
-    assert.ok(
-      projectRow.search_text.includes('zzbodytoken'),
-      'the body is backfilled into the FTS source (T13 body search)',
-    )
+    assert.ok(projectRow.l2.includes('zzbodytoken'), 'the pointer body is preserved')
+    assert.equal(projectRow.search_text, '', 'v18 keeps the pointer body out of FTS')
 
     // The step is idempotent: running it a second time changes nothing.
     db.prepare("UPDATE meta SET value = '3' WHERE key = 'schema_version'").run()
@@ -556,6 +631,76 @@ test('migrate v4 rewrites legacy project keys to one canonical key', () => {
     assert.equal(repeat.tier, 2)
     assert.equal(repeat.l2, projectRow.l2)
     assert.equal(repeat.search_text, projectRow.search_text)
+  } finally {
+    db.close()
+  }
+})
+
+test('migrate v17 to v18 preserves project pointers and rebuilds only semantic postings', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    migrate(db, 17)
+    const semanticId = saveMemory(db, {
+      scope: 'user',
+      kind: 'fact',
+      l0: 'Semantic summary',
+      l1: 'Short overview',
+      l2: 'raw evidence needle',
+      tags: ['evidence'],
+    })
+    const pointerId = saveMemory(db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: 'e:/repo',
+      l0: 'src/a.ts',
+      l1: 'Title: module',
+      l2: 'pointeronly body preserved',
+      tags: ['project'],
+    })
+    // Simulate the v17 writer/import shape: semantic search_text omitted l2,
+    // while a stale project_index posting still existed.
+    db.prepare('UPDATE memories SET search_text = ? WHERE id = ?').run(
+      buildSearchText({ l0: 'Semantic summary', l1: 'Short overview', tags: ['evidence'] }),
+      semanticId,
+    )
+    const pointerText = buildSearchText({
+      l0: 'src/a.ts',
+      l1: 'Title: module',
+      body: 'pointeronly body preserved',
+      tags: ['project'],
+    })
+    db.prepare('UPDATE memories SET search_text = ? WHERE id = ?').run(pointerText, pointerId)
+    const pointerRowid = db.prepare('SELECT rowid FROM memories WHERE id = ?').get(pointerId) as { rowid: number }
+    db.prepare('INSERT INTO memories_fts(rowid, search_text) VALUES (?, ?)').run(
+      pointerRowid.rowid,
+      pointerText,
+    )
+    assert.equal(ftsDriftDetected(db), true, 'a pointer posting is drift')
+    assert.deepEqual(searchFts(db, 'pointeronly').map((hit) => hit.id), [pointerId])
+
+    migrate(db)
+
+    assert.equal(schemaVersionOf(db), '18')
+    const pointer = getMemory(db, pointerId)
+    assert.ok(pointer)
+    assert.equal(pointer.l2, 'pointeronly body preserved')
+    assert.equal(pointer.searchText, '')
+    const semantic = getMemory(db, semanticId)
+    assert.ok(semantic)
+    assert.match(semantic.searchText, /raw evidence needle/)
+    assert.deepEqual(searchFts(db, 'raw evidence needle').map((hit) => hit.id), [semanticId])
+    assert.deepEqual(searchFts(db, 'pointeronly'), [])
+    assert.equal(ftsDocCount(db), 1, 'FTS contains exactly the one semantic memory')
+    assert.equal(ftsDriftDetected(db), false)
+
+    migrate(db)
+    db.prepare("UPDATE meta SET value = '17' WHERE key = 'schema_version'").run()
+    migrate(db)
+    assert.equal(schemaVersionOf(db), '18')
+    assert.equal(getMemory(db, pointerId)?.l2, 'pointeronly body preserved')
+    assert.equal(getMemory(db, pointerId)?.searchText, '')
+    assert.equal(ftsDocCount(db), 1, 'repeating v18 is idempotent')
+    assert.equal(ftsDriftDetected(db), false)
   } finally {
     db.close()
   }

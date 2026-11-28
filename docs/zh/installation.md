@@ -39,16 +39,15 @@
 plugin_manager install_bundle   target: dsh-memory-pro
 ```
 
-### 从本地 tarball 安装（首次 npm 发布之前）
+### 从本地 tarball 安装
 
 ```bash
 npm ci
-npm run build
-npm pack                       # dsh-memory-pro-0.1.0.tgz
+npm pack                       # prepack 校验后生成 dsh-memory-pro-0.8.0.tgz
 ```
 
 ```text
-plugin_manager install_bundle   target: file:/绝对路径/dsh-memory-pro-0.1.0.tgz
+plugin_manager install_bundle   target: file:/绝对路径/dsh-memory-pro-0.8.0.tgz
 ```
 
 `file:` spec 会把 tarball 安装到当前 profile。路径请用绝对路径，且不要放在随后会删除的临时目录里。
@@ -56,7 +55,7 @@ plugin_manager install_bundle   target: file:/绝对路径/dsh-memory-pro-0.1.0.
 ### 手动挂载
 
 若 DSH 版本尚不支持 bundle 安装，可用 profile 的包管理器安装本包（例如在 profile 目录执行
-`npm install /绝对路径/dsh-memory-pro-0.1.0.tgz`），再把同样的 `insert` 行加入 profile 的
+`npm install /绝对路径/dsh-memory-pro-0.8.0.tgz`），再把同样的 `insert` 行加入 profile 的
 `cordis.patch.yml`。插件 `name` 必须能解析到已安装的包。
 
 安装完成后**重载或重启 DSH**。宿主在加载时注册工具与 Remote 服务；客户端入口在下次页面加载时由

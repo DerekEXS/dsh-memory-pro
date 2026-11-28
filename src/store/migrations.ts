@@ -4,7 +4,7 @@ import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 17
+export const SCHEMA_VERSION = 18
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -118,7 +118,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
  * Schema v2: `memories.pinned`.
  *
  * A pinned memory is exempt from every automatic tier transition and is
- * reported by the UI as manually promoted to L1. The column is
+ * reported by the UI as manually promoted to L1 (design §7.3). The column is
  * added with a constant default, which is what lets `ALTER TABLE` fill existing
  * rows without a table rewrite on SQLite.
  */
@@ -142,7 +142,7 @@ ALTER TABLE memories ADD COLUMN summarized_at INTEGER;
 
 /**
  * Schema v4: bring rows written by the first project-index build up to the
- * current contract ( FTS body).
+ * current contract (R14a, R14b, R14d, T13 FTS body).
  *
  * Three data rewrites run in one migration:
  *
@@ -225,7 +225,7 @@ function normalizeProjectKeysV4(db: DatabaseSync): void {
 type MigrationStep = string | ((db: DatabaseSync) => void)
 
 /**
- * Schema v5: the final `vault_entries` shape.
+ * Schema v5: the final `vault_entries` shape (design §11.2/§11.3, T14).
  *
  * The vault ships with this migration: the AES-256-GCM ciphertext, its nonce and
  * tag live in SQLite, while the wrapped master key lives in `vault-key.json`.
@@ -262,6 +262,17 @@ function tableColumns(db: DatabaseSync, table: string): string[] {
   )
 }
 
+/** Decode a tags column, tolerating malformed legacy values. */
+function decodeTags(value: unknown): string[] {
+  if (typeof value !== 'string') return []
+  try {
+    const parsed: unknown = JSON.parse(value)
+    return Array.isArray(parsed) ? parsed.filter((tag): tag is string => typeof tag === 'string') : []
+  } catch {
+    return []
+  }
+}
+
 /** Data migration of v5: bring any legacy `vault_entries` table to its final shape. */
 function upgradeVaultEntriesV5(db: DatabaseSync): void {
   const columns = tableColumns(db, 'vault_entries')
@@ -284,7 +295,7 @@ SELECT id, COALESCE(label, ''), ciphertext, nonce, tag, created_at,
 }
 
 /**
- * Schema v6: vault entry metadata for automatic capture.
+ * Schema v6: vault entry metadata for automatic capture (design §11.5, T15).
  *
  * - `fingerprint`: keyed HMAC of the secret (never the secret), so the same
  *   credential detected twice reuses one entry and `vault_add`/auto-capture
@@ -409,7 +420,7 @@ function upgradeProjectIndexRoleV8(db: DatabaseSync): void {
  * v7's `WHEN pinned = 1 THEN 'core'` means every user pin in a database
  * upgraded from <= v6 carries `core`, so any predicate here would archive the
  * user's own pins. The constitution rows on this machine are cleaned once, by
- * id, as a rollout step — not by a rule that ships to other
+ * id, as a rollout step (spec §6.3) — not by a rule that ships to other
  * databases.
  *
  * Index rows (`kind = 'project_index'`) are pinned as a dream exemption, not as
@@ -435,6 +446,16 @@ const SQL_DROP_INVARIANT_GUARDS = `
  *
  * I2: `scope='project'` requires a project key and every other scope forbids one.
  */
+/** FTS5 table shape shared by migrations and runtime rebuilds. */
+export const SQL_CREATE_FTS_TABLE = `
+  CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    search_text,
+    content='memories',
+    content_rowid='rowid',
+    tokenize='unicode61'
+  );
+`
+
 /**
  * Recreates the full-text index only over knowledge rows.
  *
@@ -443,7 +464,7 @@ const SQL_DROP_INVARIANT_GUARDS = `
  * `memories` (their `l2` is the only copy of files already deleted from disk) but
  * they must not be searchable.
  */
-const SQL_CREATE_FTS_TRIGGERS = `
+export const SQL_CREATE_FTS_TRIGGERS = `
   CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories
   WHEN NEW.kind <> 'project_index' BEGIN
     INSERT INTO memories_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
@@ -456,15 +477,16 @@ const SQL_CREATE_FTS_TRIGGERS = `
   END;
 
   CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF search_text ON memories
-  WHEN NEW.kind <> 'project_index' BEGIN
+  BEGIN
     INSERT INTO memories_fts(memories_fts, rowid, search_text)
-      VALUES ('delete', old.rowid, old.search_text);
-    INSERT INTO memories_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+      SELECT 'delete', old.rowid, old.search_text WHERE old.kind <> 'project_index';
+    INSERT INTO memories_fts(rowid, search_text)
+      SELECT new.rowid, new.search_text WHERE new.kind <> 'project_index';
   END;
 `
 
 /** Drops the full-text triggers, needed before the index table is replaced. */
-const SQL_DROP_FTS_TRIGGERS = `
+export const SQL_DROP_FTS_TRIGGERS = `
   DROP TRIGGER IF EXISTS memories_ai;
   DROP TRIGGER IF EXISTS memories_ad;
   DROP TRIGGER IF EXISTS memories_au;
@@ -574,7 +596,7 @@ const SQL_CREATE_INVARIANT_GUARDS = `
  * scanner then contradicted on its next run, because it recreates them as
  * `role='broad'` + `visibility='project'`.
  *
- * `relevance_calibration` is dropped for the reason recorded in the: the
+ * `relevance_calibration` is dropped for the reason recorded in the v0.5.0 design: the
  * relevance floor is now a coverage anchor OR a deliberately conservative constant
  * cosine floor, so a per-signature calibrated table is unnecessary — and its absence
  * removes the "signature changed but nobody recalibrated" failure mode.
@@ -756,6 +778,42 @@ function upgradeExtractedTurnsV17(db: DatabaseSync): void {
   `)
 }
 
+/**
+ * v18: keep file pointers out of FTS and index raw evidence for semantic rows.
+ *
+ * `project_index.l2` may be the only remaining copy of a deleted file, so the row
+ * and its full text are preserved byte-for-byte. Only its derived `search_text`
+ * is cleared. Ordinary semantic rows index `l0 + l1 + l2 + tags`, making the
+ * immutable evidence searchable without injecting it into every turn.
+ */
+function upgradeFtsBoundaryV18(db: DatabaseSync): void {
+  db.exec(SQL_DROP_FTS_TRIGGERS)
+  const rows = db.prepare('SELECT id, kind, l0, l1, l2, tags FROM memories').all()
+  const update = db.prepare('UPDATE memories SET search_text = ? WHERE id = ?')
+  for (const row of rows) {
+    const id = typeof row.id === 'string' ? row.id : ''
+    const l0 = typeof row.l0 === 'string' ? row.l0 : ''
+    const l1 = typeof row.l1 === 'string' ? row.l1 : ''
+    const tags = decodeTags(row.tags)
+    const searchText =
+      row.kind === 'project_index'
+        ? ''
+        : buildSearchText({
+            l0,
+            l1,
+            ...(typeof row.l2 === 'string' ? { body: row.l2 } : {}),
+            tags,
+          })
+    update.run(searchText, id)
+  }
+  db.exec('DROP TABLE IF EXISTS memories_fts')
+  db.exec(SQL_CREATE_FTS_TABLE)
+  db.exec(`
+    INSERT INTO memories_fts(rowid, search_text)
+    SELECT rowid, search_text FROM memories WHERE kind <> 'project_index';
+  `)
+}
+
 const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   1: V1_DDL,
   2: V2_DDL,
@@ -774,6 +832,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   15: upgradePointerVisibilityV15,
   16: upgradeBasisV16,
   17: upgradeExtractedTurnsV17,
+  18: upgradeFtsBoundaryV18,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {
@@ -789,7 +848,7 @@ function readSchemaVersion(db: DatabaseSync): number {
 /**
  * Bring the database schema up to `to`, applying every pending migration in a
  * single transaction. Calling it on an already-current database is a no-op, so
- * opening the store repeatedly is safe.
+ * opening the store repeatedly is safe (design §6).
  *
  * The version is read only after `BEGIN IMMEDIATE` acquires the write lock, and
  * the newer-than-supported check runs under that same lock. Two concurrent opens

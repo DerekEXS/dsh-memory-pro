@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-pro",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Long-term memory for DeepSeek Harness: SQLite store, tiers, injection, retrieval and vault.",
   "private": false,
   "keywords": [
@@ -35,9 +35,11 @@
     "skills"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --disable-warning=ExperimentalWarning --test \"tests/unit/*.test.ts\" \"tests/integration/*.test.ts\""
+    "test": "node --disable-warning=ExperimentalWarning --test \"tests/unit/*.test.ts\" \"tests/integration/*.test.ts\"",
+    "prepack": "npm run typecheck && npm test && npm run build && node client/build-pages.mjs --check"
   },
   "dsh": {
     "bundle": {

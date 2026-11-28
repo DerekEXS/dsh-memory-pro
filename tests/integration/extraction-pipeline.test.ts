@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import type { SQLOutputValue } from 'node:sqlite'
 import type { Context } from '@deepseek-ai/cordis'
 import { Config } from '../../src/config.ts'
-import { apply } from '../../src/index.ts'
+import { apply, filterUnclaimedTurns } from '../../src/index.ts'
 import { encodeVector } from '../../src/retrieval/vectors.ts'
 import { openDb } from '../../src/store/db.ts'
 import { saveMemory, archiveMemory, setMemoryVector } from '../../src/store/memories.ts'
@@ -15,7 +15,13 @@ import type { AutoCaptureHook } from '../../src/util/redact.ts'
 import { randomBytes } from '../../src/vault/crypto.ts'
 import { openEntry, sealEntry } from '../../src/vault/keyguard.ts'
 import type { VaultRuntime } from '../../src/vault/use.ts'
-import { hasExtractedTurn, recordExtractedTurn, setWatermark, watermarkOf } from '../../src/store/turns.ts'
+import {
+  hasExtractedTurn,
+  recordEmptyExtraction,
+  recordExtractedTurn,
+  setWatermark,
+  watermarkOf,
+} from '../../src/store/turns.ts'
 
 /** Signature the fake embedder reports; seeded vectors must carry it. */
 const EMBEDDING_SIGNATURE = 'openai-compatible|fake-embed|4'
@@ -962,7 +968,7 @@ test('a dedupe model failure falls back and reports one value-free warning', asy
   }
 })
 
-test('a merge stores the candidate full text when one is provided', async () => {
+test('a merge keeps target evidence immutable and appends incoming provenance', async () => {
   const dataDir = makeDataDir()
   const seededId = seedMemory(dataDir, {
     scope: 'user',
@@ -987,8 +993,14 @@ test('a merge stores the candidate full text when one is provided', async () => 
 
     await waitFor(() => auditCount(dataDir, 'merge') === 1, 'one merge')
 
-    const row = queryAll(dataDir, 'SELECT l2 FROM memories')[0]
-    assert.equal(row?.l2, 'New full text about pnpm.')
+    const row = queryAll(dataDir, 'SELECT l2, provenance FROM memories')[0]
+    assert.equal(row?.l2, 'Old full text about npm.', 'the target evidence layer is immutable')
+    const provenance = JSON.parse(String(row?.provenance)) as Record<string, unknown>
+    assert.deepEqual(provenance.messageIds, ['m1', 'm2'])
+    assert.equal(provenance.grounding, 'we use pnpm here')
+    assert.equal(provenance.summaryRevision, 1)
+    assert.equal(provenance.summaryModel, 'merge')
+    assert.equal((provenance.evidenceHistory as Array<{ grounding: string }>)[0]?.grounding, 'we use pnpm here')
   } finally {
     fetch.restore()
     harness.dispose()
@@ -1031,12 +1043,13 @@ test('a similar memory is merged instead of duplicated', async () => {
     assert.equal(row?.l1, 'The user prefers pnpm for package management.')
     assert.equal(row?.importance, 0.9)
     assert.deepEqual(JSON.parse(String(row?.tags)), ['npm', 'pnpm', 'tooling'])
-    assert.deepEqual(JSON.parse(String(row?.provenance)), {
-      sessionId: 'old-session',
-      messageIds: ['old-1', 'm1', 'm2'],
-      grounding: 'we use pnpm here',
-      speaker: 'user',
-    })
+    const provenance = JSON.parse(String(row?.provenance)) as Record<string, unknown>
+    assert.equal(provenance.sessionId, 'old-session')
+    assert.deepEqual(provenance.messageIds, ['old-1', 'm1', 'm2'])
+    assert.equal(provenance.grounding, 'we use pnpm here')
+    assert.equal(provenance.speaker, 'user')
+    assert.equal(provenance.summaryRevision, 1)
+    assert.equal(provenance.summaryModel, 'merge')
     assert.notEqual(row?.vector, null)
     assert.equal(row?.embedding_signature, EMBEDDING_SIGNATURE)
 
@@ -1417,7 +1430,7 @@ test('an unavailable embedder degrades to creation without a vector', async () =
 })
 
 // ── v0.5.1 acceptance ──────────────────────────────────────────────────────────────────
-// These are the rows from the design's that the mechanism above makes true. Each names the
+// These are the rows from the design's §7 that the mechanism above makes true. Each names the
 // code whose removal must turn it red.
 
 test('A1 failure: a question never becomes a memory', async () => {
@@ -1759,10 +1772,20 @@ test('A14 merging two turns keeps both user messages', async () => {
   try {
     apply(
       harness.ctx,
-      Config({ dataDir, embedding: { enabled: false }, rerank: { enabled: false }, extraction: { debounceMs: 3000 } }),
+      Config({ dataDir, embedding: { enabled: false }, rerank: { enabled: false }, extraction: { debounceMs: 50 } }),
     )
-    // Two turns inside the debounce window: the queue merges them into one payload.
-    stopTurn(harness, fakeAgent({ sessionId: 'session-1', messages: [message('m1', 'user', 'hello there')] }))
+    // Both stops carry a complete user/assistant turn so each passes minNewMessages=2.
+    // They arrive synchronously inside the debounce window and must become one extraction.
+    stopTurn(
+      harness,
+      fakeAgent({
+        sessionId: 'session-1',
+        messages: [
+          message('m1', 'user', 'hello there'),
+          message('m2', 'assistant', 'hi'),
+        ],
+      }),
+    )
     stopTurn(
       harness,
       fakeAgent({
@@ -1775,9 +1798,54 @@ test('A14 merging two turns keeps both user messages', async () => {
         ],
       }),
     )
-    await waitFor(() => memoryCount(dataDir) === 1, 'the later turn is extracted')
+    await waitFor(() => memoryCount(dataDir) === 1, 'the merged turns are extracted')
+    assert.equal(harness.requests.length, 1, 'two queued turns produce one extractor call')
     const prompt = promptText(harness.requests[0]!)
-    assert.match(prompt, /we switched to journald/, 'the later turn reached the extractor')
+    assert.match(prompt, /hello there/, 'the earlier user message survived the merge')
+    assert.match(prompt, /we switched to journald/, 'the later user message survived the merge')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('a merged empty extraction claims every turn in one transaction', async () => {
+  const dataDir = makeDataDir()
+  const harness = makeHarness([extractionResponse([])])
+  const messages = [
+    message('m1', 'user', 'hello there'),
+    message('m2', 'assistant', 'hi'),
+    message('m3', 'user', 'we switched to journald'),
+    message('m4', 'assistant', 'noted'),
+  ]
+  try {
+    apply(harness.ctx, plainConfig(dataDir, { debounceMs: 50 }))
+    stopTurn(harness, fakeAgent({ sessionId: 'session-empty-merged', messages: messages.slice(0, 2) }))
+    stopTurn(harness, fakeAgent({ sessionId: 'session-empty-merged', messages }))
+
+    await waitFor(() => auditCount(dataDir, 'extract-empty') === 1, 'the merged empty completion')
+    assert.equal(harness.requests.length, 1, 'the two turns share one extraction')
+    const prompt = promptText(harness.requests[0]!)
+    assert.match(prompt, /hello there/)
+    assert.match(prompt, /we switched to journald/)
+    assert.deepEqual(
+      queryAll(dataDir, 'SELECT turn_key FROM extracted_turns ORDER BY turn_key').map((row) => row.turn_key),
+      ['m1', 'm3'],
+      'an empty response completes every turn, not only the last one',
+    )
+    assert.equal(
+      queryAll(
+        dataDir,
+        'SELECT last_user_message_id FROM session_watermarks WHERE session_id = ?',
+        'session-empty-merged',
+      )[0]?.last_user_message_id,
+      'm3',
+    )
+    const observation = queryAll(dataDir, "SELECT detail FROM audit_log WHERE action = 'extract-empty'")[0]
+    assert.deepEqual(JSON.parse(String(observation?.detail)), {
+      sessionId: 'session-empty-merged',
+      turnKeys: ['m1', 'm3'],
+      empty: true,
+    })
   } finally {
     harness.dispose()
   }
@@ -1836,14 +1904,37 @@ test('R1 stopping the same turn twice extracts it once', async () => {
   }
 })
 
+test('a merged payload keeps an unclaimed earlier turn when the later turn is already claimed', () => {
+  const dataDir = makeDataDir()
+  const db = openDb(dataDir)
+  try {
+    recordExtractedTurn(db, 'u2', 'session-partial-claim', 1)
+    const filtered = filterUnclaimedTurns(db, {
+      sessionId: 'session-partial-claim',
+      text: 'merged',
+      messages: [
+        { role: 'user', id: 'u1', text: 'Earlier unclaimed pnpm decision.' },
+        { role: 'user', id: 'u2', text: 'Later claimed decision must be skipped.' },
+      ],
+      messageIds: ['u1', 'a1', 'u2', 'a2'],
+    })
+    assert.ok(filtered)
+    assert.deepEqual(filtered.messages.map((message) => message.id), ['u1'])
+    assert.deepEqual(filtered.messageIds, ['u1', 'a1'])
+    assert.deepEqual(filtered.thresholdMessageIds, ['u1', 'a1', 'u2', 'a2'])
+  } finally {
+    db.close()
+  }
+})
+
 test('R2 the turn key distinguishes messages and the tables round-trip', () => {
-  // The integration path is covered by. This pins the storage contract directly: a key is a
+  // The integration path is covered by R1. This pins the storage contract directly: a key is a
   // message id, the watermark advances only when told to, and both survive a reopen.
   const dataDir = makeDataDir()
   const db = openDb(dataDir)
   try {
     assert.equal(hasExtractedTurn(db, 'm1'), false, 'nothing recorded yet')
-    recordExtractedTurn(db, 'm1', 'session-r2', 1000)
+    assert.equal(recordExtractedTurn(db, 'm1', 'session-r2', 1000), true)
     assert.equal(hasExtractedTurn(db, 'm1'), true)
     assert.equal(hasExtractedTurn(db, 'm3'), false, 'a different message is a different turn')
 
@@ -1853,8 +1944,9 @@ test('R2 the turn key distinguishes messages and the tables round-trip', () => {
     setWatermark(db, 'session-r2', 'm3', 2000)
     assert.equal(watermarkOf(db, 'session-r2'), 'm3', 'the watermark advances')
 
-    // Recording the same turn twice is a no-op, not an error.
-    recordExtractedTurn(db, 'm1', 'session-r2', 3000)
+    // Recording the same turn twice is a no-op, not an error, and the second
+    // caller learns that it did not win the claim.
+    assert.equal(recordExtractedTurn(db, 'm1', 'session-r2', 3000), false)
     assert.equal(hasExtractedTurn(db, 'm1'), true)
   } finally {
     db.close()
@@ -1866,6 +1958,129 @@ test('R2 the turn key distinguishes messages and the tables round-trip', () => {
     assert.equal(watermarkOf(again, 'session-r2'), 'm3')
   } finally {
     again.close()
+  }
+})
+
+test('R2b a turn claim commits or rolls back with its transaction', () => {
+  const dataDir = makeDataDir()
+  const db = openDb(dataDir)
+  try {
+    db.exec('BEGIN IMMEDIATE')
+    assert.equal(recordExtractedTurn(db, 'rollback-key', 'session-r2b', 1000), true)
+    db.exec('ROLLBACK')
+    assert.equal(hasExtractedTurn(db, 'rollback-key'), false, 'a rolled-back claim is reusable')
+
+    db.exec('BEGIN IMMEDIATE')
+    assert.equal(recordExtractedTurn(db, 'rollback-key', 'session-r2b', 2000), true)
+    db.exec('COMMIT')
+    assert.equal(hasExtractedTurn(db, 'rollback-key'), true)
+  } finally {
+    db.close()
+  }
+})
+
+test('R4 an empty extraction records turn, watermark and observation atomically', () => {
+  const dataDir = makeDataDir()
+  const db = openDb(dataDir)
+  try {
+    assert.equal(
+      recordEmptyExtraction(db, {
+        sessionId: 'session-empty',
+        turnKey: 'empty-1',
+        at: 1000,
+      }),
+      true,
+    )
+    assert.equal(hasExtractedTurn(db, 'empty-1'), true)
+    assert.equal(watermarkOf(db, 'session-empty'), 'empty-1')
+    const observations = db
+      .prepare("SELECT detail FROM audit_log WHERE action = 'extract-empty'")
+      .all()
+    assert.equal(observations.length, 1)
+    assert.deepEqual(JSON.parse(String(observations[0]?.detail)), {
+      sessionId: 'session-empty',
+      turnKey: 'empty-1',
+      empty: true,
+    })
+
+    assert.equal(
+      recordEmptyExtraction(db, {
+        sessionId: 'session-empty',
+        turnKey: 'empty-1',
+        lastUserMessageId: 'should-not-advance',
+        at: 2000,
+      }),
+      false,
+      'a conflicting empty completion is skipped',
+    )
+    assert.equal(watermarkOf(db, 'session-empty'), 'empty-1')
+    assert.equal(
+      Number(
+        db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'extract-empty'").get()
+          ?.n ?? 0,
+      ),
+      1,
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('R4b an empty extraction observation failure rolls back turn and watermark', () => {
+  const dataDir = makeDataDir()
+  const db = openDb(dataDir)
+  try {
+    db.exec(`CREATE TRIGGER block_empty_observation
+      BEFORE INSERT ON audit_log
+      WHEN NEW.action = 'extract-empty'
+      BEGIN
+        SELECT RAISE(ABORT, 'empty observation blocked');
+      END`)
+    assert.throws(
+      () =>
+        recordEmptyExtraction(db, {
+          sessionId: 'session-empty-rollback',
+          turnKey: 'empty-rollback',
+          at: 1000,
+        }),
+      /empty observation blocked/,
+    )
+    assert.equal(hasExtractedTurn(db, 'empty-rollback'), false)
+    assert.equal(watermarkOf(db, 'session-empty-rollback'), undefined)
+    assert.equal(
+      Number(db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'extract-empty'").get()?.n ?? 0),
+      0,
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('R4c a conflict in a merged empty extraction rolls back every earlier claim', () => {
+  const dataDir = makeDataDir()
+  const db = openDb(dataDir)
+  try {
+    assert.equal(recordExtractedTurn(db, 'empty-claimed', 'session-empty-conflict', 1), true)
+    setWatermark(db, 'session-empty-conflict', 'before-merge', 1)
+
+    assert.equal(
+      recordEmptyExtraction(db, {
+        sessionId: 'session-empty-conflict',
+        turnKeys: ['empty-new', 'empty-claimed'],
+        at: 2000,
+      }),
+      false,
+    )
+    assert.equal(hasExtractedTurn(db, 'empty-new'), false, 'the first insert rolled back with the batch')
+    assert.equal(hasExtractedTurn(db, 'empty-claimed'), true, 'the existing claimant is unchanged')
+    assert.equal(watermarkOf(db, 'session-empty-conflict'), 'before-merge')
+    assert.equal(
+      Number(db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'extract-empty'").get()?.n ?? 0),
+      0,
+      'a conflicting batch writes no empty-completion observation',
+    )
+  } finally {
+    db.close()
   }
 })
 

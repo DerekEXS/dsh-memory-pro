@@ -6,9 +6,10 @@ export const EMBEDDING_PROTOCOLS = ['openai-compatible', 'dashscope', 'custom'] 
 /** Rerank protocols accepted by the adapter and the settings page. */
 export const RERANK_PROTOCOLS = ['dashscope', 'jina', 'cohere', 'tei', 'generic'] as const
 const VAULT_KEY_PROTECTORS = ['auto', 'dpapi', 'passphrase'] as const
+const ACCESS_SCOPES = ['global', 'user', 'project'] as const
 
 /**
- * Plugin configuration. Every field carries a default so a bare
+ * Plugin configuration (design §13). Every field carries a default so a bare
  * `config: {}` row is valid; unimplemented milestones still expose their
  * documented defaults so upgrades do not change behaviour silently.
  */
@@ -27,6 +28,30 @@ export const Config = z.object({
       source: z.string().default(''),
     })
     .default({}),
+
+  /**
+   * Tool execution ACL. Omitting the whole block keeps the trusted desktop-root
+   * defaults; an explicit block fails closed for every omitted `allow*` flag.
+   * The actor policy narrows these capabilities for ACP workers and subagents,
+   * and `write.projectOnly` remains the legacy project-only shorthand.
+   */
+  access: z
+    .object({
+      readScopes: z.array(z.union(ACCESS_SCOPES.map((scope) => z.const(scope)))).default([...ACCESS_SCOPES]),
+      writeScopes: z.array(z.union(ACCESS_SCOPES.map((scope) => z.const(scope)))).default([...ACCESS_SCOPES]),
+      allowDelete: z.boolean().default(false),
+      allowUpdate: z.boolean().default(false),
+      allowImport: z.boolean().default(false),
+      allowExport: z.boolean().default(false),
+    })
+    .default({
+      readScopes: [...ACCESS_SCOPES],
+      writeScopes: [...ACCESS_SCOPES],
+      allowDelete: true,
+      allowUpdate: true,
+      allowImport: true,
+      allowExport: true,
+    }),
 
   injection: z
     .object({
@@ -55,8 +80,6 @@ export const Config = z.object({
       threadMaxItems: z.natural().default(2),
       /** Token budget of the thread-index section. */
       threadMaxTokens: z.natural().default(400),
-      /** Hours since the thread's last activity before it is surfaced again. */
-      threadIdleHours: z.natural().default(12),
       /**
        * v0.3.4 cross-scope recall: a second, stricter retrieval channel over
        * `global`/`user` operating knowledge plus the current project, so a
@@ -109,7 +132,11 @@ export const Config = z.object({
           maxItems: z.natural().default(3),
           /** Token budget of the decisions section. */
           maxTokens: z.natural().default(500),
-          /** Minimum normalized relevance for a decision. */
+          /**
+           * Minimum normalized relevance for a decision. Reserved while the
+           * authoritative decision channel is disabled; it must be implemented
+           * and tested before `enabled` can be turned on.
+           */
           minScore: z.percent().default(0.35),
         })
         .default({}),
@@ -170,14 +197,14 @@ export const Config = z.object({
       importanceWeight: z.percent().default(0.2),
       /** MMR relevance/diversity trade-off; 1 = relevance only, 0 = diversity only. */
       mmrLambda: z.percent().default(0.7),
-      /** Absolute vector-cosine floor that counts as a relevant signal ( gate). */
+      /** Absolute vector-cosine floor that counts as a relevant signal (R8 gate). */
       minVectorSimilarity: z.percent().default(0.2),
       /** Candidates requested from each pool before decay/MMR cut them down. */
       candidateLimit: z.natural().default(50),
       /** Results a search returns when the caller gives no limit. */
       topK: z.natural().default(20),
       /**
-       * Optional L3 vector mirror. SQLite stays authoritative; the mirror
+       * Optional L3 vector mirror (M8). SQLite stays authoritative; the mirror
        * only accelerates the cold pool and falls back to the brute-force scan
        * when it is missing, stale or disabled.
        */
@@ -219,22 +246,8 @@ export const Config = z.object({
       provider: z.string().default(''),
       apiKeyRef: z.string().default('bailian'),
       temperature: z.number().min(0).max(2).default(0),
-      thinking: z.boolean().default(false),
       maxInputTokens: z.natural().max(32000).default(6000),
       minNewMessages: z.natural().default(2),
-    /**
-     * Let the extractor see the assistant's own turns.
-     *
-     * Off by default, and the default is the point: the assistant's replies are context, not a
-     * knowledge source, and a store that treats them as one eventually reads a suggestion back
-     * as if the user had said it.
-     *
-     * When enabled, an assistant turn becomes available as evidence, but only for `event` and
-     * `pattern` — the kinds that describe the conversation rather than the world. A `fact`, a
-     * `preference` or a `decision` quoting the assistant is still refused, because those three
-     * claim something about reality and the assistant's own reasoning cannot establish it.
-     */
-    captureAssistant: z.boolean().default(false),
       dedupThreshold: z.percent().default(0.7),
       /** Similar memories considered by the dedupe model per candidate. */
       dedupTopK: z.natural().default(3),
@@ -318,10 +331,24 @@ export const Config = z.object({
       autoLockMinutes: z.natural().default(15),
       /** Largest secret one vault entry accepts, in bytes. */
       maxEntryBytes: z.natural().default(65536),
-      /** 0 = ask once per DSH process; >0 = cache the unlocked key for N hours. */
-      passphraseCacheHours: z.natural().default(0),
-      revealRequiresApproval: z.boolean().default(true),
-      useAllowlistRequired: z.boolean().default(true),
+      /** Network policy for model-callable vault_use requests. */
+      use: z
+        .object({
+          allowPrivateNetworks: z.boolean().default(false),
+          allowedCidrs: z.array(z.string()).default([]),
+        })
+        .default({}),
+      /** Resource ceilings for untrusted vault import envelopes. */
+      importLimits: z
+        .object({
+          maxBlobBytes: z.natural().default(16 * 1024 * 1024),
+          maxEntries: z.natural().default(10_000),
+          maxPlaintextBytes: z.natural().default(64 * 1024 * 1024),
+          maxScryptN: z.natural().default(131_072),
+          maxScryptR: z.natural().default(16),
+          maxScryptP: z.natural().default(4),
+        })
+        .default({}),
     })
     .description('Encrypted secret vault.')
     .default({}),
@@ -342,7 +369,7 @@ export const Config = z.object({
       /** Days between two VACUUM runs; 0 vacuums on every dream run. */
       vacuumEveryDays: z.natural().default(7),
       /**
-       * Hard cap on model calls in one semantic phase. Shared by dream
+       * Hard cap on model calls in one semantic phase (T12). Shared by dream
        * semantic work so the budget does not need a second pair of knobs.
        * `0` means unlimited.
        */
@@ -387,7 +414,7 @@ export const Config = z.object({
 
   project: z
     .object({
-      /** Master switch of the project knowledge index. */
+      /** Master switch of the project knowledge index (T13). */
       enabled: z.boolean().default(true),
       /** Most project files one index refresh reads; the rest is truncated. */
       maxFiles: z.natural().default(500),

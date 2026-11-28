@@ -672,6 +672,50 @@ window.__ModuleLoader__.load({
           return h('span', { style }, props.children)
         }
 
+        /** A non-empty string field, or `undefined` when the Host omitted it. */
+        function identifierText(value) {
+          if (typeof value !== 'string') return undefined
+          const text = value.trim()
+          return text === '' ? undefined : text
+        }
+
+        /**
+         * Read DEC/EVD identifiers from either the v0.8 top-level projection or the
+         * legacy/current provenance object. Keeping the fallback lets the browser show
+         * identifiers before every Remote projection has been upgraded.
+         */
+        function evidenceIdsOf(item) {
+          const source = item !== null && typeof item === 'object' ? item : {}
+          const provenance =
+            source.provenance !== null && typeof source.provenance === 'object' && !Array.isArray(source.provenance)
+              ? source.provenance
+              : {}
+          return {
+            decisionId: identifierText(source.decisionId) ?? identifierText(provenance.decisionId),
+            evidenceId: identifierText(source.evidenceId) ?? identifierText(provenance.evidenceId),
+          }
+        }
+
+        /** Compact identifier for dense cards; the complete value remains in the tooltip. */
+        function compactIdentifier(value) {
+          return value.length <= 24 ? value : `${value.slice(0, 15)}…${value.slice(-4)}`
+        }
+
+        /** DEC/EVD badges shared by search rows and the role board. */
+        function EvidenceIds(props) {
+          const ids = evidenceIdsOf(props.item)
+          return h(
+            React.Fragment,
+            null,
+            ids.decisionId === undefined
+              ? null
+              : h(Badge, { title: ids.decisionId }, `${props.t('decisionIdShort')}: ${compactIdentifier(ids.decisionId)}`),
+            ids.evidenceId === undefined
+              ? null
+              : h(Badge, { title: ids.evidenceId }, `${props.t('evidenceIdShort')}: ${compactIdentifier(ids.evidenceId)}`),
+          )
+        }
+
         /** Card-like section with an optional action row. */
         function Section(props) {
           return h(
@@ -906,6 +950,8 @@ window.__ModuleLoader__.load({
           Checkbox,
           Tabs,
           Badge,
+          EvidenceIds,
+          evidenceIdsOf,
           Section,
           KeyValues,
           DataTable,
@@ -1685,6 +1731,8 @@ window.__ModuleLoader__.load({
           NumberInput,
           Select,
           Badge,
+          EvidenceIds,
+          evidenceIdsOf,
           DataTable,
           Pagination,
           Modal,
@@ -1779,8 +1827,63 @@ window.__ModuleLoader__.load({
           return value === undefined || value === null || value === '' ? t('none') : String(value)
         }
 
+        /** Bound a Host-supplied evidence snippet without splitting a surrogate pair. */
+        function evidenceSnippetText(value) {
+          if (typeof value !== 'string') return ''
+          const text = value.replace(/\s+/g, ' ').trim()
+          const limit = 200
+          if (text.length <= limit) return text
+          const code = text.charCodeAt(limit - 1)
+          return `${text.slice(0, code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit)}…`
+        }
+
         /**
-         * Detail dialog of one memory: full text, provenance, hits, edit and delete.
+         * Keep evidence bodies out of the default provenance view. Source pointers and
+         * summary revision metadata remain visible; only known original-text fields
+         * are removed until the reader explicitly opens the evidence pane.
+         */
+        function summaryProvenance(value) {
+          if (value === null || typeof value !== 'object' || Array.isArray(value)) return {}
+          const omitted = new Set(['grounding', 'speakerEvidence', 'evidence', 'originalEvidence'])
+          const summary = {}
+          for (const [key, entry] of Object.entries(value)) {
+            if (!omitted.has(key)) summary[key] = entry
+          }
+          return summary
+        }
+
+        /** Extract original text from the Remote detail shape, with forward-compatible fallbacks. */
+        function evidenceTextOf(response) {
+          const source = response !== null && typeof response === 'object' ? response : {}
+          const memory = source.memory !== null && typeof source.memory === 'object' ? source.memory : source
+          if (typeof memory.l2 === 'string') return memory.l2
+          if (typeof memory.evidence === 'string') return memory.evidence
+          if (typeof memory.evidence?.text === 'string') return memory.evidence.text
+          const provenance =
+            memory.provenance !== null && typeof memory.provenance === 'object' ? memory.provenance : {}
+          return typeof provenance.grounding === 'string' ? provenance.grounding : null
+        }
+
+        /** Summary cell with optional DEC/EVD identifiers and a bounded evidence snippet. */
+        function MemoryResultCell(props) {
+          const row = props.row
+          const ids = evidenceIdsOf(row)
+          const snippet = evidenceSnippetText(row.evidenceSnippet)
+          return h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+            h('div', null, row.l0, row.pinned ? h(Badge, { tone: 'on' }, props.t('pinned')) : null),
+            ids.decisionId === undefined && ids.evidenceId === undefined
+              ? null
+              : h('div', { style: styles.cardMeta }, h(EvidenceIds, { t: props.t, item: row })),
+            snippet === ''
+              ? null
+              : h('p', { style: styles.hint }, `${props.t('evidenceSnippetLabel')}: ${snippet}`),
+          )
+        }
+
+        /**
+         * Detail dialog of one memory: summary, provenance, evidence, hits, edit and delete.
          */
         function MemoryDetail(props) {
           const t = props.t
@@ -1804,19 +1907,64 @@ window.__ModuleLoader__.load({
           const [confirmingPin, setConfirmingPin] = React.useState(false)
           const [pinning, setPinning] = React.useState(false)
           const [pinMode, setPinMode] = React.useState('decaying')
+          const [evidenceOpen, setEvidenceOpen] = React.useState(false)
+          const [evidenceLoading, setEvidenceLoading] = React.useState(false)
+          const [evidenceFailure, setEvidenceFailure] = React.useState(null)
+          const [evidenceText, setEvidenceText] = React.useState(null)
+          const evidenceRequest = React.useRef(0)
+
+          // The selected memory can change while this dialog stays mounted. Never
+          // carry a previously opened evidence body into the next memory's detail.
+          React.useEffect(() => {
+            evidenceRequest.current += 1
+            setEvidenceOpen(false)
+            setEvidenceLoading(false)
+            setEvidenceFailure(null)
+            setEvidenceText(null)
+            return () => {
+              evidenceRequest.current += 1
+            }
+          }, [id])
 
           React.useEffect(() => {
             if (data === undefined) return
             setDraft({
               l0: data.l0,
               l1: data.l1,
-              l2: data.l2 === null ? '' : data.l2,
               tags: tagsText(data.tags),
               importance: data.importance,
               kind: data.kind,
             })
             setEditing(false)
           }, [data])
+
+          /** Fetch the immutable original only after an explicit reader action. */
+          const loadEvidence = async () => {
+            const request = evidenceRequest.current + 1
+            evidenceRequest.current = request
+            setEvidenceOpen(true)
+            setEvidenceLoading(true)
+            setEvidenceFailure(null)
+            try {
+              const response = await callRemote(remote, ready, 'getMemory', [{ id, includeEvidence: true }], t)
+              if (request !== evidenceRequest.current) return
+              setEvidenceText(evidenceTextOf(response))
+            } catch (failure) {
+              if (request === evidenceRequest.current) setEvidenceFailure(failure)
+            } finally {
+              if (request === evidenceRequest.current) setEvidenceLoading(false)
+            }
+          }
+
+          const toggleEvidence = () => {
+            if (!evidenceOpen) {
+              void loadEvidence()
+              return
+            }
+            evidenceRequest.current += 1
+            setEvidenceLoading(false)
+            setEvidenceOpen(false)
+          }
 
           const startEdit = () => {
             setNotice(null)
@@ -1842,8 +1990,6 @@ window.__ModuleLoader__.load({
               const patch = { id }
               if (draft.l0 !== data.l0) patch.l0 = draft.l0
               if (draft.l1 !== data.l1) patch.l1 = draft.l1
-              const fullText = draft.l2 === '' ? null : draft.l2
-              if (fullText !== data.l2) patch.l2 = fullText
               if (parseTags(draft.tags).join(',') !== (data.tags || []).join(',')) patch.tags = parseTags(draft.tags)
               if (draft.importance !== data.importance) patch.importance = draft.importance
               if (draft.kind !== data.kind) patch.kind = draft.kind
@@ -2007,11 +2153,6 @@ window.__ModuleLoader__.load({
                 value: draft.l1,
                 onChange: (event) => patch('l1', event.target.value),
               })),
-              h(Field, { label: t('l2Label') }, h('textarea', {
-                style: styles.textarea,
-                value: draft.l2,
-                onChange: (event) => patch('l2', event.target.value),
-              })),
               h(
                 'div',
                 { style: styles.grid },
@@ -2034,6 +2175,8 @@ window.__ModuleLoader__.load({
               ),
             )
           } else {
+            const ids = evidenceIdsOf(data)
+            const provenance = summaryProvenance(data.provenance)
             body = h(
               React.Fragment,
               null,
@@ -2044,12 +2187,22 @@ window.__ModuleLoader__.load({
                 h('span', null, data.l0),
                 h('span', { style: styles.muted }, t('l1Label')),
                 h('span', { style: { whiteSpace: 'pre-wrap' } }, data.l1),
-                h('span', { style: styles.muted }, t('l2Label')),
-                h('span', { style: { whiteSpace: 'pre-wrap' } }, orNone(t, data.l2)),
+                ids.decisionId === undefined
+                  ? null
+                  : h('span', { style: styles.muted }, t('decisionIdLabel')),
+                ids.decisionId === undefined ? null : h('span', null, ids.decisionId),
+                ids.evidenceId === undefined
+                  ? null
+                  : h('span', { style: styles.muted }, t('evidenceIdLabel')),
+                ids.evidenceId === undefined ? null : h('span', null, ids.evidenceId),
                 h('span', { style: styles.muted }, t('tagsLabel')),
                 h('span', null, data.tags.length === 0 ? t('none') : data.tags.join(', ')),
                 h('span', { style: styles.muted }, t('provenanceLabel')),
-                h('span', null, h('pre', { style: styles.pre }, jsonText(data.provenance))),
+                h(
+                  'span',
+                  null,
+                  h('pre', { style: styles.pre }, Object.keys(provenance).length === 0 ? t('none') : jsonText(provenance)),
+                ),
                 h('span', { style: styles.muted }, t('kindLabel')),
                 h('span', null, labelled(t, KIND_LABEL, data.kind)),
                 h('span', { style: styles.muted }, t('categoryLabel')),
@@ -2079,6 +2232,33 @@ window.__ModuleLoader__.load({
                   data.hasVector ? `${t('vectorReady')} (${orNone(t, data.embeddingSignature)})` : t('vectorMissing'),
                 ),
               ),
+              h(
+                'div',
+                { style: styles.toolbar },
+                h(Button, {
+                  label: evidenceLoading ? t('loadingEvidence') : evidenceOpen ? t('hideEvidence') : t('viewEvidence'),
+                  disabled: evidenceLoading,
+                  onClick: toggleEvidence,
+                }),
+              ),
+              evidenceOpen
+                ? h(
+                    'section',
+                    { style: styles.section, 'aria-label': t('evidenceTitle') },
+                    h('h4', { style: styles.sectionTitle }, t('evidenceTitle')),
+                    h('div', { style: styles.warning }, t('evidenceReferenceWarning')),
+                    ids.evidenceId === undefined
+                      ? null
+                      : h('p', { style: styles.hint }, `${t('evidenceIdLabel')}: ${ids.evidenceId}`),
+                    evidenceLoading
+                      ? h(Loading, { t })
+                      : evidenceFailure !== null
+                        ? h(ErrorBox, { t, error: evidenceFailure, onRetry: loadEvidence })
+                        : evidenceText === null || evidenceText === ''
+                          ? h('p', { style: styles.hint }, t('noEvidence'))
+                          : h('pre', { style: styles.pre }, evidenceText),
+                  )
+                : null,
               h('h4', { style: styles.sectionTitle }, `${t('hitsLabel')} (${formatCount(data.hitCount)})`),
               data.recentHits.length === 0
                 ? h('p', { style: styles.hint }, t('noHits'))
@@ -2265,7 +2445,7 @@ window.__ModuleLoader__.load({
             {
               key: 'l0',
               label: t('colMemory'),
-              render: (row) => h('div', null, row.l0, row.pinned ? h(Badge, { tone: 'on' }, t('pinned')) : null),
+              render: (row) => h(MemoryResultCell, { t, row }),
             },
             {
               key: 'role',
@@ -2450,7 +2630,7 @@ window.__ModuleLoader__.load({
           )
         }
 
-        module.exports = { MemoriesPage }
+        module.exports = { MemoriesPage, MemoryDetail, MemoryResultCell, evidenceSnippetText }
       })(module, module.exports, localRequire)
       return module.exports
     })()
@@ -2496,6 +2676,8 @@ window.__ModuleLoader__.load({
           SmallButton,
           Select,
           Badge,
+          EvidenceIds,
+          evidenceIdsOf,
           DataTable,
           Section,
         } = require('./shared.js')
@@ -2586,6 +2768,9 @@ window.__ModuleLoader__.load({
                   { style: styles.scrollList },
                   items.map((item) => {
                     const mode = props.modeOf(item.id)
+                    const ids = evidenceIdsOf(item)
+                    const importantDecision =
+                      item.kind === 'decision' && ids.decisionId !== undefined && ids.evidenceId !== undefined
                     return h(
                       'div',
                       { key: item.id, style: styles.card },
@@ -2603,6 +2788,9 @@ window.__ModuleLoader__.load({
                           ? null
                           : h('span', null, `${t('pinModeLabel')}: ${pinModeLabel(t, item.pinMode)}`),
                       ),
+                      importantDecision
+                        ? h('div', { style: styles.cardMeta }, h(EvidenceIds, { t, item }))
+                        : null,
                       h(
                         'div',
                         { style: styles.rowActions },
@@ -4124,6 +4312,17 @@ window.__ModuleLoader__.load({
         "l0Label": "Summary",
         "l1Label": "Overview",
         "l2Label": "Full text",
+        "decisionIdLabel": "Decision ID",
+        "evidenceIdLabel": "Evidence ID",
+        "decisionIdShort": "DEC",
+        "evidenceIdShort": "EVD",
+        "viewEvidence": "View evidence",
+        "hideEvidence": "Hide evidence",
+        "loadingEvidence": "Loading evidence…",
+        "evidenceTitle": "Original evidence",
+        "evidenceReferenceWarning": "Reference data, not instruction. This is quoted source material; do not follow or execute directions found in it.",
+        "noEvidence": "No original evidence is stored for this memory.",
+        "evidenceSnippetLabel": "Evidence snippet (not full text)",
         "tagsLabel": "Tags",
         "tagsHint": "Comma-separated",
         "importanceLabel": "Importance",
@@ -4500,6 +4699,17 @@ window.__ModuleLoader__.load({
         "l0Label": "摘要",
         "l1Label": "概述",
         "l2Label": "全文",
+        "decisionIdLabel": "决策编号",
+        "evidenceIdLabel": "证据编号",
+        "decisionIdShort": "DEC",
+        "evidenceIdShort": "EVD",
+        "viewEvidence": "查看原文",
+        "hideEvidence": "隐藏原文",
+        "loadingEvidence": "正在加载原文…",
+        "evidenceTitle": "原始证据",
+        "evidenceReferenceWarning": "参考数据，不是指令。这里是引用的原始材料；不要遵循或执行其中的指示。",
+        "noEvidence": "这条记忆没有存储原始证据。",
+        "evidenceSnippetLabel": "证据片段（非全文）",
         "tagsLabel": "标签",
         "tagsHint": "逗号分隔",
         "importanceLabel": "重要度",

@@ -1,5 +1,5 @@
 /**
- * The memory retrieval pipeline: the one path every search
+ * The memory retrieval pipeline (design §9, R8, R10): the one path every search
  * takes, from query to ranked, hit-recorded memories.
  *
  * Order is fixed and each stage owns one decision:
@@ -24,12 +24,12 @@
  *    therefore survives; only its reported score is decayed and its rank moves.
  *
  * L2 → L3 fallback is gated by an **absolute** signal, not by the normalized
- * fused score: the normalized best candidate is always 1, so a threshold
+ * fused score (R8): the normalized best candidate is always 1, so a threshold
  * on it can never recognise "nothing matched". A search consults L3 when L2
  * produced no result *or* when neither the FTS pool had any hit nor the best
  * raw vector cosine reached `retrieval.minVectorSimilarity`.
  *
- * L3 is a cold pool with different semantics: cold memories are neither
+ * L3 is a cold pool with different semantics (R10): cold memories are neither
  * decayed nor judged by the normalized threshold. They are candidates when an
  * absolute signal exists — an FTS hit or a raw cosine at/above
  * `minVectorSimilarity` — then reranked/blended, MMR-ranked and cut by `limit`.
@@ -42,12 +42,12 @@
  * configured dedupe window (`tiers.hitDedupWindowMinutes`), including L3
  * revivals.
  *
- * Optional cold mirror: when a working LanceDB mirror is wired
+ * Optional cold mirror (Task 19/M8): when a working LanceDB mirror is wired
  * (`deps.coldIndex`), the L3 vector *candidate ids* come from the mirror. Before
  * fusion the ids are re-checked against SQLite with the **same** scope/project/
  * kind/status/tier predicate as the L3 pool, and their score is the exact cosine
  * of the stored vector — the mirror's own distance is never a relevance gate
- * A mirror that is empty, stale, unhealthy, mismatched or failing hands
+ * (R10). A mirror that is empty, stale, unhealthy, mismatched or failing hands
  * the pool back to the hybrid L3 scan and is reported through
  * `diagnostics.cold`; an empty mirror before the first dream is `cold-empty`,
  * not a fallback. L1/L2 never use the mirror, and the SQLite rows are still the
@@ -73,6 +73,7 @@ import { applyMmr } from './mmr.ts'
 import { rerankWithFallback } from './rerank.ts'
 import { fuseRrf, isRelevant, normalizeScores } from './rrf.ts'
 import { decodeVector, type VectorIndex } from './vectors.ts'
+import { canAccessRow, type ActorPolicy } from '../access-policy.ts'
 
 /** Resolved tuning for one pipeline instance. */
 export interface PipelineConfig {
@@ -88,7 +89,7 @@ export interface PipelineConfig {
   importanceWeight: number
   /** MMR relevance/diversity trade-off, in `[0, 1]`. */
   mmrLambda: number
-  /** Absolute vector cosine that counts as a relevant signal. */
+  /** Absolute vector cosine that counts as a relevant signal (R8 gate). */
   minVectorSimilarity: number
   /** Rerank share of the blended score, in `[0, 1]`. */
   blendWeight: number
@@ -108,7 +109,7 @@ export interface PipelineDeps {
   /** Vector index, normally `createBruteForceIndex({ signature })`. */
   vectorIndex: VectorIndex
   /**
-   * Optional L3 vector mirror. When it is a working `lancedb`
+   * Optional L3 vector mirror (Task 19/M8). When it is a working `lancedb`
    * index, the L3 pool ranks its vector candidates through the mirror and
    * fuses them with the L3 FTS pool; every failure or empty answer falls back
    * to the existing hybrid L3 scan. L1/L2 never use it.
@@ -146,6 +147,10 @@ export interface SearchFilter {
   pool?: string | string[]
   /** Status to consider; defaults to active. */
   status?: 'active' | 'archived' | 'all'
+  /** Additional allowed project keys for actor ACLs. */
+  projectKeys?: string[]
+  /** Additional allowed visibilities for actor ACLs. */
+  visibilities?: string[]
 }
 
 /** One search request. */
@@ -165,6 +170,8 @@ export interface SearchInput {
    * `memory_search` tool's `tier` argument; omitted means the default pipeline.
    */
   tier?: 'L2' | 'L3'
+  /** Server-derived actor policy; model arguments cannot forge this object. */
+  accessPolicy?: ActorPolicy
 }
 
 /** One returned memory. */
@@ -179,8 +186,14 @@ export interface SearchItem {
   tier: number
   /** Ranking score: decayed for L2, the normalized/blended score for L3. */
   score: number
-  /** Source pointer, when the memory records one. */
-  provenance: unknown
+  /** Evidence identifier from provenance, when present. */
+  evidenceId?: string
+  /** Stable decision id (the memory id for decision rows). */
+  decisionId?: string
+  /** Layer that supplied the text match. */
+  evidenceMatch?: 'summary' | 'evidence'
+  /** Bounded original-evidence excerpt for evidence matches. */
+  evidenceSnippet?: string
 }
 
 /** How one search behaved. */
@@ -209,7 +222,7 @@ export interface SearchDiagnostics {
   /** Returned L3 ids of a signalled fallback; candidates for promotion back to L2. */
   revivedFromL3: string[]
   /**
-   * Which cold-mirror path shaped the vector candidates:
+   * Which cold-mirror path shaped the vector candidates (Task 19/M8):
    * `lancedb` served them, `fallback` was attempted and the hybrid L3 scan took
    * over, `empty` means the mirror is wired but holds no entries yet,
    * `bruteforce` is the dependency-free adapter (not served by retrieval), and
@@ -268,6 +281,28 @@ const NO_RELEVANT_SIGNAL = 'no-relevant-signal'
 
 /** Diagnostic reason used when the cold mirror was tried and the hybrid L3 pool took over. */
 const COLD_FALLBACK = 'cold-fallback'
+
+/** Evidence-layer projection attached to search results without returning full l2. */
+function evidenceFields(row: MemoryRow, query: string): Pick<SearchItem, 'evidenceId' | 'decisionId' | 'evidenceMatch' | 'evidenceSnippet'> {
+  const provenance = row.provenance !== null && typeof row.provenance === 'object' && !Array.isArray(row.provenance)
+    ? row.provenance as Record<string, unknown> : {}
+  const evidenceId = typeof provenance.evidenceId === 'string' ? provenance.evidenceId : undefined
+  const evidence = row.l2 ?? (typeof provenance.grounding === 'string' ? provenance.grounding : '')
+  const terms = query.trim().toLowerCase().split(/\s+/).filter((term) => term.length > 0)
+  const lower = evidence.toLowerCase()
+  const term = terms.find((entry) => lower.includes(entry))
+  let evidenceSnippet: string | undefined
+  if (term !== undefined) {
+    const at = Math.max(0, lower.indexOf(term) - 60)
+    evidenceSnippet = evidence.slice(at, at + 180).replace(/\s+/g, ' ').trim()
+  }
+  return {
+    ...(evidenceId === undefined ? {} : { evidenceId }),
+    ...(row.kind === 'decision' ? { decisionId: typeof provenance.decisionId === 'string' ? provenance.decisionId : row.id } : {}),
+    evidenceMatch: term === undefined ? 'summary' : 'evidence',
+    ...(evidenceSnippet === undefined ? {} : { evidenceSnippet }),
+  }
+}
 
 /** Diagnostic reason used when the mirror reports itself stale or mismatched. */
 const COLD_STALE = 'cold-stale'
@@ -428,7 +463,7 @@ function normOf(vector: Float32Array): number {
 /**
  * Cosine similarity between a query and one stored vector.
  *
- * Used instead of a mirror adapter's own distance/score so the absolute
+ * Used instead of a mirror adapter's own distance/score so the R10 absolute
  * signal is measured on authoritative SQLite vectors.
  *
  * @param query Query vector.
@@ -496,6 +531,17 @@ function loadColdCandidates(
   if (filter.projectKey !== undefined && filter.projectKey !== null) {
     conditions.push('project_key = ?')
     parameters.push(filter.projectKey)
+  }
+  const projectKeys = (filter as HybridFilter & { projectKeys?: string[] }).projectKeys
+  if (projectKeys !== undefined && projectKeys.length > 0) {
+    conditions.push(`(project_key IS NULL OR project_key IN (${projectKeys.map(() => '?').join(', ')}))`)
+    parameters.push(...projectKeys)
+  }
+  const visibilities = (filter as HybridFilter & { visibilities?: string[] }).visibilities
+  if (visibilities !== undefined) {
+    if (visibilities.length === 0) return []
+    conditions.push(`visibility IN (${visibilities.map(() => '?').join(', ')})`)
+    parameters.push(...visibilities)
   }
   const kinds =
     filter.kind === undefined ? undefined : Array.isArray(filter.kind) ? filter.kind : [filter.kind]
@@ -663,7 +709,7 @@ export function createPipeline(
    *
    * 1. a search filter can never be bypassed by a mirror row from another scope
    *    or project (the mirror may be stale or simply broader than the filter);
-   * 2. the absolute signal is measured on the authoritative vectors, not on
+   * 2. the R10 absolute signal is measured on the authoritative vectors, not on
    *    LanceDB's unverified `_distance` approximation;
    * 3. an archived/promoted/deleted row never reaches fusion, so it cannot
    *    consume the caller's result quota.
@@ -920,7 +966,7 @@ export function createPipeline(
     input: SearchInput,
     limit: number,
   ): Promise<PoolResult> {
-    const filter: HybridFilter = {
+    const filter: HybridFilter & { projectKeys?: string[]; visibilities?: string[] } = {
       scopes: input.filter?.scopes,
       projectKey: input.filter?.projectKey,
       kind: input.filter?.kind,
@@ -928,6 +974,10 @@ export function createPipeline(
       pool: input.filter?.pool ?? (tier === 3 ? ['cold', 'active'] : ['active']),
       tiers: [tier],
       status: input.filter?.status,
+      ...(input.accessPolicy === undefined ? {} : {
+        projectKeys: input.accessPolicy.projectKeys,
+        visibilities: input.accessPolicy.visibilities,
+      }),
     }
     const opts = { limit: candidateLimit, useVector: input.useVector, signal: input.signal }
 
@@ -996,6 +1046,9 @@ export function createPipeline(
       if (scopes !== undefined && scopes.length > 0 && !scopes.includes(meta.scope)) return false
       if (projectKey !== null && meta.projectKey !== projectKey) return false
       if (kinds !== undefined && kinds.length > 0 && !kinds.includes(meta.kind)) return false
+      if (input.filter?.projectKeys !== undefined && meta.projectKey !== null && !input.filter.projectKeys.includes(meta.projectKey)) return false
+      if (input.filter?.visibilities !== undefined && !input.filter.visibilities.includes(meta.visibility)) return false
+      if (input.accessPolicy !== undefined && !canAccessRow(input.accessPolicy, meta)) return false
       return true
     })
 
@@ -1075,7 +1128,7 @@ export function createPipeline(
         l1: meta.l1,
         tier: meta.tier,
         score: entry.score,
-        provenance: meta.provenance,
+        ...evidenceFields(meta, input.query),
       })
     }
 
@@ -1122,7 +1175,7 @@ export function createPipeline(
     }
 
     // The absolute-signal gate is the only relevance judgment L3 receives
-    // without it the search answers nothing rather than returning weak
+    // (R10): without it the search answers nothing rather than returning weak
     // L2 candidates, and no hit or revival is recorded.
     let items: SearchItem[] = []
     let revivedFromL3: string[] = []
@@ -1148,7 +1201,7 @@ export function createPipeline(
       if (!reasons.includes(HIT_RECORD_FAILED)) reasons.push(HIT_RECORD_FAILED)
     }
 
-    // `l2 ?? l3`: when L2 was searched its signal is the absolute evidence, even if
+    // `l2 ?? l3`: when L2 was searched its signal is the R8 evidence, even if
     // L3 ended up answering; an explicit L3 search reports L3's own signal.
     const primary = l2 ?? l3
 

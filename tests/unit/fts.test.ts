@@ -3,8 +3,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
 import { openDb } from '../../src/store/db.ts'
-import { rebuildFts, searchFts, type SearchFtsOptions } from '../../src/store/fts.ts'
+import { ftsDriftDetected, rebuildFts, searchFts, type SearchFtsOptions } from '../../src/store/fts.ts'
 import { buildSearchText, getMemory, saveMemory } from '../../src/store/memories.ts'
 import { cjkBigram } from '../../src/util/token.ts'
 
@@ -14,6 +15,22 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-pro-fts-'))
   createdDirs.push(dir)
   return dir
+}
+
+/** Count actual FTS postings, not external-content rows. */
+function ftsDocCount(db: DatabaseSync): number {
+  db.exec(
+    `CREATE VIRTUAL TABLE temp.fts_docs
+     USING fts5vocab('main', 'memories_fts', 'instance')`,
+  )
+  try {
+    const row = db.prepare('SELECT COUNT(DISTINCT doc) AS total FROM temp.fts_docs').get() as {
+      total: number
+    }
+    return row.total
+  } finally {
+    db.exec('DROP TABLE temp.fts_docs')
+  }
 }
 
 after(() => {
@@ -48,6 +65,82 @@ test('buildSearchText indexes Chinese with bigrams and keeps Latin words', () =>
     buildSearchText({ l0: '中文', l1: 'React todo', tags: ['代码'] }),
     '中文\nreact todo\n代码',
   )
+})
+
+test('semantic evidence is searchable but project_index bodies are not', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const semantic = saveMemory(db, {
+      scope: 'user',
+      kind: 'fact',
+      l0: 'Short summary',
+      l1: 'Overview without the evidence term',
+      l2: 'evidenceonly needle',
+    })
+    const pointer = saveMemory(db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: 'e:/repo',
+      l0: 'src/a.ts',
+      l1: 'Title: module',
+      l2: 'pointeronly needle',
+      indexBody: true,
+    })
+
+    assert.deepEqual(searchFts(db, 'evidenceonly').map((hit) => hit.id), [semantic])
+    assert.deepEqual(searchFts(db, 'pointeronly'), [])
+    assert.equal(getMemory(db, pointer)?.l2, 'pointeronly needle')
+    assert.equal(getMemory(db, pointer)?.searchText, '')
+    assert.equal(ftsDocCount(db), 1)
+    assert.equal(ftsDriftDetected(db), false)
+  } finally {
+    db.close()
+  }
+})
+
+test('ftsDriftDetected treats missing, orphan and pointer postings as drift', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, { scope: 'global', kind: 'fact', l0: 'drift marker', l1: 'd' })
+    assert.equal(ftsDriftDetected(db), false)
+    const row = db.prepare('SELECT rowid, search_text FROM memories WHERE id = ?').get(id) as {
+      rowid: number
+      search_text: string
+    }
+    db.prepare(
+      "INSERT INTO memories_fts(memories_fts, rowid, search_text) VALUES('delete', ?, ?)",
+    ).run(row.rowid, row.search_text)
+    assert.equal(ftsDriftDetected(db), true, 'a missing semantic posting is drift')
+
+    rebuildFts(db)
+    assert.equal(ftsDriftDetected(db), false)
+    db.prepare('INSERT INTO memories_fts(rowid, search_text) VALUES (?, ?)').run(
+      row.rowid + 1_000_000,
+      'orphan marker',
+    )
+    assert.equal(ftsDriftDetected(db), true, 'an orphan posting is drift')
+
+    rebuildFts(db)
+    const pointer = saveMemory(db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: 'e:/repo',
+      l0: 'src/b.ts',
+      l1: 'Title: pointer',
+      l2: 'pointeronly marker',
+    })
+    const pointerRow = db.prepare('SELECT rowid FROM memories WHERE id = ?').get(pointer) as { rowid: number }
+    db.prepare('INSERT INTO memories_fts(rowid, search_text) VALUES (?, ?)').run(
+      pointerRow.rowid,
+      'pointeronly marker',
+    )
+    assert.equal(ftsDriftDetected(db), true, 'a project_index posting is drift')
+    rebuildFts(db)
+    assert.equal(ftsDriftDetected(db), false)
+    assert.deepEqual(searchFts(db, 'pointeronly'), [])
+  } finally {
+    db.close()
+  }
 })
 
 test('searchFts finds Chinese memories through bigram tokens', () => {
@@ -306,6 +399,58 @@ test('rebuildFts recomputes search_text and rebuilds the index for legacy rows',
       [id],
       'rebuilding twice must not duplicate FTS rows',
     )
+  } finally {
+    db.close()
+  }
+})
+
+test('changing a semantic row into a project pointer removes its old posting', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemory(db, { scope: 'project', kind: 'fact', projectKey: 'e:/repo', l0: 'transitionneedle', l1: 'before' })
+    assert.deepEqual(searchFts(db, 'transitionneedle').map((hit) => hit.id), [id])
+    db.prepare("UPDATE memories SET kind = 'project_index', search_text = '' WHERE id = ?").run(id)
+    assert.deepEqual(searchFts(db, 'transitionneedle'), [])
+  } finally {
+    db.close()
+  }
+})
+
+test('rebuildFts clears pointer search_text and indexes semantic l2 evidence', () => {
+  const db = openDb(makeTempDir())
+  try {
+    const semantic = saveMemory(db, {
+      scope: 'global',
+      kind: 'lesson',
+      l0: 'Rebuild summary',
+      l1: 'Overview',
+      l2: 'rebuildevidence needle',
+    })
+    const pointer = saveMemory(db, {
+      scope: 'project',
+      kind: 'project_index',
+      projectKey: 'e:/repo',
+      l0: 'src/c.ts',
+      l1: 'Title: pointer',
+      l2: 'pointer body retained',
+    })
+    db.prepare("UPDATE memories SET search_text = 'stale semantic text' WHERE id = ?").run(semantic)
+    db.prepare("UPDATE memories SET search_text = 'pointeronlystale text' WHERE id = ?").run(pointer)
+    const pointerRow = db.prepare('SELECT rowid FROM memories WHERE id = ?').get(pointer) as { rowid: number }
+    db.prepare('INSERT INTO memories_fts(rowid, search_text) VALUES (?, ?)').run(
+      pointerRow.rowid,
+      'pointeronlystale text',
+    )
+
+    rebuildFts(db)
+
+    assert.equal(getMemory(db, pointer)?.l2, 'pointer body retained')
+    assert.equal(getMemory(db, pointer)?.searchText, '')
+    assert.match(getMemory(db, semantic)?.searchText ?? '', /rebuildevidence needle/)
+    assert.deepEqual(searchFts(db, 'rebuildevidence').map((hit) => hit.id), [semantic])
+    assert.deepEqual(searchFts(db, 'pointeronlystale'), [])
+    assert.equal(ftsDocCount(db), 1)
+    assert.equal(ftsDriftDetected(db), false)
   } finally {
     db.close()
   }

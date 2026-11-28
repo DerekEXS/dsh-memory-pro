@@ -1,5 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { buildSearchText } from './memories.ts'
+import {
+  SQL_CREATE_FTS_TABLE,
+  SQL_CREATE_FTS_TRIGGERS,
+  SQL_DROP_FTS_TRIGGERS,
+} from './migrations.ts'
 import { cjkBigram } from '../util/token.ts'
 
 /** Which stored rows an FTS search may consider. */
@@ -205,10 +210,11 @@ function decodeTags(value: unknown): string[] {
  * The store triggers keep `memories_fts` current, so a healthy database needs no
  * rebuild after a write. This check is the cheap alternative: it reads the
  * index's own document ids through the `fts5vocab` module and compares them with
- * the rows whose `search_text` should be indexed. Missing postings and orphan
- * index rows are both detected without modifying anything; a build whose SQLite
- * lacks `fts5vocab` reports "no drift" instead of forcing a rebuild on every
- * import.
+ * the semantic rows whose `search_text` should be indexed. Missing postings and
+ * orphan index rows are both detected without modifying anything; a posting for
+ * a `project_index` pointer is an orphan because pointers are outside the
+ * expected set. A build whose SQLite lacks `fts5vocab` reports "no drift"
+ * instead of forcing a rebuild on every import.
  *
  * @param db Open database.
  * @returns `true` when the index should be rebuilt.
@@ -225,7 +231,8 @@ export function ftsDriftDetected(db: DatabaseSync): boolean {
       const missingPosting = db
         .prepare(
           `SELECT 1 AS drift FROM memories m
-            WHERE m.search_text <> ''
+            WHERE m.kind <> 'project_index'
+              AND m.search_text <> ''
               AND m.rowid NOT IN (SELECT DISTINCT doc FROM temp.memories_fts_terms)
             LIMIT 1`,
         )
@@ -236,7 +243,7 @@ export function ftsDriftDetected(db: DatabaseSync): boolean {
           `SELECT 1 AS drift
              FROM (SELECT DISTINCT doc FROM temp.memories_fts_terms) v
              LEFT JOIN memories m ON m.rowid = v.doc
-            WHERE m.rowid IS NULL
+            WHERE m.rowid IS NULL OR m.kind = 'project_index'
             LIMIT 1`,
         )
         .get()
@@ -254,19 +261,20 @@ export function ftsDriftDetected(db: DatabaseSync): boolean {
 }
 
 /**
- * Rebuild the external-content FTS index from the content table, then recompute
- * `search_text` for every memory from its `l0`, `l1` and `tags`. The index is
- * rebuilt first so a drifted index gets repaired: the per-row updates fire
- * `memories_au`, whose FTS5 `delete` fails unless the posting being replaced is
- * present. This upgrades rows written before bigram tokenization and repairs an
- * index whose postings were lost; rebuilding an already healthy index is a no-op.
+ * Rebuild the external-content FTS index from the current boundary contract.
+ *
+ * `project_index` rows keep their `l2` but receive an empty `search_text` and no
+ * posting. Ordinary semantic rows are rebuilt from `l0 + l1 + l2 + tags`, so raw
+ * evidence remains searchable. The table and triggers are recreated together to
+ * match the migration and to avoid update-trigger deletes against a drifted
+ * index.
  *
  * @param db Open database.
  */
 export function rebuildFts(db: DatabaseSync): void {
   db.exec('BEGIN IMMEDIATE')
   try {
-    db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+    db.exec(SQL_DROP_FTS_TRIGGERS)
     const rows = db.prepare('SELECT id, kind, l0, l1, l2, tags FROM memories').all()
     const update = db.prepare('UPDATE memories SET search_text = ? WHERE id = ?')
     for (const row of rows) {
@@ -274,12 +282,24 @@ export function rebuildFts(db: DatabaseSync): void {
       const l0 = typeof row.l0 === 'string' ? row.l0 : ''
       const l1 = typeof row.l1 === 'string' ? row.l1 : ''
       const tags = decodeTags(row.tags)
-      // Project index rows index their body too, so a repair keeps the
-      // same retrieval coverage the writer established.
-      const body =
-        row.kind === 'project_index' && typeof row.l2 === 'string' ? row.l2 : undefined
-      update.run(buildSearchText({ l0, l1, ...(body === undefined ? {} : { body }), tags }), id)
+      const searchText =
+        row.kind === 'project_index'
+          ? ''
+          : buildSearchText({
+              l0,
+              l1,
+              ...(typeof row.l2 === 'string' ? { body: row.l2 } : {}),
+              tags,
+            })
+      update.run(searchText, id)
     }
+    db.exec('DROP TABLE IF EXISTS memories_fts')
+    db.exec(SQL_CREATE_FTS_TABLE)
+    db.exec(`
+      INSERT INTO memories_fts(rowid, search_text)
+      SELECT rowid, search_text FROM memories WHERE kind <> 'project_index';
+    `)
+    db.exec(SQL_CREATE_FTS_TRIGGERS)
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')

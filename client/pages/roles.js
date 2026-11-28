@@ -31,6 +31,8 @@ const {
   SmallButton,
   Select,
   Badge,
+  EvidenceIds,
+  evidenceIdsOf,
   DataTable,
   Section,
 } = require('./shared.js')
@@ -121,6 +123,9 @@ function RoleColumn(props) {
           { style: styles.scrollList },
           items.map((item) => {
             const mode = props.modeOf(item.id)
+            const ids = evidenceIdsOf(item)
+            const importantDecision =
+              item.kind === 'decision' && ids.decisionId !== undefined && ids.evidenceId !== undefined
             return h(
               'div',
               { key: item.id, style: styles.card },
@@ -138,6 +143,9 @@ function RoleColumn(props) {
                   ? null
                   : h('span', null, `${t('pinModeLabel')}: ${pinModeLabel(t, item.pinMode)}`),
               ),
+              importantDecision
+                ? h('div', { style: styles.cardMeta }, h(EvidenceIds, { t, item }))
+                : null,
               h(
                 'div',
                 { style: styles.rowActions },

@@ -4,10 +4,18 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: node ${{ matrix.node }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -22,11 +30,92 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      # The test suite never loads the optional native LanceDB package: the cold
-      # mirror adapter degrades without it and every cold-path test is written
-      # against the dependency-free branch. Omitting optional dependencies keeps
-      # CI on the same footprint a consumer gets with `npm ci --omit=optional`.
+      # Keep the default gate on the dependency-free consumer path. The separate
+      # native job below installs and exercises the real optional LanceDB package.
       - run: npm ci --omit=optional
       - run: npm run typecheck
       - run: npm test
+      - run: node client/build-pages.mjs --check
       - run: npm run build
+
+  windows:
+    name: windows node 24
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --omit=optional
+      - run: npm run typecheck
+      - run: npm test
+      - run: node client/build-pages.mjs --check
+      - run: npm run build
+
+  optional-lancedb:
+    name: optional LanceDB native persistence
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      # Unlike the default jobs, this installs optional dependencies and fails
+      # if the real native package cannot load, persist and reopen its table.
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: node client/build-pages.mjs --check
+      - run: npm run build
+      - name: Exercise real LanceDB across a restart
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { mkdtemp, rm } from 'node:fs/promises'
+          import { tmpdir } from 'node:os'
+          import { join } from 'node:path'
+          import { createLanceColdIndex } from './dist/retrieval/lancedb-index.js'
+
+          const dir = await mkdtemp(join(tmpdir(), 'dmp-lancedb-ci-'))
+          const signature = 'ci|native|4'
+          const rows = [
+            { id: 'alpha', vector: new Float32Array([1, 0, 0, 0]), signature },
+            { id: 'beta', vector: new Float32Array([0, 1, 0, 0]), signature },
+          ]
+          try {
+            const first = await createLanceColdIndex(dir, { table: 'memories', signature })
+            assert.notEqual(first, null, 'optional @lancedb/lancedb must load in this job')
+            assert.equal(first.kind, 'lancedb')
+            try {
+              await first.sync(rows, { replace: true, signature, dim: 4 })
+              const health = await first.health()
+              assert.equal(health.ok, true)
+              assert.equal(health.entries, 2)
+            } finally {
+              await first.close()
+            }
+
+            const restarted = await createLanceColdIndex(dir, {
+              table: 'memories',
+              meta: { kind: 'lancedb', entries: 2, signature, dim: 4, syncedAt: 0, stale: false },
+            })
+            assert.notEqual(restarted, null, 'the persisted native table must reopen')
+            assert.equal(restarted.kind, 'lancedb')
+            try {
+              const health = await restarted.health()
+              assert.equal(health.ok, true)
+              assert.equal(health.entries, 2)
+              const hits = await restarted.search(new Float32Array([1, 0, 0, 0]), { limit: 1 })
+              assert.equal(hits[0]?.id, 'alpha')
+            } finally {
+              await restarted.close()
+            }
+          } finally {
+            await rm(dir, { recursive: true, force: true })
+          }
+          NODE

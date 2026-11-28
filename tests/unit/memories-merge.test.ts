@@ -10,6 +10,7 @@ import {
   applyMerge,
   archiveMemory,
   getMemory,
+  refreshMemoryVector,
   saveMemory,
   saveMemoryWithVector,
 } from '../../src/store/memories.ts'
@@ -76,6 +77,80 @@ test('saveMemoryWithVector stores the text, vector and signature together', () =
   })
 })
 
+test('applyMerge clears the stale vector and refreshMemoryVector embeds the final summary', async () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemoryWithVector(
+      db,
+      { scope: 'user', kind: 'fact', l0: 'Old summary', l1: 'Old overview' },
+      encodeVector([1, 0]),
+      'fake|embed|2',
+    )
+    applyMerge(db, id, {
+      l0: 'Final summary',
+      l1: 'Final overview',
+      tags: ['final'],
+      importance: 0.8,
+      updatedAt: 10,
+    })
+    const merged = getMemory(db, id)
+    assert.ok(merged)
+    assert.equal(merged.vector, null)
+    assert.equal(merged.embeddingSignature, null)
+
+    let embeddedText = ''
+    const stored = await refreshMemoryVector(
+      db,
+      id,
+      async (text) => {
+        embeddedText = text
+        return encodeVector([0, 1])
+      },
+      'fake|embed|2',
+    )
+    assert.equal(stored, true)
+    assert.equal(embeddedText, 'Final summary\nFinal overview')
+    const refreshed = getMemory(db, id)
+    assert.equal(refreshed?.embeddingSignature, 'fake|embed|2')
+    assert.deepEqual(Array.from(refreshed?.vector ?? []), Array.from(encodeVector([0, 1])))
+  } finally {
+    db.close()
+  }
+})
+
+test('refreshMemoryVector clears the vector when final-summary embedding fails', async () => {
+  const db = openDb(makeTempDir())
+  try {
+    const id = saveMemoryWithVector(
+      db,
+      { scope: 'user', kind: 'fact', l0: 'Old summary', l1: 'Old overview' },
+      encodeVector([1, 0]),
+      'fake|embed|2',
+    )
+    applyMerge(db, id, {
+      l0: 'Final summary',
+      l1: 'Final overview',
+      tags: [],
+      importance: 0.5,
+      updatedAt: 10,
+    })
+    const stored = await refreshMemoryVector(
+      db,
+      id,
+      async () => {
+        throw new Error('embedding unavailable')
+      },
+      'fake|embed|2',
+    )
+    assert.equal(stored, false)
+    const row = getMemory(db, id)
+    assert.equal(row?.vector, null)
+    assert.equal(row?.embeddingSignature, null)
+  } finally {
+    db.close()
+  }
+})
+
 test('applyMerge rewrites the text, rebuilds search text and unions provenance', () => {
   withDb((db) => {
     const id = seed(db)
@@ -102,11 +177,13 @@ test('applyMerge rewrites the text, rebuilds search text and unions provenance',
     assert.equal(row.updatedAt, 1_234_567_890)
     assert.match(row.searchText, /prefers pnpm/i)
     assert.doesNotMatch(row.searchText, /uses npm/i)
-    assert.deepEqual(row.provenance, {
-      sessionId: 's1',
-      messageIds: ['a', 'b', 'c'],
-      grounding: 'we use pnpm here',
-    })
+    const provenance = row.provenance as Record<string, unknown>
+    assert.equal(provenance.sessionId, 's1')
+    assert.deepEqual(provenance.messageIds, ['a', 'b', 'c'])
+    assert.equal(provenance.grounding, 'we use pnpm here')
+    assert.equal(provenance.summaryRevision, 1)
+    assert.equal(provenance.summaryModel, 'merge')
+    assert.equal((provenance.evidenceHistory as Array<{ grounding: string }>)[0]?.grounding, 'we use pnpm here')
   })
 })
 
@@ -131,6 +208,7 @@ test('applyMerge keeps the stored full text unless the merge supplies one', () =
 
     applyMerge(db, id, { ...base, l2: 'New full text about pnpm.', updatedAt: 2 })
     assert.equal(getMemory(db, id)?.l2, 'New full text about pnpm.', 'a supplied l2 replaces it')
+    assert.match(getMemory(db, id)?.searchText ?? '', /new full text about pnpm/i)
   })
 })
 
@@ -155,11 +233,12 @@ test('applyMerge keeps the stored session and grounding of earlier evidence', ()
     })
 
     const row = getMemory(db, id)
-    assert.deepEqual(row?.provenance, {
-      sessionId: 's1',
-      messageIds: ['a', 'b', 'c', 'd'],
-      grounding: 'first grounding',
-    })
+    const provenance = row?.provenance as Record<string, unknown>
+    assert.equal(provenance.sessionId, 's1')
+    assert.deepEqual(provenance.messageIds, ['a', 'b', 'c', 'd'])
+    assert.equal(provenance.grounding, 'first grounding')
+    assert.equal(provenance.summaryRevision, 2)
+    assert.equal((provenance.evidenceHistory as Array<{ grounding: string }>).length, 2)
   })
 })
 

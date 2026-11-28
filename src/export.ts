@@ -1,5 +1,5 @@
 /**
- * Whole-store import/export.
+ * Whole-store import/export (design §14.7, Task 18).
  *
  * Two directions, one self-describing JSON document:
  *
@@ -35,6 +35,7 @@
  * that exports or restores vault secrets supplies the unlocked {@link VaultRuntime}.
  */
 import type { DatabaseSync, SQLOutputValue, StatementSync } from 'node:sqlite'
+import { isDecisionId, isEvidenceId } from './model/evidence.ts'
 import { ftsDriftDetected, rebuildFts } from './store/fts.ts'
 import {
   MEMORY_KINDS,
@@ -46,6 +47,7 @@ import {
   type MemoryScope,
 } from './store/memories.ts'
 import { listVaultEntries } from './store/vault.ts'
+import { redactSecrets } from './util/redact.ts'
 import { nowMs } from './util/time.ts'
 import {
   DEFAULT_SCRYPT_N,
@@ -132,6 +134,8 @@ export interface ImportOptions {
   passphrase?: string
   /** `replace` swaps the store; `merge` upserts by id. */
   strategy: 'merge' | 'replace'
+  /** Redact secrets recursively from memory text, tags and provenance; defaults to false for compatibility. */
+  redactSecrets?: boolean
   /** Event time used for rows without timestamps; defaults to the wall clock. */
   now?: number
   /**
@@ -341,6 +345,38 @@ function defaultExportMessage(code: ExportErrorCode): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Redact every string leaf except format-validated provenance identifiers. */
+function redactStringLeaves(value: unknown, key?: string): unknown {
+  if (typeof value === 'string') {
+    if (key === 'evidenceId' || key === 'summaryOf') {
+      return isEvidenceId(value) ? value : redactSecrets(value)
+    }
+    if (key === 'decisionId') return isDecisionId(value) ? value : redactSecrets(value)
+    if (key === 'summaryPreviousHash' && /^sha256:[0-9a-f]{64}$/u.test(value)) return value
+    if (key === 'speaker' && (value === 'user' || value === 'assistant')) return value
+    return redactSecrets(value)
+  }
+  if (Array.isArray(value)) return value.map((item) => redactStringLeaves(item))
+  if (isRecord(value)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([childKey, item]) => [childKey, redactStringLeaves(item, childKey)]),
+    )
+  }
+  return value
+}
+
+/** Apply the optional UI restore redaction to every user-controlled memory field. */
+function redactMemorySecrets(memory: ExportMemory): ExportMemory {
+  return {
+    ...memory,
+    l0: redactSecrets(memory.l0),
+    l1: redactSecrets(memory.l1),
+    l2: memory.l2 === null ? null : redactSecrets(memory.l2),
+    tags: memory.tags.map((tag) => redactSecrets(tag)),
+    provenance: redactStringLeaves(memory.provenance),
+  }
 }
 
 function asText(value: SQLOutputValue): string {
@@ -570,13 +606,12 @@ function memoryOf(value: unknown, at: number, notes: ValidationNotes | null): Ex
     throw invalid('"visibility" must be project, shared or global')
   }
   const visibility = visibilityValue === undefined ? null : visibilityValue
-  // Absent in a document written before the field existed; `null` then means "leave the stored
-  // value alone", the same contract `visibility` has.
+  // Absence preserves the stored verdict on merge; an explicit null clears it.
   const basisValue = value.basis
   if (basisValue !== undefined && basisValue !== null && basisValue !== 'user' && basisValue !== 'assistant' && basisValue !== 'manual') {
-    throw invalid('"basis" must be user, assistant or manual')
+    throw invalid('"basis" must be user, assistant, manual or null')
   }
-  const basis = basisValue === undefined || basisValue === null ? null : basisValue
+  const basis = basisValue === undefined ? undefined : basisValue
   const pinMode = value.pinMode === undefined ? null : pinModeOf(value.pinMode)
   const coreUntil = coreUntilOf(value.coreUntil)
   return {
@@ -896,7 +931,7 @@ function readVaultMeta(db: DatabaseSync): ExportVault {
 /** A normalized passphrase, or `undefined` when none was supplied. */
 function passphraseOf(value: string | undefined): string | undefined {
   if (value === undefined) return undefined
-  // an explicit empty passphrase is a caller error, never a silent
+  // R18b: an explicit empty passphrase is a caller error, never a silent
   // downgrade to an unencrypted export.
   if (typeof value !== 'string' || value === '') throw new ExportError('invalid-passphrase')
   return value
@@ -988,7 +1023,7 @@ function clampTags(tags: readonly string[]): { tags: string[]; changed: boolean 
 }
 
 /**
- * Apply every import bound to one exported memory.
+ * Apply every import bound to one exported memory (R18c).
  *
  * Text is truncated, an over-long provenance is dropped and the counters record
  * what changed so the caller can report a warning. The result is guaranteed to
@@ -1165,7 +1200,7 @@ function clampAllowlistForExport(hosts: readonly string[]): {
 }
 
 /**
- * Apply every import bound to one exported vault metadata entry.
+ * Apply every import bound to one exported vault metadata entry (R18f).
  *
  * The vault table accepts labels and allowlists the model wrote without a size
  * bound, and an imported secrets blob can carry arbitrary metadata. Exporting
@@ -1278,7 +1313,18 @@ function openDocument(value: Record<string, unknown>, passphrase: string | undef
     ciphertext === null ||
     typeof kdf.N !== 'number' ||
     typeof kdf.r !== 'number' ||
-    typeof kdf.p !== 'number'
+    typeof kdf.p !== 'number' ||
+    !Number.isInteger(kdf.N) ||
+    !Number.isInteger(kdf.r) ||
+    !Number.isInteger(kdf.p) ||
+    kdf.N < 2 ||
+    kdf.N > 2 ** 20 ||
+    (kdf.N & (kdf.N - 1)) !== 0 ||
+    kdf.r < 1 ||
+    kdf.r > 16 ||
+    kdf.p < 1 ||
+    kdf.p > 4 ||
+    kdf.r * kdf.p > 64
   ) {
     throw new ExportError('corrupt-payload')
   }
@@ -1351,7 +1397,7 @@ export async function exportJson(
   const passphrase = passphraseOf(opts.passphrase)
   const counts = noTruncation()
 
-  // apply the import bounds before writing, so a document this module
+  // R18c: apply the import bounds before writing, so a document this module
   // produces is always importable. Truncations are reported, never silent.
   let memories = readMemories(db)
   if (memories.length > MAX_MEMORIES) {
@@ -1430,7 +1476,7 @@ export async function exportJson(
       : MAX_IMPORT_BYTES
   let text = render()
 
-  //  follow-up: field-by-field import bounds are not enough, the *whole*
+  // R18c follow-up: field-by-field import bounds are not enough, the *whole*
   // document must respect the same byte cap `importJson` enforces, or the
   // backup it just wrote would be rejected by its own importer. Reduction is
   // staged from the least- to the most-destructive: full text first, then the
@@ -1501,11 +1547,11 @@ export async function exportJson(
 
 /** Build the canonical FTS source text for one imported memory. */
 function searchTextOf(memory: ExportMemory): string {
-  const body = memory.kind === 'project_index' && memory.l2 !== null ? memory.l2 : undefined
+  if (memory.kind === 'project_index') return ''
   return buildSearchText({
     l0: memory.l0,
     l1: memory.l1,
-    ...(body === undefined ? {} : { body }),
+    ...(memory.l2 === null ? {} : { body: memory.l2 }),
     tags: memory.tags,
   })
 }
@@ -1537,7 +1583,7 @@ const UPDATE_MEMORY_SQL = `UPDATE memories
             tags = ?, provenance = ?, search_text = ?, created_at = ?, updated_at = ?,
             last_hit_at = ?, last_injected_at = ?, hit_count = ?, promote_score = ?,
             pinned = ?, pin_mode = ?, core_until = ?, role = COALESCE(?, role),
-            summarized_at = ?, basis = COALESCE(?, basis)
+            summarized_at = ?, basis = ?
       WHERE id = ?`
 
 /** `UPDATE` variant that also drops a vector computed from other text. */
@@ -1576,16 +1622,24 @@ function derivedRoleOf(memory: ExportMemory): MemoryRole {
  * the same default the v9 migration applies. A row that claims `core` without
  * being backed by a pin (or by a pin mode) is repaired to `broad` and reported,
  * because a core row the lifecycle cannot demote would contradict itself.
+ *
+ * A machine row (`project_index` / `thread_digest`) carries `pinned = 1` as the
+ * dream exemption, not a user pin: the store keeps its `pin_mode` NULL and the
+ * v9 migration exempts these kinds from the `decaying` default. Deriving a mode
+ * here would rewrite the row on every repeated merge, so a machine row always
+ * lands with `pin_mode` NULL regardless of what the document claims.
  */
 function importPinState(memory: ExportMemory, warnings: string[]): ImportPinState {
+  const machine = memory.kind === 'project_index' || memory.kind === 'thread_digest'
+  const pinMode = machine ? null : (memory.pinMode ?? (memory.pinned ? 'decaying' : null))
   let role = memory.role
-  if (role === 'core' && (!memory.pinned || memory.pinMode === null)) {
+  if (role === 'core' && (!memory.pinned || pinMode === null)) {
     role = 'broad'
     warnings.push(`memory ${memory.id}: core without a pin imported as broad`)
   }
   return {
     role,
-    pinMode: memory.pinMode ?? (memory.pinned ? 'decaying' : null),
+    pinMode,
     coreUntil: memory.coreUntil,
   }
 }
@@ -1666,6 +1720,64 @@ function existingMemoryOf(statement: StatementSync, id: string): ExistingMemory 
 }
 
 /**
+ * Preserve immutable evidence fields while allowing non-evidence provenance updates.
+ *
+ * With `redact` set, an incoming evidence value that is exactly the leaf-wise
+ * redaction of the stored one is kept as the stored value instead of rejected:
+ * a redacted restore rewrites secret-bearing leaves of `grounding` and
+ * `evidenceHistory` just like it rewrites `l2`. The comparison reuses
+ * {@link redactStringLeaves} (with the field's own key, so format-validated
+ * identifiers keep their structural exemption) rather than redacting the
+ * serialized JSON wholesale. A genuine tamper still fails the comparison.
+ */
+function mergeImmutableEvidence(existing: unknown, incoming: unknown, redact = false): unknown {
+  if (!isRecord(existing)) return incoming ?? null
+  const before = existing
+  const next = isRecord(incoming) ? incoming : {}
+  const merged: Record<string, unknown> = { ...before, ...next }
+  for (const key of ['evidenceId', 'decisionId', 'grounding', 'evidenceHistory'] as const) {
+    if (!(key in before)) continue
+    if (key in next && JSON.stringify(next[key]) !== JSON.stringify(before[key])) {
+      const redactionOnly =
+        redact && JSON.stringify(next[key]) === JSON.stringify(redactStringLeaves(before[key], key))
+      if (!redactionOnly) {
+        throw invalid(`immutable evidence field "${key}" cannot be changed by import`)
+      }
+    }
+    merged[key] = before[key]
+  }
+  return merged
+}
+
+/**
+ * Whether a merge update persists a change that redaction itself caused.
+ *
+ * A row updated for an unrelated reason (a newer `updatedAt`, a legitimate text
+ * edit) must not inflate the redaction report, and a repeated import whose
+ * redacted fields already match the store must not report a rewrite. Only a
+ * field that redaction changed in the document AND whose effective persisted
+ * value differs from the stored one counts. `provenance` is compared after the
+ * immutable-evidence merge, so evidence kept from the store never counts, and
+ * `memory.l2` is the value after the l2 equivalence restored the stored original.
+ */
+function redactionRewroteRow(
+  original: ExportMemory,
+  memory: ExportMemory,
+  existing: ExportMemory,
+  provenance: unknown,
+): boolean {
+  const differs = (left: unknown, right: unknown): boolean =>
+    JSON.stringify(left) !== JSON.stringify(right)
+  return (
+    (original.l0 !== memory.l0 && memory.l0 !== existing.l0) ||
+    (original.l1 !== memory.l1 && memory.l1 !== existing.l1) ||
+    (differs(original.l2, memory.l2) && differs(memory.l2, existing.l2)) ||
+    (differs(original.tags, memory.tags) && differs(memory.tags, existing.tags)) ||
+    (differs(original.provenance, memory.provenance) && differs(provenance, existing.provenance))
+  )
+}
+
+/**
  * Apply one imported memory over an existing row.
  *
  * The file wins for every exported column, `updatedAt` keeps the newer value,
@@ -1678,7 +1790,11 @@ function updateMemory(
   pin: ImportPinState,
   searchText: string,
   existing: ExistingMemory,
+  provenance: unknown,
 ): void {
+  if (existing.memory.l2 !== null && memory.l2 !== existing.memory.l2) {
+    throw invalid('immutable original evidence l2 cannot be changed by import')
+  }
   const updatedAt = Math.max(existing.memory.updatedAt, memory.updatedAt)
   statement.run(
     memory.scope,
@@ -1698,9 +1814,7 @@ function updateMemory(
     memory.importance,
     memory.confidence,
     JSON.stringify(memory.tags),
-    memory.provenance === null || memory.provenance === undefined
-      ? null
-      : JSON.stringify(memory.provenance),
+    provenance === null ? null : JSON.stringify(provenance),
     searchText,
     memory.createdAt,
     updatedAt,
@@ -1713,7 +1827,7 @@ function updateMemory(
     pin.coreUntil,
     pin.role,
     memory.summarizedAt,
-    memory.basis ?? null,
+    memory.basis === undefined ? (existing.memory.basis ?? null) : memory.basis,
     memory.id,
   )
 }
@@ -1740,6 +1854,7 @@ function sameContent(memory: ExportMemory, existing: ExportMemory): boolean {
       projectKey: value.projectKey,
       pinned: value.pinned,
       role: value.role,
+      visibility: value.visibility,
       pinMode: value.pinMode,
       coreUntil: value.coreUntil,
       promoteScore: value.promoteScore,
@@ -1749,9 +1864,8 @@ function sameContent(memory: ExportMemory, existing: ExportMemory): boolean {
       lastHitAt: value.lastHitAt,
       lastInjectedAt: value.lastInjectedAt,
       summarizedAt: value.summarizedAt,
-    // Without this a document that only corrects `basis` is judged identical and skipped,
-    // leaving the verdict as it was on the machine that imported it.
-    basis: value.basis,
+    // Missing legacy basis compares as null; an explicit null still differs from a stored verdict.
+    basis: value.basis ?? null,
     })
   return canonical(memory) === canonical(existing)
 }
@@ -1776,7 +1890,7 @@ function sameContent(memory: ExportMemory, existing: ExportMemory): boolean {
  *
  * @param db Open memory database.
  * @param text Serialized document or encrypted envelope.
- * @param opts Strategy, passphrase, clock and the test-only byte cap override.
+ * @param opts Strategy, optional secret redaction, passphrase, clock and the test-only byte cap override.
  * @param seams Unlocked vault runtime, required when the document carries secrets.
  * @returns Counts of what changed, plus value-free warnings about repairs and
  *   vault secrets that could not be restored.
@@ -1801,6 +1915,9 @@ export async function importJson(
   if (opts.strategy !== 'merge' && opts.strategy !== 'replace') {
     throw new TypeError('import strategy must be "merge" or "replace"')
   }
+  if (opts.redactSecrets !== undefined && typeof opts.redactSecrets !== 'boolean') {
+    throw new TypeError('redactSecrets must be a boolean')
+  }
   const at = typeof opts.now === 'number' && Number.isFinite(opts.now) ? opts.now : nowMs()
   const passphrase = passphraseOf(opts.passphrase)
 
@@ -1811,6 +1928,11 @@ export async function importJson(
     openExportDocument(text, opts.passphrase),
     notes,
   )
+  const redact = opts.redactSecrets === true
+  // Keep the pre-redaction rows so the result can report how many rows the
+  // redaction actually rewrote, without ever quoting a value.
+  const originalMemories = document.memories
+  if (redact) document.memories = document.memories.map(redactMemorySecrets)
   // Repairs applied while validating a legacy document are reported alongside
   // the vault-half warnings.
   const warnings = validationWarnings(notes)
@@ -1832,6 +1954,8 @@ export async function importJson(
   let updated = 0
   let skipped = 0
   let links = 0
+  let redactionRewrites = 0
+  const l2Conflicts: string[] = []
   db.exec('BEGIN IMMEDIATE')
   try {
     if (opts.strategy === 'replace') {
@@ -1839,32 +1963,62 @@ export async function importJson(
       db.exec('DELETE FROM memory_links')
       db.exec('DELETE FROM memory_hits')
     }
-    for (const memory of document.memories) {
-      const searchText = searchTextOf(memory)
+    for (const [index, incoming] of document.memories.entries()) {
+      let memory = incoming
+      const original = originalMemories[index]
+      // Whether redaction changed this document row at all, captured before the
+      // l2 equivalence below restores the stored original evidence.
+      const redactedChanged = redact && JSON.stringify(original) !== JSON.stringify(memory)
+      let searchText = searchTextOf(memory)
       const pin = importPinState(memory, warnings)
       const existing = existingMemoryOf(selectMemoryStatement, memory.id)
       if (existing === null) {
         insertMemory(insertStatement, memory, pin, searchText)
         writeVisibility(db, memory)
         imported += 1
+        if (redactedChanged) redactionRewrites += 1
         continue
       }
+      if (existing.memory.l2 !== null && memory.l2 !== existing.memory.l2) {
+        if (redact && memory.l2 === redactSecrets(existing.memory.l2)) {
+          memory = { ...memory, l2: existing.memory.l2 }
+          searchText = searchTextOf(memory)
+        } else {
+          l2Conflicts.push(memory.id)
+          continue
+        }
+      }
+      // Resolve the immutable evidence first (accepting a redaction-only
+      // difference) so a redacted restore of unchanged evidence compares equal
+      // and stays a no-op, exactly like the restored l2 above.
+      const provenance = mergeImmutableEvidence(existing.memory.provenance, memory.provenance, redact)
       // A legacy row has no role of its own; comparing it against the stored
       // role keeps a repeated import of the same document a no-op.
       const comparable: ExportMemory = {
         ...memory,
         role: pin.role ?? existing.memory.role,
+        visibility: memory.visibility ?? existing.memory.visibility,
         pinMode: pin.pinMode,
         coreUntil: pin.coreUntil,
+        provenance,
       }
       if (sameContent(comparable, existing.memory) && existing.memory.updatedAt >= memory.updatedAt) {
         skipped += 1
         continue
       }
       const statement = searchText === existing.searchText ? keepVectorStatement : clearVectorStatement
-      updateMemory(statement, memory, pin, searchText, existing)
+      updateMemory(statement, memory, pin, searchText, existing, provenance)
       writeVisibility(db, memory)
       updated += 1
+      if (redactedChanged && redactionRewroteRow(original, memory, existing.memory, provenance)) {
+        redactionRewrites += 1
+      }
+    }
+
+    if (l2Conflicts.length > 0) {
+      throw invalid(
+        `immutable original evidence l2 cannot be changed by import (conflicts: ${l2Conflicts.length}; ids: ${l2Conflicts.slice(0, 3).join(', ')})`,
+      )
     }
 
     const seenLinks = new Set<string>()
@@ -1932,6 +2086,13 @@ export async function importJson(
         }
       }
     }
+  }
+
+  // A redacted restore rewrites metadata in place; report how many rows it
+  // actually changed so the operator can see the cost. Value-free: a count only,
+  // and a repeated no-op import (every row skipped) reports nothing.
+  if (redact && redactionRewrites > 0) {
+    warnings.push(`redaction rewrote metadata on ${redactionRewrites} rows`)
   }
 
   return { imported, updated, skipped, links, vaultImported, warnings }
