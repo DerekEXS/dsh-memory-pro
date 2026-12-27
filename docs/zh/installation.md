@@ -33,13 +33,15 @@
       config: {}
 ```
 
-用 DSH 插件管理器安装：
+用 DSH 插件管理器一行安装，对该 profile 全局生效：
 
 ```text
-plugin_manager install_bundle   target: dsh-memory-pro
+plugin_manager install_bundle   target: https://github.com/DerekEXS/dsh-memory-pro/releases/download/v0.8.0/dsh-memory-pro-0.8.0.tgz
 ```
 
-### 从本地 tarball 安装
+npm 包 `dsh-memory-pro` 尚未发布；在此之前上面的 GitHub Release tarball 就是一行安装源。
+
+### 从本地 tarball 安装（离线构建）
 
 ```bash
 npm ci

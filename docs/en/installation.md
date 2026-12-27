@@ -36,13 +36,16 @@ The package ships a Cordis bundle patch:
       config: {}
 ```
 
-Install it with the DSH plugin manager:
+Install it with the DSH plugin manager — one command, global to the profile:
 
 ```text
-plugin_manager install_bundle   target: dsh-memory-pro
+plugin_manager install_bundle   target: https://github.com/DerekEXS/dsh-memory-pro/releases/download/v0.8.0/dsh-memory-pro-0.8.0.tgz
 ```
 
-### From a local tarball (before the first npm release)
+The npm package `dsh-memory-pro` is not published yet; until it is, the GitHub release tarball above is
+the one-line install source.
+
+### From a local tarball (offline build)
 
 ```bash
 npm ci

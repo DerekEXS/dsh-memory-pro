@@ -1,5 +1,13 @@
 # dsh-memory-pro
 
+[![DeepSeek Harness](https://img.shields.io/badge/DeepSeek_Harness-DSH_plugin-4D6BFE?style=flat-square)](https://github.com/DerekEXS/dsh-memory-pro)
+[![CI](https://github.com/DerekEXS/dsh-memory-pro/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DerekEXS/dsh-memory-pro/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/DerekEXS/dsh-memory-pro?style=flat-square)](https://github.com/DerekEXS/dsh-memory-pro/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
+[![Node >=22.5](https://img.shields.io/badge/node-%3E%3D22.5-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
+
+[English](README.md) | **简体中文**
+
 **DeepSeek Harness（DSH）** 的跨会话长期记忆与项目知识插件：本地 SQLite 存储记住事实、偏好、决策与
 经验教训，自动把相关记忆注入对话，并为仓库建立知识索引，让新会话一开场就带着项目上下文。
 
@@ -63,14 +71,13 @@
 
 ## 安装
 
-包内附带 Cordis bundle patch（`cordis.patch.yml`），会以空配置插入插件行。用插件管理器安装到 DSH
-profile：
+包内附带 Cordis bundle patch（`cordis.patch.yml`），会以空配置插入插件行。用 DSH 插件管理器一行安装，对该 profile 全局生效（重载/重启后所有会话可用）：
 
 ```text
-plugin_manager install_bundle   target: dsh-memory-pro
+plugin_manager install_bundle   target: https://github.com/DerekEXS/dsh-memory-pro/releases/download/v0.8.0/dsh-memory-pro-0.8.0.tgz
 ```
 
-包发布前，先打 tarball 再安装该 spec：
+npm 包 `dsh-memory-pro` 尚未发布；在此之前上面的 GitHub Release tarball 就是一行安装源。离线/本地构建：
 
 ```bash
 npm ci

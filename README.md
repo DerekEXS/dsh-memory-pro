@@ -1,5 +1,13 @@
 # dsh-memory-pro
 
+[![DeepSeek Harness](https://img.shields.io/badge/DeepSeek_Harness-DSH_plugin-4D6BFE?style=flat-square)](https://github.com/DerekEXS/dsh-memory-pro)
+[![CI](https://github.com/DerekEXS/dsh-memory-pro/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DerekEXS/dsh-memory-pro/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/DerekEXS/dsh-memory-pro?style=flat-square)](https://github.com/DerekEXS/dsh-memory-pro/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
+[![Node >=22.5](https://img.shields.io/badge/node-%3E%3D22.5-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
+
+**English** | [简体中文](README.zh-CN.md)
+
 Long-term memory and project knowledge for **DeepSeek Harness** (DSH):
 a local SQLite store that remembers facts, preferences, decisions and lessons **across sessions**,
 automatically injects the relevant ones into the conversation, and indexes your repository's
@@ -80,13 +88,15 @@ cold-pool mirror; installs that omit optional dependencies remain fully supporte
 ## Install
 
 The package ships a Cordis bundle patch (`cordis.patch.yml`) that inserts the plugin row with an
-empty configuration. Install it into your DSH profile with the plugin manager:
+empty configuration. Install it into your DSH profile with the plugin manager — one command, global to
+the profile (every session gets the plugin after reload/restart):
 
 ```text
-plugin_manager install_bundle   target: dsh-memory-pro
+plugin_manager install_bundle   target: https://github.com/DerekEXS/dsh-memory-pro/releases/download/v0.8.0/dsh-memory-pro-0.8.0.tgz
 ```
 
-Until the package is published, build a tarball and install that spec instead:
+The npm package `dsh-memory-pro` is not published yet; until it is, the GitHub release tarball above is
+the one-line install source. For a local/offline build:
 
 ```bash
 npm ci
