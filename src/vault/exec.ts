@@ -185,7 +185,10 @@ const DEFAULT_EXEC: Required<VaultExecConfig> = {
  * @returns `true` when it must be refused regardless of grants.
  */
 export function isInterpreterProgram(program: string): boolean {
-  const name = basename(program).toLowerCase()
+  // Accept Windows and POSIX separators on every host: vault data can travel
+  // between machines, and the interpreter refusal must not depend on the OS
+  // that happens to run the check.
+  const name = basename(program.replaceAll('\\', '/')).toLowerCase()
   return INTERPRETER_PATTERNS.some((pattern) => pattern.test(name))
 }
 

@@ -419,7 +419,7 @@ test('vault_exec is denied when disabled or unauthorized', async () => {
     await assert.rejects(
       execVaultEntry(
         { db, runtime, config: { enabled: true } },
-        { id, argv: ['C:\\Windows\\System32\\whoami.exe'] },
+        { id, argv: [process.platform === 'win32' ? 'C:\\Windows\\System32\\whoami.exe' : '/bin/true'] },
       ),
       (error: unknown) => (error as { code?: string }).code === 'vault-exec-denied',
     )
