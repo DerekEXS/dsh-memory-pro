@@ -62,7 +62,7 @@
 
 - **Node.js >= 22.5**（使用 `node:sqlite`；安装时无需必需原生依赖、无需编译）。唯一的原生包
   `@lancedb/lancedb` 仅用于可选冷池镜像。
-- 支持插件（Cordis）的 **DSH** 安装；本插件注入 `tools` 与 `systemPrompt`。
+- **DSH 0.4.0-rc.1**（`engines.dsh: ^0.4.0-rc.1`）及以上兼容 0.4.x 的插件宿主（Cordis）；本插件注入 `tools` 与 `systemPrompt`。
 - 支持 Windows、macOS、Linux。保险库 KeyProtector 在 Windows 使用 DPAPI；macOS/Linux（或 DPAPI 不可用
   时）`vault.keyProtector: "auto"` 解析为纯 Node 的 passphrase protector。实现中只有 `dpapi`、
   `passphrase` 与仅测试使用的 `memory` 三种 protector。
@@ -74,16 +74,16 @@
 包内附带 Cordis bundle patch（`cordis.patch.yml`），会以空配置插入插件行。用 DSH 插件管理器一行安装，对该 profile 全局生效（重载/重启后所有会话可用）：
 
 ```text
-plugin_manager install_bundle   target: https://github.com/DerekEXS/dsh-memory-pro/releases/download/v0.8.0/dsh-memory-pro-0.8.0.tgz
+plugin_manager install_bundle   target: https://github.com/DerekEXS/dsh-memory-pro/releases/download/v0.8.1/dsh-memory-pro-0.8.1.tgz
 ```
 
 npm 包 `dsh-memory-pro` 尚未发布；在此之前上面的 GitHub Release tarball 就是一行安装源。离线/本地构建：
 
 ```bash
 npm ci
-npm pack                     # prepack 校验后生成 dsh-memory-pro-0.8.0.tgz
+npm pack                     # prepack 校验后生成 dsh-memory-pro-0.8.1.tgz
 
-plugin_manager install_bundle   target: file:/绝对路径/dsh-memory-pro-0.8.0.tgz
+plugin_manager install_bundle   target: file:/绝对路径/dsh-memory-pro-0.8.1.tgz
 ```
 
 若你的 DSH 版本不支持 bundle 安装，可用 profile 的包管理器安装本包，再通过同样的

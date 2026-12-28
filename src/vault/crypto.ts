@@ -1,5 +1,5 @@
 /**
- * Cryptographic primitives of the memory vault.
+ * Cryptographic primitives of the memory vault (design §11.2, §19.1-1).
  *
  * The vault keeps a random 32-byte master key (`MK`) that encrypts every entry
  * with AES-256-GCM. `MK` is wrapped by a key-encryption key derived from the
@@ -18,10 +18,16 @@ import {
   createDecipheriv,
   createHash,
   createHmac,
+  createPrivateKey,
+  createPublicKey,
+  diffieHellman,
+  generateKeyPairSync,
   hkdfSync,
   randomBytes as nodeRandomBytes,
   scryptSync,
+  timingSafeEqual,
 } from 'node:crypto'
+import type { KeyObject } from 'node:crypto'
 import { homedir, hostname, userInfo } from 'node:os'
 
 /** AEAD algorithm of every ciphertext the vault produces. */
@@ -37,7 +43,7 @@ const NONCE_BYTES = 12
 const TAG_BYTES = 16
 
 /**
- * Default scrypt cost parameter (2^17) when a key file does not
+ * Default scrypt cost parameter (2^17, design §11.2) when a key file does not
  * say otherwise. The cost is persisted per key file, so changing this constant
  * never makes an existing vault unreadable.
  */
@@ -309,6 +315,304 @@ export function randomBytes(n: number): Buffer {
  */
 export function zeroize(buf: Buffer | undefined): void {
   if (Buffer.isBuffer(buf)) buf.fill(0)
+}
+
+// ---------------------------------------------------------------------------
+// Ready-write key (v0.8.1, design §3): a public key that can seal new entries
+// while the vault is locked. The private half is derived from `MK`, so it is
+// unavailable exactly while the vault is locked and nothing new becomes
+// readable without an unlock.
+// ---------------------------------------------------------------------------
+
+/** HKDF salt of the write private key derivation. */
+const WRITE_KEY_SALT = Buffer.from('vault-write-key', 'utf8')
+
+/** HKDF info (domain separation) of the write private key derivation. */
+const WRITE_KEY_INFO = 'dsh-memory-pro/vault-write-key/v1'
+
+/** HKDF salt of the write public-key MAC key. */
+const WRITE_MAC_SALT = Buffer.from('vault-write-key-mac', 'utf8')
+
+/** HKDF info of the write public-key MAC key. */
+const WRITE_MAC_INFO = 'dsh-memory-pro/vault-write-key-mac/v1'
+
+/** HKDF info of the per-entry write-seal key. */
+const WRITE_SEAL_INFO = 'dsh-memory-pro/vault-seal/v1'
+
+/** Size of one raw X25519 key in bytes. */
+const X25519_KEY_BYTES = 32
+
+/** DER prefix that turns a raw X25519 private key into PKCS#8. */
+const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')
+
+/** DER prefix that turns a raw X25519 public key into SubjectPublicKeyInfo. */
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex')
+
+/** A derived X25519 key pair; both halves are raw 32-byte keys. */
+export interface WriteKeyPair {
+  /** Raw private key, derived from `MK`; never persisted. */
+  privateRaw: Buffer
+  /** Raw public key, persisted in `vault-key.json`. */
+  publicRaw: Buffer
+}
+
+/** A blob sealed under the write public key, plus the ephemeral public key. */
+export interface WriteSealedBlob extends SealedBlob {
+  /** Ephemeral X25519 public key of this seal; required to open it. */
+  epk: Buffer
+}
+
+function assertRawX25519(value: Buffer, field: string): void {
+  if (!Buffer.isBuffer(value) || value.length !== X25519_KEY_BYTES) {
+    throw invalidParams(`a raw X25519 ${field} key must be ${X25519_KEY_BYTES} bytes`)
+  }
+}
+
+/** Wrap a raw 32-byte X25519 private key into a Node KeyObject. */
+function x25519PrivateKeyObject(raw: Buffer): KeyObject {
+  assertRawX25519(raw, 'private')
+  return createPrivateKey({
+    key: Buffer.concat([X25519_PKCS8_PREFIX, raw]),
+    format: 'der',
+    type: 'pkcs8',
+  })
+}
+
+/** Wrap a raw 32-byte X25519 public key into a Node KeyObject. */
+function x25519PublicKeyObject(raw: Buffer): KeyObject {
+  assertRawX25519(raw, 'public')
+  return createPublicKey({
+    key: Buffer.concat([X25519_SPKI_PREFIX, raw]),
+    format: 'der',
+    type: 'spki',
+  })
+}
+
+/** Extract the raw 32-byte key from a DER export that ends with it. */
+function rawFromDer(der: Buffer): Buffer {
+  if (der.length < X25519_KEY_BYTES) throw invalidParams('X25519 DER export is too short')
+  return Buffer.from(der.subarray(der.length - X25519_KEY_BYTES))
+}
+
+/**
+ * Derive the write key pair from the vault master key.
+ *
+ * `SKw = HKDF-SHA256(MK, 'vault-write-key', 'dsh-memory-pro/vault-write-key/v1')`;
+ * `PKw` is its X25519 public key. The private half never leaves this module
+ * unzeroized; the public half is what the key file stores.
+ *
+ * @param mk 32-byte vault master key.
+ * @returns Raw private and public keys.
+ * @throws {VaultCryptoError} `invalid-params` for a malformed master key.
+ */
+export function deriveWriteKeyPair(mk: Buffer): WriteKeyPair {
+  assertKey(mk)
+  const privateRaw = hkdf(mk, WRITE_KEY_SALT, WRITE_KEY_INFO, X25519_KEY_BYTES)
+  try {
+    const publicRaw = rawFromDer(
+      createPublicKey(x25519PrivateKeyObject(privateRaw)).export({ type: 'spki', format: 'der' }),
+    )
+    return { privateRaw, publicRaw }
+  } catch (error) {
+    zeroize(privateRaw)
+    if (error instanceof VaultCryptoError) throw error
+    throw invalidParams('X25519 write key derivation failed')
+  }
+}
+
+/**
+ * Recover the raw public key of a raw private key.
+ *
+ * Used at key-file creation/upgrade time and by tests; the same value must be
+ * reproducible from the persisted private key at unlock time.
+ *
+ * @param privateRaw Raw 32-byte X25519 private key.
+ * @returns Raw 32-byte X25519 public key.
+ * @throws {VaultCryptoError} `invalid-params` for a malformed key.
+ */
+export function writePublicKeyFromPrivate(privateRaw: Buffer): Buffer {
+  try {
+    return rawFromDer(
+      createPublicKey(x25519PrivateKeyObject(privateRaw)).export({ type: 'spki', format: 'der' }),
+    )
+  } catch (error) {
+    if (error instanceof VaultCryptoError) throw error
+    throw invalidParams('X25519 public key derivation failed')
+  }
+}
+
+/**
+ * Compute the MAC that binds a write public key to the vault master key.
+ *
+ * `MAC = HMAC-SHA256(HKDF(MK, 'vault-write-key-mac', …), PKw)`. Verification at
+ * unlock time detects a silently replaced public key; without it an attacker
+ * with key-file write access could redirect future locked writes to their own
+ * key (a denial of service, not a read capability).
+ *
+ * @param mk 32-byte vault master key.
+ * @param publicRaw Raw 32-byte write public key.
+ * @returns 32-byte MAC.
+ * @throws {VaultCryptoError} `invalid-params` for malformed inputs.
+ */
+export function writeKeyMac(mk: Buffer, publicRaw: Buffer): Buffer {
+  assertKey(mk)
+  assertRawX25519(publicRaw, 'public')
+  const macKey = hkdf(mk, WRITE_MAC_SALT, WRITE_MAC_INFO, X25519_KEY_BYTES)
+  try {
+    return createHmac('sha256', macKey).update(publicRaw).digest()
+  } finally {
+    zeroize(macKey)
+  }
+}
+
+/**
+ * MAC binding the write public key and its master-key MAC to a protector guard.
+ *
+ * The guard is a random 32-byte key wrapped by the KeyProtector. Locked code can
+ * unwrap it through the OS protector without the master key, then verify this
+ * MAC before trusting the public key. Without that anchor a file-level attacker
+ * could swap the public key and decrypt future locked captures.
+ *
+ * @param guard 32-byte guard key.
+ * @param publicRaw Raw 32-byte write public key.
+ * @param mac MAC returned by {@link writeKeyMac}.
+ * @returns 32-byte guard MAC.
+ */
+export function writeKeyGuardMac(guard: Buffer, publicRaw: Buffer, mac: Buffer): Buffer {
+  assertKey(guard)
+  assertRawX25519(publicRaw, 'public')
+  if (!Buffer.isBuffer(mac) || mac.length !== 32) {
+    throw invalidParams('the vault write MAC must be a 32-byte buffer')
+  }
+  return createHmac('sha256', guard).update(publicRaw).update(mac).digest()
+}
+
+/**
+ * Verify a write-key guard MAC in constant time.
+ *
+ * @param guard 32-byte guard key recovered from the protector.
+ * @param publicRaw Raw 32-byte write public key.
+ * @param mac MAC returned by {@link writeKeyMac}.
+ * @param expected Stored `guard_mac`.
+ * @returns `true` when the stored MAC matches.
+ */
+export function verifyWriteKeyGuardMac(
+  guard: Buffer,
+  publicRaw: Buffer,
+  mac: Buffer,
+  expected: Buffer,
+): boolean {
+  if (!Buffer.isBuffer(expected) || expected.length !== 32) return false
+  const actual = writeKeyGuardMac(guard, publicRaw, mac)
+  try {
+    return timingSafeEqual(actual, expected)
+  } finally {
+    zeroize(actual)
+  }
+}
+
+/**
+ * Verify a write public-key MAC in constant time.
+ *
+ * @param mk 32-byte vault master key.
+ * @param publicRaw Raw 32-byte write public key.
+ * @param mac MAC returned by {@link writeKeyMac}.
+ * @returns `true` when the MAC matches.
+ */
+export function verifyWriteKeyMac(mk: Buffer, publicRaw: Buffer, mac: Buffer): boolean {
+  if (!Buffer.isBuffer(mac) || mac.length !== 32) return false
+  const expected = writeKeyMac(mk, publicRaw)
+  try {
+    return timingSafeEqual(expected, mac)
+  } finally {
+    zeroize(expected)
+  }
+}
+
+/**
+ * Seal a secret under a raw X25519 public key.
+ *
+ * A fresh ephemeral key pair per seal: `shared = X25519(esk, PKw)`, then
+ * `key = HKDF(shared, epk || PKw, 'dsh-memory-pro/vault-seal/v1')`, then
+ * AES-256-GCM with the caller's AAD. The ephemeral public key is returned so the
+ * unlocked vault can reproduce `shared` with its derived private key.
+ *
+ * @param publicRaw Raw 32-byte write public key from the key file.
+ * @param plaintext Secret bytes to seal.
+ * @param aad Additional authenticated data, e.g. `vault:<entryId>:v1`.
+ * @returns Ciphertext, nonce, tag and ephemeral public key.
+ * @throws {VaultCryptoError} `invalid-params` for malformed inputs.
+ */
+export function sealToPublicKey(
+  publicRaw: Buffer,
+  plaintext: Buffer,
+  aad?: Buffer,
+): WriteSealedBlob {
+  assertRawX25519(publicRaw, 'public')
+  if (!Buffer.isBuffer(plaintext)) throw invalidParams('vault plaintext must be a buffer')
+  if (aad !== undefined && !Buffer.isBuffer(aad)) {
+    throw invalidParams('vault additional data must be a buffer')
+  }
+
+  let ephemeralPrivate: Buffer | undefined
+  let shared: Buffer | undefined
+  let key: Buffer | undefined
+  try {
+    const pair = generateKeyPairSync('x25519')
+    const epk = rawFromDer(pair.publicKey.export({ type: 'spki', format: 'der' }))
+    ephemeralPrivate = rawFromDer(pair.privateKey.export({ type: 'pkcs8', format: 'der' }))
+    shared = diffieHellman({
+      privateKey: x25519PrivateKeyObject(ephemeralPrivate),
+      publicKey: x25519PublicKeyObject(publicRaw),
+    })
+    key = hkdf(shared, Buffer.concat([epk, publicRaw]), WRITE_SEAL_INFO, KEY_BYTES)
+    return { ...seal(key, plaintext, aad), epk }
+  } catch (error) {
+    if (error instanceof VaultCryptoError) throw error
+    throw invalidParams('X25519 write sealing failed')
+  } finally {
+    zeroize(ephemeralPrivate)
+    zeroize(shared)
+    zeroize(key)
+  }
+}
+
+/**
+ * Open a blob produced by {@link sealToPublicKey} with the derived write key.
+ *
+ * @param privateRaw Raw 32-byte write private key derived from `MK`.
+ * @param blob Sealed blob (ciphertext, nonce, tag).
+ * @param epk Ephemeral public key returned when sealing.
+ * @param aad The same additional data used when sealing.
+ * @returns The recovered plaintext.
+ * @throws {VaultCryptoError} `invalid-params` for malformed inputs,
+ *   `auth-failed` when the keys or AAD do not match.
+ */
+export function openWithWriteKey(
+  privateRaw: Buffer,
+  blob: SealedBlob,
+  epk: Buffer,
+  aad?: Buffer,
+): Buffer {
+  assertRawX25519(privateRaw, 'private')
+  assertRawX25519(epk, 'ephemeral public')
+  let shared: Buffer | undefined
+  let key: Buffer | undefined
+  try {
+    shared = diffieHellman({
+      privateKey: x25519PrivateKeyObject(privateRaw),
+      publicKey: x25519PublicKeyObject(epk),
+    })
+    const writePublic = writePublicKeyFromPrivate(privateRaw)
+    key = hkdf(shared, Buffer.concat([epk, writePublic]), WRITE_SEAL_INFO, KEY_BYTES)
+    return open(key, blob, aad)
+  } catch (error) {
+    if (error instanceof VaultCryptoError) throw error
+    throw new VaultCryptoError('auth-failed')
+  } finally {
+    zeroize(shared)
+    zeroize(key)
+  }
 }
 
 /**

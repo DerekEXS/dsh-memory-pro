@@ -14,6 +14,14 @@ export interface ThreadDigestOptions {
   projectKey: string
   threadKey?: string
   now?: number
+  /**
+   * Session whose memories must not enter the digest (v0.8.1, design §6.3).
+   *
+   * The digest is read by the next session; including the current session's own
+   * rows would replay its temporary events, which is the noise A removes from
+   * injection and C removes from the digest source.
+   */
+  excludeSessionId?: string
 }
 
 /**
@@ -25,15 +33,28 @@ export function refreshThreadDigest(options: ThreadDigestOptions): string | unde
   const { db, projectKey } = options
   const threadKey = options.threadKey?.trim() || projectKey
   const now = options.now ?? nowMs()
+  const excludeSession = options.excludeSessionId?.trim() || null
   const recent = db
     .prepare(
       `SELECT l0, kind FROM memories
         WHERE pool = 'active' AND role = 'project' AND status = 'active'
-          AND project_key = ? AND kind <> 'project_index' AND kind <> 'thread_digest'
-        ORDER BY updated_at DESC, importance DESC
+          AND project_key = ? AND kind NOT IN ('project_index', 'thread_digest', 'event')
+          AND (
+            ? IS NULL
+            OR json_valid(provenance) = 0
+            OR COALESCE(json_extract(provenance, '$.sessionId'), '') <> ?
+          )
+        ORDER BY CASE kind
+                   WHEN 'decision' THEN 0
+                   WHEN 'lesson' THEN 1
+                   WHEN 'preference' THEN 2
+                   WHEN 'fact' THEN 3
+                   ELSE 4
+                 END,
+                 updated_at DESC, importance DESC
         LIMIT 5`,
     )
-    .all(projectKey) as Array<{ l0?: unknown; kind?: unknown }>
+    .all(projectKey, excludeSession, excludeSession) as Array<{ l0?: unknown; kind?: unknown }>
   if (recent.length < 2) {
     // One memory is not a thread, and none is not a thread either. An existing digest is retired
     // rather than rewritten from a near-empty source: the rows it summarised are gone, so a digest

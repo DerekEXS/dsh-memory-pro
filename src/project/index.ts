@@ -43,7 +43,7 @@
  * user's whole history.
  */
 import type { DatabaseSync } from 'node:sqlite'
-import { archiveMemory, buildSearchText, saveMemory, type SaveMemoryInput } from '../store/memories.ts'
+import { archiveMemory, saveMemory, type SaveMemoryInput } from '../store/memories.ts'
 import { normalizeProjectKey } from '../util/project-key.ts'
 import { redactSecrets } from '../util/redact.ts'
 import { nowMs } from '../util/time.ts'
@@ -439,7 +439,7 @@ function updateIndexRow(db: DatabaseSync, id: string, file: ProjectFile, updated
   const result = db
     .prepare(
       `UPDATE memories
-          SET l0 = ?, l1 = ?, l2 = ?, provenance = ?, search_text = ?,
+          SET l0 = ?, l1 = ?, l2 = ?, provenance = ?, search_text = '',
               pinned = 1, updated_at = ?
         WHERE id = ?`,
     )
@@ -448,12 +448,6 @@ function updateIndexRow(db: DatabaseSync, id: string, file: ProjectFile, updated
       input.l1,
       input.l2 ?? null,
       JSON.stringify(input.provenance),
-      buildSearchText({
-        l0: input.l0,
-        l1: input.l1,
-        body: input.l2 ?? '',
-        tags: ['project'],
-      }),
       updatedAt,
       id,
     )

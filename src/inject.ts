@@ -193,6 +193,15 @@ export interface InjectorDeps {
   projectBlock?: (agent: unknown) => Promise<ProjectBlock | null>
   /** Clock override for tests; defaults to `Date.now`. */
   now?: () => number
+  /**
+   * Extra untrusted notice appended to the memory block (v0.8.1, design §5.3).
+   *
+   * Returns `undefined` when there is nothing to say. The notice is data, not
+   * an instruction, and travels inside the same `memory-context` envelope. It
+   * makes a security downgrade (capture while locked, capture failure) visible
+   * in the conversation instead of only in the plugin log.
+   */
+  notice?: () => string | undefined
 }
 
 /** One selected L1 block, before rendering. */
@@ -556,8 +565,8 @@ function decisionEvidenceOf(
  *
  * `scope` records the directory a memory was learned in, not who may read it, so it
  * cannot decide reachability: a row written while working in repository A about
- * repository B would then be stuck in A. Before v0.5.0, some
- * cross-repository `project` rows were actually about the wrong project — the rest
+ * repository B would then be stuck in A. Measured on production before v0.5.0: 5 of
+ * 124 cross-repository `project` rows were actually about the wrong project — the rest
  * were that repository's own knowledge, correctly scoped, and merely invisible
  * elsewhere because `project` means "this project only".
  *
@@ -900,6 +909,27 @@ interface RenderContext {
   currentSessionId?: string
   /** Event time, so `age` is relative to the turn rather than to wall-clock drift. */
   now: number
+  /**
+   * Detail rendered for thread digests (v0.8.1, design §6.3): `l1` (the
+   * short overview, default) or `l0` (title only).
+   */
+  threadDetail?: 'l0' | 'l1'
+}
+
+/**
+ * Whether a row was written by the session being injected (v0.8.1, design §6.1).
+ *
+ * The provenance session id is the only signal used: rows without one are
+ * treated as foreign (the pre-v0.8.1 behaviour) rather than dropped.
+ */
+function isFromSession(row: MemoryRow, sessionId: string | undefined): boolean {
+  if (sessionId === undefined) return false
+  const provenance = row.provenance as { sessionId?: unknown } | null | undefined
+  return (
+    provenance !== null &&
+    typeof provenance === 'object' &&
+    provenance.sessionId === sessionId
+  )
 }
 
 /**
@@ -1010,6 +1040,26 @@ function memoryLine(
 }
 
 /**
+ * Render one thread-digest entry (v0.8.1, design §6.3).
+ *
+ * The digest's `l0` is only its title (`跨对话 · <project>`); the overview lives
+ * in `l1`. Rendering that overview is what turns a bare title into something a
+ * reader can act on. Each bullet is sanitized like any other memory text.
+ */
+function threadLine(row: MemoryRow, index: number, context?: RenderContext): string {
+  const head = memoryLine(row, index, 'L3 thread', context)
+  if (context?.threadDetail !== 'l1') return head
+  const detail = typeof row.l1 === 'string' ? row.l1.trim() : ''
+  if (detail === '') return head
+  const bullets = detail
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+    .map((line) => sanitizeMemoryText(line))
+  return bullets.length === 0 ? head : [head, ...bullets].join('\n')
+}
+
+/**
  * Render the complete untrusted memory block.
  *
  * @param items Memories to render; an empty list renders nothing at all.
@@ -1031,13 +1081,15 @@ function renderBlock(
   withContract = true,
   decisionItems: readonly MemoryRow[] = [],
   evidenceById: ReadonlyMap<string, DecisionEvidence> = new Map(),
+  notice?: string,
 ): string {
   if (
     items.length === 0 &&
     projectItems.length === 0 &&
     sharedItems.length === 0 &&
     threadItems.length === 0 &&
-    decisionItems.length === 0
+    decisionItems.length === 0 &&
+    (notice === undefined || notice === '')
   ) {
     return ''
   }
@@ -1051,10 +1103,11 @@ function renderBlock(
   // `shared` rather than `project`: this row is cross-project knowledge the
   // model should weigh differently from context that matched this repository.
   for (const row of sharedItems) lines.push(memoryLine(row, index++, 'L2 shared', context))
-  for (const row of threadItems) lines.push(memoryLine(row, index++, 'L3 thread', context))
+  for (const row of threadItems) lines.push(threadLine(row, index++, context))
   for (const row of decisionItems) lines.push(decisionLine(row, index++, evidenceById.get(row.id), context))
   if (truncated > 0) lines.push(`... [truncated ${truncated} memories]`)
   lines.push(`[${HASH_MARKER_PREFIX}${hash}]`)
+  if (notice !== undefined && notice !== '') lines.push(sanitizeMemoryText(notice))
   lines.push(UNTRUSTED_CLOSE)
   return lines.join('\n')
 }
@@ -1323,6 +1376,16 @@ export function createInjector(
     })
     const scopes = scopesFor(agent as AgentLike, config, policy)
     const projectKeys = projectKeysOf(agent as AgentLike)
+    // v0.8.1 (design §6.1): a memory this very session wrote is not evidence
+    // the session needs — its own turns still carry the original text, and the
+    // summary can restate the assistant's proposal as if the user said it.
+    const currentSessionId = sessionIdOf(agent as AgentLike)
+    const excludeCurrent =
+      config.excludeCurrentSession !== false && currentSessionId !== undefined
+    const visible = (row: MemoryRow): boolean =>
+      canAccessRow(policy, row) &&
+      !(excludeCurrent && isFromSession(row, currentSessionId))
+    const threadDetail: 'l0' | 'l1' = config.threadDetail === 'l0' ? 'l0' : 'l1'
     // v0.3.4 adaptive gating: a greeting, slash command, bare acknowledgement
     // or emoji-only turn has nothing to answer yet, so the retrieval channels
     // are pure token cost. Core and pinned rows are unaffected — the pin is an
@@ -1332,7 +1395,7 @@ export function createInjector(
     // Core may be empty while project/thread rows still exist; do not return
     // early or a fresh project would never get its L2 recall.
 
-    const rows = loadMemoriesByIds(deps.db, ids).filter((row) => canAccessRow(policy, row))
+    const rows = loadMemoriesByIds(deps.db, ids).filter(visible)
     const rowsById = new Map(rows.map((row) => [row.id, row]))
     // The loader returns rows in no particular order; the id query carries the
     // static ranking, so the fallback order must follow it rather than the table.
@@ -1407,7 +1470,7 @@ export function createInjector(
       const pidIds = roleCandidateIds(deps.db, scopes, projectKeys, 'project', L1_CANDIDATE_LIMIT)
       if (pidIds.length > 0) {
         const pRows = loadMemoriesByIds(deps.db, pidIds).filter((row) =>
-          canAccessRow(policy, row) && !(config.decisions?.enabled === true && row.kind === 'decision'),
+          visible(row) && !(config.decisions?.enabled === true && row.kind === 'decision'),
         )
         const pMap = new Map(pRows.map((row) => [row.id, row]))
         const pRanked = await rankByQuery(userMessage, scopes, pidIds, pMap, {
@@ -1452,7 +1515,7 @@ export function createInjector(
       const cids = crossScopeCandidateIds(deps.db, scopes, projectKeys, selected, CROSS_SCOPE_CANDIDATE_LIMIT)
       if (cids.length > 0) {
         const cRows = loadMemoriesByIds(deps.db, cids).filter((row) =>
-          canAccessRow(policy, row) && !(config.decisions?.enabled === true && row.kind === 'decision'),
+          visible(row) && !(config.decisions?.enabled === true && row.kind === 'decision'),
         )
         const cMap = new Map(cRows.map((row) => [row.id, row]))
         const cRanked = await rankByQuery(userMessage, scopes, cids, cMap, {
@@ -1513,13 +1576,15 @@ export function createInjector(
     ) {
       const tids = roleCandidateIds(deps.db, scopes, projectKeys, 'thread', 10)
       const tRows = loadMemoriesByIds(deps.db, tids)
-        .filter((row) => canAccessRow(policy, row) && !selected.has(row.id))
+        .filter((row) => visible(row) && !selected.has(row.id))
         .slice(0, threadMaxItems)
       threadItems = tRows
       const threadBudget = Math.max(0, Math.floor(config.threadMaxTokens ?? 400))
       while (
         threadItems.length > 0 &&
-        estimateTokens(renderBlock([], hash, 0, [], [], threadItems, undefined, false)) > threadBudget
+        estimateTokens(
+          renderBlock([], hash, 0, [], [], threadItems, { now: clock(), threadDetail }, false),
+        ) > threadBudget
       ) {
         threadItems = threadItems.slice(0, -1)
       }
@@ -1536,7 +1601,7 @@ export function createInjector(
     if (decisionsConfig?.enabled === true && decisionMaxItems > 0) {
       const ids = decisionCandidateIds(deps.db, scopes, projectKeys, decisionMaxItems * 4, policy.visibilities)
       if (ids.length > 0) {
-        const rows = loadMemoriesByIds(deps.db, ids).filter((row) => canAccessRow(policy, row))
+        const rows = loadMemoriesByIds(deps.db, ids).filter(visible)
         const byId = new Map(rows.map((row) => [row.id, row]))
         const ranked = await rankByQuery(userMessage, scopes, ids, byId, { pool: ['active'], tiers: [2, 3] })
         const ordered = ranked === null ? ids : ranked.map((entry) => entry.row.id)
@@ -1551,7 +1616,7 @@ export function createInjector(
         for (const id of ordered) {
           if (decisionItems.length >= decisionMaxItems) break
           const row = byId.get(id)
-          if (row === undefined || selected.has(id) || !canAccessRow(policy, row)) continue
+          if (row === undefined || selected.has(id) || !visible(row)) continue
           if (ranked !== null && (ranked.find((entry) => entry.row.id === id)?.score ?? 0) < minScore) continue
           decisionItems.push(row)
           if (estimateTokens(renderBlock([], hash, 0, [], [], [], undefined, false, decisionItems, decisionEvidence)) > budget) {
@@ -1580,7 +1645,7 @@ export function createInjector(
           projectItems,
           sharedItems,
           threadItems,
-          undefined,
+          { now: clock(), threadDetail },
           false,
           decisionItems,
           decisionEvidence,
@@ -1642,6 +1707,7 @@ export function createInjector(
    * @returns The block text, or `''` when nothing should be injected.
    */
   async function blockFor(agent: AgentLike, userMessage: string, hash: string): Promise<string> {
+    const threadDetail: 'l0' | 'l1' = config.threadDetail === 'l0' ? 'l0' : 'l1'
     const policy = resolveActorPolicy(agent, deps.access, {
       writeProjectOnly: deps.writeProjectOnly,
       subagentIncludeUser: config.subagentIncludeUser,
@@ -1661,13 +1727,15 @@ export function createInjector(
 
     const computation = (async () => {
       const selection = await selectFor(agent, userMessage)
+      const notice = deps.notice?.()
       const memoryText =
         selection.items.length === 0 &&
         selection.projectItems.length === 0 &&
         selection.sharedItems.length === 0 &&
         selection.threadItems.length === 0
         &&
-        selection.decisionItems.length === 0
+        selection.decisionItems.length === 0 &&
+        (notice === undefined || notice === '')
           ? ''
           : renderBlock(
               selection.items,
@@ -1679,10 +1747,15 @@ export function createInjector(
               // The reader is told which memories this very session wrote: a memory
               // from the current session can be a restatement of the assistant's own
               // proposal, and must not be read as the user's consent.
-              { ...(sessionIdOf(agent) === undefined ? {} : { currentSessionId: sessionIdOf(agent) }), now: at },
+              {
+                ...(sessionIdOf(agent) === undefined ? {} : { currentSessionId: sessionIdOf(agent) }),
+                now: at,
+                threadDetail,
+              },
               true,
               selection.decisionItems,
               selection.evidenceById,
+              notice,
             )
       const projectText = await projectTextFor(agent)
       let text = memoryText

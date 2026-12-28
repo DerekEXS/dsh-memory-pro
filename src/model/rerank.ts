@@ -1,5 +1,5 @@
 /**
- * Configurable rerank adapter.
+ * Configurable rerank adapter (design §13).
  *
  * Every rerank provider is described by configuration alone — protocol, base
  * URL, model, candidate cap and deadline — so switching providers never needs a

@@ -1,4 +1,4 @@
-﻿import { after, test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -408,7 +408,7 @@ test('syncProjectIndex inserts one searchable project_index row per file', async
     assert.ok(app.l1.length <= 800)
 
     // v0.4.0: file pointers are kept out of the full-text index. They were 60% of
-    // the table and a large share of indexed text, so an unrelated query matched
+    // the table and 82% of the indexed characters, so an unrelated query matched
     // them first. Reading them is `read`/`glob`/`grep` work, not recall work.
     const hits = searchFts(db, 'unique-install-token', {
       kind: 'project_index',
@@ -464,8 +464,12 @@ test('syncProjectIndex updates a changed file in place and keeps tier statistics
     // matches there; the refresh is verified on the stored body instead.
     const oldHits = searchFts(db, 'oldtoken', { kind: 'project_index' })
     assert.deepEqual(oldHits, [], 'pointers never enter the full-text index')
-    const refreshed = db.prepare('SELECT l2 FROM memories WHERE id = ?').get(changed.id) as { l2: string | null }
+    const refreshed = db.prepare('SELECT l2, search_text FROM memories WHERE id = ?').get(changed.id) as {
+      l2: string | null
+      search_text: string
+    }
     assert.equal(refreshed.l2?.includes('new'), true, 'the refreshed body is stored')
+    assert.equal(refreshed.search_text, '', 'a pointer refresh must not rebuild its search text')
   } finally {
     db.close()
   }
@@ -743,7 +747,7 @@ test('project index rows keep their body but never enter the full-text index', a
     const row = projectRows(db, projectKey)[0]
 
     // v0.4.0 deliberately keeps pointers out of the index: they were 60% of the
-    // rows and a large share of indexed text, so unrelated queries matched them first.
+    // rows and 82% of the indexed text, so unrelated queries matched them first.
     assert.deepEqual(
       searchFts(db, 'zzquniquebodytoken', { kind: 'project_index' }),
       [],

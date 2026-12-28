@@ -1,5 +1,5 @@
 /**
- * Hybrid FTS + vector retrieval.
+ * Hybrid FTS + vector retrieval (design §9/§19.1-3).
  *
  * FTS is the always-available path: it needs no provider and always runs. The
  * vector path is optional and additive — when an embedder exists the query is
@@ -7,7 +7,7 @@
  * lists are fused by reciprocal rank, normalized onto `[0, 1]` and cut by the
  * relevance threshold.
  *
- * Embedding and vector failures never reach the caller: a
+ * Embedding and vector failures never reach the caller (Review Focus #5): a
  * provider outage, a missing embedder or a query vector the index rejects all
  * degrade the search to its FTS results and explain themselves in
  * `diagnostics`, because a slow or broken provider must not take memory search
@@ -99,7 +99,7 @@ export interface HybridDiagnostics {
    * Best raw cosine similarity the vector path observed, in `[0, 1]`; `0` when
    * the vector path did not run, degraded or scored nothing positive. The
    * pipeline uses this absolute signal (not the normalized fused score) to
-   * decide whether an L3 fallback is warranted.
+   * decide whether an L3 fallback is warranted (R8).
    */
   maxVectorScore: number
   /** Candidate rows the vector search read; `0` when it did not run. */

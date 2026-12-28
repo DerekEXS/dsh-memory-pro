@@ -85,7 +85,7 @@ export interface Candidate {
    *
    * A user writing "假如我是架构师，我会把日志放 journald" states a preference about a world that
    * does not exist. Stored as a `preference` it becomes indistinguishable from a real one, and
-   * the next turn reads it back as fact — the same shape as the failure, with the user's own
+   * the next turn reads it back as fact — the same shape as the incident, with the user's own
    * words rather than the assistant's.
    *
    * Measured from the extractor, so it is a label rather than a structural fact.

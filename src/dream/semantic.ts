@@ -221,6 +221,14 @@ const MAX_WARNINGS = 50
  */
 const RESERVED_KINDS: readonly string[] = ['project_index']
 
+/**
+ * Kinds whose text records a historical event. `applyMerge` refuses to rewrite
+ * them, so the summary job must not plan them: one such row would otherwise
+ * throw and roll back the whole batch, spending the model budget and retrying
+ * the same rows every run.
+ */
+const SUMMARY_IMMUTABLE_KINDS: readonly string[] = ['decision', 'event']
+
 /** System prompt of the summary rewrite call. */
 export const SUMMARY_SYSTEM_PROMPT = `You are the memory summarizer of a long-term memory system for a coding assistant.
 
@@ -1448,7 +1456,8 @@ export async function runSemantic(
 
   /** Rewrite over-long or changed full-text memories (job 2). */
   async function rewriteSummaries(): Promise<void> {
-    const kindPlaceholders = RESERVED_KINDS.map(() => '?').join(', ')
+    const excludedKinds = [...RESERVED_KINDS, ...SUMMARY_IMMUTABLE_KINDS]
+    const kindPlaceholders = excludedKinds.map(() => '?').join(', ')
     const rows = deps.db
       .prepare(
         `SELECT id, pinned FROM memories
@@ -1458,7 +1467,7 @@ export async function runSemantic(
             AND (summarized_at IS NULL OR updated_at > summarized_at)
           ORDER BY updated_at DESC, id DESC`,
       )
-      .all(...RESERVED_KINDS, resolved.summaryMaxChars) as Record<string, SQLOutputValue>[]
+      .all(...excludedKinds, resolved.summaryMaxChars) as Record<string, SQLOutputValue>[]
     const ids: string[] = []
     let skippedPinned = 0
     for (const row of rows) {

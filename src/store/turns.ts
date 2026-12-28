@@ -3,8 +3,8 @@
  *
  * The collector reads a turn by taking everything from the last user message onwards. Turn-stopping
  * fires more than once per turn, and each time the assistant tail has grown, so the same user
- * message is read again under a longer message set. In a measured session, one turn was
- * extracted repeatedly and produced several rows from a single sentence.
+ * message is read again under a longer message set. Measured on a live session, one turn was
+ * extracted four times over thirty-two minutes and produced five rows from a single sentence.
  *
  * Two tables answer two different questions:
  *

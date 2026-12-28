@@ -312,7 +312,7 @@ test('saveMemory maintains search_text and the FTS index', () => {
 test('migrate creates the full current schema and is idempotent on an empty database', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 18)
+    assert.equal(SCHEMA_VERSION, 19)
     migrate(db)
     migrate(db)
     migrate(db)
@@ -680,7 +680,7 @@ test('migrate v17 to v18 preserves project pointers and rebuilds only semantic p
 
     migrate(db)
 
-    assert.equal(schemaVersionOf(db), '18')
+    assert.equal(schemaVersionOf(db), '19')
     const pointer = getMemory(db, pointerId)
     assert.ok(pointer)
     assert.equal(pointer.l2, 'pointeronly body preserved')
@@ -696,7 +696,7 @@ test('migrate v17 to v18 preserves project pointers and rebuilds only semantic p
     migrate(db)
     db.prepare("UPDATE meta SET value = '17' WHERE key = 'schema_version'").run()
     migrate(db)
-    assert.equal(schemaVersionOf(db), '18')
+    assert.equal(schemaVersionOf(db), '19')
     assert.equal(getMemory(db, pointerId)?.l2, 'pointeronly body preserved')
     assert.equal(getMemory(db, pointerId)?.searchText, '')
     assert.equal(ftsDocCount(db), 1, 'repeating v18 is idempotent')
@@ -798,7 +798,7 @@ test('newId returns time-ordered uuid v7 identifiers', () => {
 
 test('the v10 columns survive and the invariant guards are intact', () => {
   // An earlier build of v12 dropped `visibility` and `relevance_calibration` because a
-  // incorrect memory read as an owner decision. They are restored; removing them is a
+  // fabricated memory read as an owner decision. They are restored; removing them is a
   // decision for the retrieval change that would use them, not for a migration.
   const db = new DatabaseSync(':memory:')
   try {

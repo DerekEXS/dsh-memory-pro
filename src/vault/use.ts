@@ -34,8 +34,10 @@ import {
   listVaultEntries,
   listVaultEntriesWithNullFingerprint,
   setVaultAllowlist,
+  setVaultCommandAllowlist,
   touchVaultEntry,
   updateVaultEntry,
+  type VaultCommandGrant,
   type VaultRow,
 } from '../store/vault.ts'
 import { redactSecrets } from '../util/redact.ts'
@@ -53,6 +55,7 @@ import {
   fingerprintOf,
   type ScryptParams,
   type SealedBlob,
+  type WriteSealedBlob,
 } from './crypto.ts'
 import { assertEntrySize, VaultError } from './keyguard.ts'
 import { findPlaceholders, makePlaceholder } from './placeholders.ts'
@@ -60,7 +63,8 @@ import { findPlaceholders, makePlaceholder } from './placeholders.ts'
 export { fingerprintOf }
 // The user-authoritative allowlist writer lives in the store; re-exported here so
 // the T16 UI (and the tests) can reach it beside the rest of the vault API (R17b).
-export { setVaultAllowlist }
+export { setVaultAllowlist, setVaultCommandAllowlist }
+export type { VaultCommandGrant }
 
 /** Default request timeout of `vault_use`, in milliseconds (R16b). */
 export const VAULT_USE_TIMEOUT_MS = 10_000
@@ -111,6 +115,35 @@ export interface VaultRuntime {
   lock(): void
   sealEntry(secret: string, aad: Buffer): SealedBlob
   openEntry(blob: SealedBlob, aad: Buffer): string
+  /**
+   * Whether a write public key is available for locked writes (v0.8.1).
+   *
+   * Optional so adapters written before v0.8.1 keep working: without it the
+   * runtime behaves exactly as before (locked capture degrades to redaction).
+   */
+  writeKeyAvailable?(): boolean
+  /**
+   * Warm the protected write key before a locked capture opens a transaction.
+   *
+   * The first OS-protector unwrap can spawn a helper process and take seconds;
+   * doing it after `BEGIN IMMEDIATE` would hold the cross-process SQLite write
+   * lock for that whole time. Optional for the same reason as
+   * {@link VaultRuntime.writeKeyAvailable}; a failure is absorbed and reported
+   * by the following `sealWhileLocked`.
+   */
+  prepareLockedWrite?(): Promise<void>
+  /**
+   * Seal a new entry under the write public key; requires no unlock.
+   *
+   * Optional for the same reason as {@link VaultRuntime.writeKeyAvailable}.
+   */
+  sealWhileLocked?(secret: string, aad: Buffer): Promise<WriteSealedBlob>
+  /**
+   * Open an entry sealed under the write public key; requires an unlock.
+   *
+   * Optional for the same reason as {@link VaultRuntime.writeKeyAvailable}.
+   */
+  openWriteSealedEntry?(blob: SealedBlob, epk: Buffer, aad: Buffer): string
   /**
    * Optional raw master key, for adapters (mostly tests) that can expose it.
    * The keyguard-backed runtime exposes {@link VaultRuntime.fingerprint} instead
@@ -314,6 +347,41 @@ function requireUnlocked(runtime: VaultRuntime): void {
 }
 
 /**
+ * Whether this runtime might seal new entries without an unlock (v0.8.1).
+ *
+ * Deliberately does not consult `writeKeyAvailable()`: the protected write key
+ * may still be unwrapping on the first call, and a missing key is reported by
+ * `sealWhileLocked` itself (`write-unavailable`), which callers translate into
+ * the old redaction degradation.
+ */
+function lockedWriteAvailable(runtime: VaultRuntime): boolean {
+  return !runtime.isUnlocked() && typeof runtime.sealWhileLocked === 'function'
+}
+
+/**
+ * Open one stored entry with the right key for its `seal_kind`.
+ *
+ * `mk` rows use the master key; `write-key-v1` rows use the write private key,
+ * which only exists after an unlock. A runtime that cannot open a write-key row
+ * reports `entry-unreadable` rather than pretending the row is corrupt.
+ */
+export function openEntryForRow(runtime: VaultRuntime, row: VaultRow): string {
+  const blob: SealedBlob = {
+    ciphertext: row.ciphertext,
+    nonce: row.nonce,
+    tag: row.tag,
+  }
+  const aad = vaultEntryAad(row.id)
+  if (row.sealKind === 'write-key-v1') {
+    if (row.epk === null || typeof runtime.openWriteSealedEntry !== 'function') {
+      throw new VaultEntryError('entry-unreadable')
+    }
+    return runtime.openWriteSealedEntry(blob, row.epk, aad)
+  }
+  return runtime.openEntry(blob, aad)
+}
+
+/**
  * Whether an optional signal is currently aborted.
  *
  * The read goes through a call so TypeScript's control-flow narrowing of a
@@ -373,7 +441,10 @@ export function fingerprintVaultSecret(
 /** Per-runtime promise chain used to serialize automatic capture. */
 const autoCaptureMutexes = new WeakMap<VaultRuntime, Promise<void>>()
 
-async function withAutoCaptureLock<T>(runtime: VaultRuntime, body: () => T): Promise<T> {
+async function withAutoCaptureLock<T>(
+  runtime: VaultRuntime,
+  body: () => T | Promise<T>,
+): Promise<T> {
   const previous = autoCaptureMutexes.get(runtime) ?? Promise.resolve()
   let release!: () => void
   const current = new Promise<void>((resolve) => {
@@ -407,6 +478,13 @@ export interface AutoCaptureDeps {
   logger?: { warn(message: string): void }
   /** Audit sink override (tests); defaults to the `audit_log` table. */
   audit?: VaultAuditSink
+  /**
+   * Whether a locked vault may capture (v0.8.1; default true).
+   *
+   * The `vault.writeWhileLocked` switch maps here; `false` restores the
+   * pre-0.8.1 behaviour where locked capture degrades to redaction.
+   */
+  allowLockedWrite?: boolean
 }
 
 /**
@@ -440,12 +518,21 @@ export function createAutoCapture(deps: AutoCaptureDeps): AutoCapture {
 
   return {
     async capture(secret): Promise<string> {
-      requireUnlocked(deps.runtime)
       const value = requireString(secret?.value, 'value')
       const pattern = requireString(secret?.pattern, 'pattern')
-      const fingerprint = fingerprintVaultSecret(deps.runtime, value)
+      const unlocked = deps.runtime.isUnlocked()
+      const allowLocked = deps.allowLockedWrite !== false
+      // A locked vault with a write key captures; one without keeps the old
+      // behaviour and throws `locked`, which the pipeline degrades to redaction.
+      if (!unlocked && !(allowLocked && lockedWriteAvailable(deps.runtime))) {
+        requireUnlocked(deps.runtime)
+      }
+      // A locked vault cannot derive the fingerprint key (it is HKDF(MK)), so
+      // rows written now stay `fingerprint IS NULL` and are deduplicated by the
+      // plaintext fallback at the first unlocked capture.
+      const fingerprint = unlocked ? fingerprintVaultSecret(deps.runtime, value) : null
 
-      if (fingerprint === null && !warnedNoFingerprint) {
+      if (unlocked && fingerprint === null && !warnedNoFingerprint) {
         warnedNoFingerprint = true
         try {
           deps.logger?.warn(
@@ -456,80 +543,146 @@ export function createAutoCapture(deps: AutoCaptureDeps): AutoCapture {
         }
       }
 
-      return withAutoCaptureLock(deps.runtime, () => {
-        requireUnlocked(deps.runtime)
+      return withAutoCaptureLock(deps.runtime, async () => {
+        // The vault may have locked or been unlocked while this caller waited.
+        const nowUnlocked = deps.runtime.isUnlocked()
+        if (!nowUnlocked && !(allowLocked && lockedWriteAvailable(deps.runtime))) {
+          requireUnlocked(deps.runtime)
+        }
+        // Identity, AAD and metadata do not depend on the transaction; build
+        // them first so a locked entry can be sealed before the write lock is
+        // taken.
+        const id = newVaultId()
+        const aad = vaultEntryAad(id)
+        const meta: Record<string, unknown> = { source: 'auto-capture', pattern }
+        if (typeof secret.context === 'string' && secret.context !== '') {
+          meta.context = secret.context
+        }
+
+        // A locked write may need the OS protector before it can seal. Warm it
+        // and seal before `BEGIN IMMEDIATE`: the first DPAPI call spawns a
+        // helper process that can take seconds, and every other process would
+        // spend its busy_timeout waiting for that write lock (v0.8.1 re-audit).
+        let lockedBlob: WriteSealedBlob | undefined
+        if (!nowUnlocked) {
+          assertEntrySize(value, deps.runtime.cfg.maxEntryBytes ?? 65536)
+          try {
+            await deps.runtime.prepareLockedWrite?.()
+          } catch {
+            // `sealWhileLocked` below reports the real failure.
+          }
+          try {
+            lockedBlob = await deps.runtime.sealWhileLocked!(value, aad)
+          } catch (error) {
+            // No usable write key in this process (passphrase protector, or a
+            // pre-protected key file): keep the pre-0.8.1 redaction path.
+            if (error instanceof VaultError && error.code === 'write-unavailable') {
+              throw new VaultError('locked')
+            }
+            throw error
+          }
+          meta.capture = 'locked'
+        }
+
         deps.db.exec('BEGIN IMMEDIATE')
         try {
-          // Another capture (or process) may have inserted this secret while this
-          // caller waited for the mutex. The write lock makes this recheck atomic
-          // with the insert below.
-          if (fingerprint !== null) {
-            const existing = findByFingerprint(deps.db, fingerprint)
-            if (existing !== null) {
-              const placeholder = touchAndAudit(existing.id, pattern)
-              deps.db.exec('COMMIT')
-              return placeholder
-            }
-          }
-
-          // Fallback path. When the runtime can fingerprint, only rows written
-          // before fingerprints existed (`fingerprint IS NULL`) are decrypted, and a
-          // match backfills the fingerprint so this row never needs the slow path
-          // again. A runtime without fingerprinting has no better option than
-          // comparing every stored entry.
-          const pending =
-            fingerprint === null
-              ? listVaultEntries(deps.db)
-              : listVaultEntriesWithNullFingerprint(deps.db)
-          for (const row of pending) {
-            let stored: string
-            try {
-              stored = deps.runtime.openEntry(
-                { ciphertext: row.ciphertext, nonce: row.nonce, tag: row.tag },
-                vaultEntryAad(row.id),
-              )
-            } catch {
-              continue
-            }
-            if (stored === value) {
-              if (fingerprint !== null) {
-                try {
-                  updateVaultEntry(deps.db, row.id, { fingerprint, updatedAt: now() })
-                } catch {
-                  // The deduplication is still correct without the backfill.
-                }
+          // Deduplication needs decryption, so it only runs while unlocked. A
+          // locked capture cannot compare ciphertexts: each occurrence becomes a
+          // new entry, by design (see §3.5, the first unlock backfills the
+          // fingerprint when the same secret is captured again).
+          if (nowUnlocked) {
+            // Another capture (or process) may have inserted this secret while this
+            // caller waited for the mutex. The write lock makes this recheck atomic
+            // with the insert below.
+            if (fingerprint !== null) {
+              const existing = findByFingerprint(deps.db, fingerprint)
+              if (existing !== null) {
+                const placeholder = touchAndAudit(existing.id, pattern)
+                deps.db.exec('COMMIT')
+                return placeholder
               }
-              const placeholder = touchAndAudit(row.id, pattern)
-              deps.db.exec('COMMIT')
-              return placeholder
+            }
+
+            // Fallback path. When the runtime can fingerprint, only rows written
+            // before fingerprints existed (`fingerprint IS NULL`) are decrypted, and a
+            // match backfills the fingerprint so this row never needs the slow path
+            // again. A runtime without fingerprinting has no better option than
+            // comparing every stored entry.
+            const pending =
+              fingerprint === null
+                ? listVaultEntries(deps.db)
+                : listVaultEntriesWithNullFingerprint(deps.db)
+            for (const row of pending) {
+              let stored: string
+              try {
+                stored = openEntryForRow(deps.runtime, row)
+              } catch {
+                continue
+              }
+              if (stored === value) {
+                if (fingerprint !== null) {
+                  try {
+                    updateVaultEntry(deps.db, row.id, { fingerprint, updatedAt: now() })
+                  } catch {
+                    // The deduplication is still correct without the backfill.
+                  }
+                }
+                const placeholder = touchAndAudit(row.id, pattern)
+                deps.db.exec('COMMIT')
+                return placeholder
+              }
             }
           }
 
           assertEntrySize(value, deps.runtime.cfg.maxEntryBytes ?? 65536)
-          const id = newVaultId()
-          const blob = deps.runtime.sealEntry(value, vaultEntryAad(id))
-          const meta: Record<string, unknown> = { source: 'auto-capture', pattern }
-          if (typeof secret.context === 'string' && secret.context !== '') {
-            meta.context = secret.context
+          if (nowUnlocked) {
+            const blob = deps.runtime.sealEntry(value, aad)
+            addVaultEntry(deps.db, {
+              id,
+              name: `auto:${pattern}`,
+              ciphertext: blob.ciphertext,
+              nonce: blob.nonce,
+              tag: blob.tag,
+              allowlist: [],
+              auto: true,
+              fingerprint,
+              sealKind: 'mk',
+              meta,
+              createdAt: now(),
+              updatedAt: now(),
+            })
+          } else {
+            if (lockedBlob === undefined) {
+              // Unreachable: the locked branch above either sealed or threw.
+              throw new VaultError('write-unavailable')
+            }
+            addVaultEntry(deps.db, {
+              id,
+              name: `auto:${pattern}`,
+              ciphertext: lockedBlob.ciphertext,
+              nonce: lockedBlob.nonce,
+              tag: lockedBlob.tag,
+              allowlist: [],
+              auto: true,
+              fingerprint: null,
+              sealKind: 'write-key-v1',
+              epk: lockedBlob.epk,
+              meta,
+              createdAt: now(),
+              updatedAt: now(),
+            })
           }
-          addVaultEntry(deps.db, {
-            id,
-            name: `auto:${pattern}`,
-            ciphertext: blob.ciphertext,
-            nonce: blob.nonce,
-            tag: blob.tag,
-            allowlist: [],
-            auto: true,
-            fingerprint,
-            meta,
-            createdAt: now(),
-            updatedAt: now(),
-          })
           audit({
             action: 'vault_auto_capture',
             memoryId: id,
             at: now(),
-            detail: { id, pattern, source: 'auto-capture', deduplicated: false },
+            detail: {
+              id,
+              pattern,
+              source: 'auto-capture',
+              deduplicated: false,
+              sealed: nowUnlocked ? 'mk' : 'write-key-v1',
+            },
           })
           deps.db.exec('COMMIT')
           return makePlaceholder(id)
@@ -1046,10 +1199,7 @@ export async function httpVaultUse(
 
   let secret: string
   try {
-    secret = deps.runtime.openEntry(
-      { ciphertext: entry.ciphertext, nonce: entry.nonce, tag: entry.tag },
-      vaultEntryAad(entry.id),
-    )
+    secret = openEntryForRow(deps.runtime, entry)
   } catch (error) {
     deps.audit({
       action: 'vault_use',
@@ -1246,10 +1396,7 @@ export async function revealVaultEntry(deps: RevealDeps, id: string): Promise<st
 
   let secret: string
   try {
-    secret = deps.runtime.openEntry(
-      { ciphertext: entry.ciphertext, nonce: entry.nonce, tag: entry.tag },
-      vaultEntryAad(entry.id),
-    )
+    secret = openEntryForRow(deps.runtime, entry)
   } catch (error) {
     audit('entry-unreadable', false, now())
     throw asEntryError(error)
@@ -1482,10 +1629,7 @@ export async function exportVault(deps: ExportDeps): Promise<{ blob: string; ent
   const audit = deps.audit ?? vaultAuditSink(deps.db)
   const rows = listVaultEntries(deps.db)
   const entries: ExportEntry[] = rows.map((row) => {
-    const secret = deps.runtime.openEntry(
-      { ciphertext: row.ciphertext, nonce: row.nonce, tag: row.tag },
-      vaultEntryAad(row.id),
-    )
+    const secret = openEntryForRow(deps.runtime, row)
     return {
       id: row.id,
       name: row.name,

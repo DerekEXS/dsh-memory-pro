@@ -1433,8 +1433,8 @@ test('an unavailable embedder degrades to creation without a vector', async () =
 // These are the rows from the design's §7 that the mechanism above makes true. Each names the
 // code whose removal must turn it red.
 
-test('A1 failure: a question never becomes a memory', async () => {
-  // The failure itself. The assistant asked whether to remove a column; the extractor read
+test('A1 incident: a question never becomes a memory', async () => {
+  // The incident itself. The assistant asked whether to remove a column; the extractor read
   // that as a decision; the next turn treated it as approval and deleted the column.
   const dataDir = makeDataDir()
   const harness = makeHarness([
@@ -1856,7 +1856,7 @@ test('a merged empty extraction claims every turn in one transaction', async () 
 test('R1 stopping the same turn twice extracts it once', async () => {
   // Turn-stopping fires repeatedly within a turn. The assistant tail grows each time, so the
   // message set changes while the user message does not — which is how one sentence was extracted
-  // repeatedly while the turn remained open.
+  // four times over thirty-two minutes.
   //
   // The harness is given enough responses for a second extraction on purpose. With only one set,
   // a second attempt would fail on a missing step and leave the store unchanged, and the test

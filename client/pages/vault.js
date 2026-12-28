@@ -111,6 +111,16 @@ function VaultStatusCard(props) {
       status.protectorKind === undefined
         ? null
         : h('span', { style: styles.muted }, `${t('vaultProtector')}: ${status.protectorKind}`),
+      status.writeKeyAvailable === true
+        ? h(Badge, { tone: 'on' }, t('vaultWriteKeyAvailable'))
+        : null,
+      status.pendingAuthorizationCount === undefined || status.pendingAuthorizationCount === 0
+        ? null
+        : h(
+            Badge,
+            { tone: 'warn' },
+            `${t('vaultPendingAuthorization')}: ${formatCount(status.pendingAuthorizationCount)}`,
+          ),
     ),
     status.degradation === undefined
       ? null
@@ -118,6 +128,13 @@ function VaultStatusCard(props) {
           'div',
           { style: styles.warning },
           `${t('vaultDegradation')}: ${status.degradation.message} (${status.degradation.requested} → ${status.degradation.effective})`,
+        ),
+    status.degraded === undefined
+      ? null
+      : h(
+          'div',
+          { style: styles.warning },
+          `${t('vaultDegraded')}: ${formatCount(status.degraded.count)}`,
         ),
     h('p', { style: styles.hint }, t('vaultSecretsNote')),
   )
@@ -162,8 +179,10 @@ function VaultPage(props) {
   const [confirmingId, setConfirmingId] = React.useState(null)
   const [allowlistEditId, setAllowlistEditId] = React.useState(null)
   const [allowlistDraft, setAllowlistDraft] = React.useState('')
+  const [commandEditId, setCommandEditId] = React.useState(null)
+  const [commandDraft, setCommandDraft] = React.useState('')
   const [toast, setToast] = React.useState(null)
-  // Minimal backup controls: one passphrase field shared by export
+  // Minimal backup controls (Task 18): one passphrase field shared by export
   // and import, a vault-secrets opt-in and an import strategy.
   const [backupPassphrase, setBackupPassphrase] = React.useState('')
   const [backupIncludeVault, setBackupIncludeVault] = React.useState(false)
@@ -375,6 +394,94 @@ function VaultPage(props) {
     )
   }
 
+  /**
+   * Parse the text form of a program grant list.
+   *
+   * One grant per line: `program` or `program | arg1 arg2`. A pipe that is
+   * absent means "any arguments". The Host validates the same shape again.
+   */
+  const parseCommandDraft = () =>
+    commandDraft
+      .split(';')
+      .map((line) => line.trim())
+      .filter((line) => line !== '')
+      .map((line) => {
+        const [programPart, argsPart] = line.split('|')
+        const program = (programPart || '').trim()
+        const argsPrefix = (argsPart || '')
+          .trim()
+          .split(/\s+/)
+          .filter((arg) => arg !== '')
+        return argsPrefix.length === 0 ? { program } : { program, argsPrefix }
+      })
+      .filter((grant) => grant.program !== '')
+
+  const formatCommandGrants = (grants) =>
+    (Array.isArray(grants) ? grants : [])
+      .map((grant) =>
+        grant.argsPrefix === undefined || grant.argsPrefix.length === 0
+          ? grant.program
+          : `${grant.program} | ${grant.argsPrefix.join(' ')}`,
+      )
+      .join('; ')
+
+  const onSaveCommands = async (id) => {
+    const commandAllowlist = parseCommandDraft()
+    await run(
+      `commands:${id}`,
+      async () => {
+        await callRemote(remote, ready, 'vaultSetCommandAllowlist', [{ id, commandAllowlist }], t)
+        setCommandEditId(null)
+      },
+      'vaultCommandsSaved',
+    )
+  }
+
+  /**
+   * The model's `proposedUse` metadata, if present.
+   *
+   * It is only a suggestion: nothing is authorized until the user adopts it
+   * through one of the Remote methods below.
+   */
+  const proposedUseOf = (row) => {
+    const meta = row === null || typeof row !== 'object' ? null : row.meta
+    if (meta === null || typeof meta !== 'object') return undefined
+    const proposed = meta.proposedUse
+    return proposed !== null && typeof proposed === 'object' ? proposed : undefined
+  }
+
+  const proposedHostsOf = (row) => {
+    const hosts = proposedUseOf(row)?.hosts
+    return Array.isArray(hosts) ? hosts.filter((host) => typeof host === 'string') : []
+  }
+
+  const proposedCommandsOf = (row) => {
+    const commands = proposedUseOf(row)?.commands
+    return Array.isArray(commands)
+      ? commands.filter((command) => command !== null && typeof command === 'object' && typeof command.program === 'string')
+      : []
+  }
+
+  const onAdoptProposal = async (row) => {
+    const hosts = proposedHostsOf(row)
+    const commands = proposedCommandsOf(row)
+    if (hosts.length === 0 && commands.length === 0) return
+    await run(
+      `adopt:${row.id}`,
+      async () => {
+        if (hosts.length > 0) {
+          await callRemote(remote, ready, 'vaultSetAllowlist', [{ id: row.id, hosts }], t)
+        }
+        if (commands.length > 0) {
+          await callRemote(remote, ready, 'vaultSetCommandAllowlist', [
+            { id: row.id, commandAllowlist: commands },
+          ], t)
+        }
+      },
+      'vaultProposalAdopted',
+    )
+  }
+
   const status = data === undefined ? null : data.status
   const entries = data === undefined ? [] : data.list.items
 
@@ -382,8 +489,44 @@ function VaultPage(props) {
     {
       key: 'name',
       label: t('vaultColLabel'),
-      render: (row) =>
-        h('div', null, row.name, row.auto ? h(Badge, { tone: 'on' }, t('vaultAuto')) : null),
+      render: (row) => {
+        const hosts = proposedHostsOf(row)
+        const commands = proposedCommandsOf(row)
+        const proposalText = [
+          hosts.length === 0 ? null : hosts.join(', '),
+          commands.length === 0 ? null : formatCommandGrants(commands),
+        ]
+          .filter((part) => part !== null)
+          .join(' / ')
+        return h(
+          'div',
+          null,
+          row.name,
+          row.auto ? h(Badge, { tone: 'on' }, t('vaultAuto')) : null,
+          row.pending ? h(Badge, { tone: 'warn' }, t('vaultPending')) : null,
+          proposalText === ''
+            ? null
+            : h(
+                'div',
+                { style: styles.muted },
+                `${t('vaultProposedUse')}: ${proposalText}`,
+                h(SmallButton, {
+                  label: t('vaultAdoptProposal'),
+                  disabled: busy !== null,
+                  onClick: () => onAdoptProposal(row),
+                }),
+              ),
+        )
+      },
+    },
+    {
+      key: 'sealKind',
+      label: t('vaultColSeal'),
+      render: (row) => {
+        const seal = row.sealKind || 'mk'
+        if (seal !== 'write-key-v1') return seal
+        return `${seal} (${status !== null && status.unlocked ? t('vaultSealedReadable') : t('vaultSealedLocked')})`
+      },
     },
     {
       key: 'allowlist',
@@ -421,8 +564,58 @@ function VaultPage(props) {
                 label: t('vaultAllowlistEdit'),
                 disabled: busy !== null,
                 onClick: () => {
-                  setAllowlistDraft(row.allowlist.join(', '))
+                  const hosts =
+                    row.allowlist.length > 0 ? row.allowlist : proposedHostsOf(row)
+                  setAllowlistDraft(hosts.join(', '))
                   setAllowlistEditId(row.id)
+                },
+              }),
+            ),
+    },
+    {
+      key: 'commandAllowlist',
+      label: t('vaultColCommands'),
+      render: (row) =>
+        commandEditId === row.id
+          ? h(
+              'div',
+              { style: styles.toolbar },
+              h(TextInput, {
+                value: commandDraft,
+                placeholder: t('vaultCommandsPlaceholder'),
+                onChange: setCommandDraft,
+              }),
+              h(SmallButton, {
+                label: busy === `commands:${row.id}` ? t('saving') : t('save'),
+                disabled: busy !== null,
+                onClick: () => onSaveCommands(row.id),
+              }),
+              h(SmallButton, {
+                label: t('cancel'),
+                disabled: busy !== null,
+                onClick: () => setCommandEditId(null),
+              }),
+            )
+          : h(
+              'div',
+              { style: styles.toolbar },
+              h(
+                'span',
+                null,
+                row.commandAllowlist.length === 0
+                  ? t('vaultCommandsEmpty')
+                  : formatCommandGrants(row.commandAllowlist),
+              ),
+              h(SmallButton, {
+                label: t('vaultCommandsEdit'),
+                disabled: busy !== null,
+                onClick: () => {
+                  const grants =
+                    row.commandAllowlist.length > 0
+                      ? row.commandAllowlist
+                      : proposedCommandsOf(row)
+                  setCommandDraft(formatCommandGrants(grants))
+                  setCommandEditId(row.id)
                 },
               }),
             ),
@@ -585,6 +778,7 @@ function VaultPage(props) {
             onClick: onLock,
           }),
         ),
+        h('p', { style: styles.hint }, t('vaultCommandsNote')),
         h(DataTable, {
           columns: entryColumns,
           rows: entries,

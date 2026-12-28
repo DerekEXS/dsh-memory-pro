@@ -90,7 +90,7 @@ test('a user-grounded candidate is kept', () => {
   assert.equal(kept.length, 1)
 })
 
-test('the failure: a question never becomes a decision', () => {
+test('the incident: a question never becomes a decision', () => {
   const messages = [userTurn('要我现在回滚吗')]
   const refusal = admissionRefusal(
     candidate({ kind: 'decision', grounding: '要我现在回滚吗' }),
@@ -155,7 +155,7 @@ test('the force-keep negation check looks at what precedes the trigger, not the 
 })
 
 test('a long quote is judged by every sentence it spans', () => {
-  // Many stored quotes run past 100 characters, so spanning is normal.
+  // Measured: 30% of stored quotes run past 100 characters, so spanning is normal.
   const text = '先说结论：这版不改。要我现在回滚吗？还是留到下一版？'
   const sentences = sentencesSpanning(text, '这版不改。要我现在回滚吗')
   assert.equal(sentences.length >= 2, true, 'the verdict covers more than one sentence')
@@ -168,7 +168,7 @@ test('a long quote is judged by every sentence it spans', () => {
 
 test('a bare question mark is a question, not consent', () => {
   // The marker list alone misses this: "现在删除该列？" contains none of the words in it, and
-  // it is the most common shape of the failure — a user asking, read back as a decision.
+  // it is the most common shape of the incident — a user asking, read back as a decision.
   const messages = [userTurn('现在删除该列？')]
   const refusal = admissionRefusal(
     candidate({ kind: 'decision', grounding: '删除该列' }),

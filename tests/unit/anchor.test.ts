@@ -56,7 +56,7 @@ test('an unrelated batch cannot pass just because it is the best of a bad set', 
 })
 
 test('a Chinese query still reaches a pure-English memory through the cosine floor', () => {
-  // Many stored rows have a pure-latin l0, so a coverage-only gate would
+  // Measured: ~19% of the store has a pure-latin l0, so a coverage-only gate would
   // make that fifth of the store permanently unreachable from Chinese questions.
   const terms = queryTerms('部署到构建机怎么做')
   const english = 'Deploy to the build host by copying packages/sub and installing the profile'

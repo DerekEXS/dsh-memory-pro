@@ -8,7 +8,7 @@ tools, the slash commands, the Remote namespace and the Web UI.
 | Requirement | Notes |
 | --- | --- |
 | Node.js >= 22.5 | The plugin uses `node:sqlite` (bundled with Node, no native build). `node --version` must report 22.5 or newer. On Node 22.5 `node:sqlite` is still behind `--experimental-sqlite`, and that release has no built-in TypeScript type stripping (this repository's tests are `.ts`); CI runs 22.5 as a non-blocking probe (`continue-on-error`) and gates on Node 24. |
-| DSH with plugin support | The host must provide the `tools` and `systemPrompt` services. The UI half needs the DSH Web client. |
+| DSH 0.4.0-rc.1 (or compatible 0.4.x) | Declared via `engines.dsh: ^0.4.0-rc.1`. The host must provide the `tools` and `systemPrompt` services. The UI half needs the DSH Web client. |
 | A credential for each model provider | Stored in the DSH credential store; the plugin only holds the **reference** (`apiKeyRef`). |
 | Optional: a provider endpoint | Without embedding/rerank/extraction configuration the plugin still stores and searches memories by keyword; auto-extraction stays off. |
 
@@ -39,7 +39,7 @@ The package ships a Cordis bundle patch:
 Install it with the DSH plugin manager — one command, global to the profile:
 
 ```text
-plugin_manager install_bundle   target: https://github.com/DerekEXS/dsh-memory-pro/releases/download/v0.8.0/dsh-memory-pro-0.8.0.tgz
+plugin_manager install_bundle   target: https://github.com/DerekEXS/dsh-memory-pro/releases/download/v0.8.1/dsh-memory-pro-0.8.1.tgz
 ```
 
 The npm package `dsh-memory-pro` is not published yet; until it is, the GitHub release tarball above is
@@ -49,11 +49,11 @@ the one-line install source.
 
 ```bash
 npm ci
-npm pack                       # prepack validates; dsh-memory-pro-0.8.0.tgz
+npm pack                       # prepack validates; dsh-memory-pro-0.8.1.tgz
 ```
 
 ```text
-plugin_manager install_bundle   target: file:/absolute/path/to/dsh-memory-pro-0.8.0.tgz
+plugin_manager install_bundle   target: file:/absolute/path/to/dsh-memory-pro-0.8.1.tgz
 ```
 
 A `file:` spec installs the tarball into the active profile. Keep the path absolute and outside the
@@ -62,7 +62,7 @@ temporary directory you will delete afterwards.
 ### Mounting manually
 
 If the DSH build predates bundle installation, install the package with the profile's package manager
-(for example `npm install /absolute/path/to/dsh-memory-pro-0.8.0.tgz` inside the profile directory)
+(for example `npm install /absolute/path/to/dsh-memory-pro-0.8.1.tgz` inside the profile directory)
 and add the same `insert` row to the profile's `cordis.patch.yml`. The plugin's `name` must resolve to
 the installed package.
 

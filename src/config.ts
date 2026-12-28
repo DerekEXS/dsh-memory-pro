@@ -81,6 +81,18 @@ export const Config = z.object({
       /** Token budget of the thread-index section. */
       threadMaxTokens: z.natural().default(400),
       /**
+       * Exclude memories written by the current session from injection
+       * (v0.8.1, design §6.1). The session's own turns already carry the
+       * original text, so replaying a summary adds no information and can
+       * restate the assistant's own proposal as if it were the user's.
+       */
+      excludeCurrentSession: z.boolean().default(true),
+      /**
+       * How much of a thread digest is rendered: `l1` shows its bullet points,
+       * `l0` shows only the title line (pre-0.8.1 behaviour).
+       */
+      threadDetail: z.union(['l0', 'l1'].map((detail) => z.const(detail))).default('l1'),
+      /**
        * v0.3.4 cross-scope recall: a second, stricter retrieval channel over
        * `global`/`user` operating knowledge plus the current project, so a
        * session in a project with no memories of its own still receives what is
@@ -317,6 +329,35 @@ export const Config = z.object({
       enabled: z.boolean().default(true),
       /** Move detected credentials into the vault before extraction sees text. */
       autoCapture: z.boolean().default(true),
+      /**
+       * Allow new captures while the vault is locked (v0.8.1, design §3).
+       * Requires a write key in `vault-key.json`; a pre-v0.8.1 key file gets one
+       * at its next unlock. `false` restores redaction-only behaviour.
+       */
+      writeWhileLocked: z.boolean().default(true),
+      /**
+       * Which detections may enter the vault (v0.8.1, design §7). `strict`
+       * vaults only explicit credential shapes and keeps the entropy heuristic
+       * redaction-only; `all` restores the pre-0.8.1 behaviour.
+       */
+      capturePatterns: z.union(['strict', 'all'].map((mode) => z.const(mode))).default('strict'),
+      /**
+       * Most entries one extraction turn may capture while the vault is locked
+       * (v0.8.1, design §3.3). A locked capture cannot be deduplicated, so an
+       * unbounded turn could flood the vault; extra hits keep the redaction
+       * marker instead. `0` disables locked capture for the turn.
+       */
+      lockedCapturesPerTurn: z.natural().default(16),
+      /** Local command execution with a vault secret (v0.8.1, design §4). */
+      exec: z
+        .object({
+          /** Off by default: handing a secret to a local program is a new trust surface. */
+          enabled: z.boolean().default(false),
+          defaultTimeoutMs: z.natural().default(30_000),
+          maxTimeoutMs: z.natural().default(300_000),
+          maxOutputBytes: z.natural().default(64 * 1024),
+        })
+        .default({}),
       /**
        * How the vault recovery key is wrapped. `auto` uses DPAPI on Windows and
        * the passphrase protector elsewhere (or when DPAPI is unavailable).

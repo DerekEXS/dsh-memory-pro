@@ -84,18 +84,25 @@ import {
   type MemoryScope,
   type SaveMemoryInput,
 } from './store/memories.ts'
-import { countVaultEntries } from './store/vault.ts'
+import { countVaultEntries, listVaultEntries } from './store/vault.ts'
 import { createMemoryTools, type VaultToolsOptions } from './tools.ts'
 import { createMemoryRemote, type VaultSession, type VaultStatusView } from './remote.ts'
 import { applySettingsOverrides, readSettingsOverrides } from './remote.ts'
 import { applyRevivals } from './tiers.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
-import { redactSecrets, replaceSecrets, scanSecrets, type AutoCaptureHook } from './util/redact.ts'
+import {
+  REDACTED_PREFIX,
+  isExplicitSecretPattern,
+  redactSecrets,
+  replaceSecrets,
+  scanSecrets,
+  type AutoCaptureHook,
+} from './util/redact.ts'
 import { createRuntimeLogger, type RuntimeLogger } from './util/log.ts'
 import { refreshThreadDigest } from './thread.ts'
 import { nowMs } from './util/time.ts'
 import type { ScryptParams } from './vault/crypto.ts'
-import { createVault, VAULT_KEY_FILE, VaultError, type Vault, type VaultConfig } from './vault/keyguard.ts'
+import { createVault, VAULT_KEY_FILE, VaultError, writeKeyAvailableInKeyFile, type Vault, type VaultConfig } from './vault/keyguard.ts'
 import {
   createAutoCapture,
   fingerprintVaultSecret,
@@ -520,7 +527,7 @@ interface CommandService {
   register(definition: CommandDefinition): () => void
 }
 
-/** Structural view of the host timer service (`ctx.timer`). */
+/** Structural view of the host timer service (`ctx.std.timer`). */
 interface HostTimerService {
   setTimeout?: (callback: () => void, delay: number) => unknown
 }
@@ -548,7 +555,7 @@ function commandServiceOf(ctx: Context): CommandService | undefined {
  * Adapt the host timer service to the `setTimeout`/`clearTimeout` pair the
  * dream scheduler expects.
  *
- * `ctx.timer.setTimeout` returns a disposer rather than a Node handle, which is
+ * `ctx.std.timer.setTimeout` returns a disposer rather than a Node handle, which is
  * actually better here: clearing a timer means calling its disposer, and the
  * fiber disposed it automatically if the plugin unloads first.
  *
@@ -558,7 +565,7 @@ function commandServiceOf(ctx: Context): CommandService | undefined {
 function hostTimerOf(ctx: Context): DreamTimer | undefined {
   let service: HostTimerService | undefined
   try {
-    service = typeof ctx.get === 'function' ? (ctx.get('timer') as HostTimerService | undefined) : undefined
+    service = typeof ctx.get === 'function' ? (ctx.get('std:timer') as HostTimerService | undefined) : undefined
   } catch {
     return undefined
   }
@@ -874,7 +881,7 @@ function provenanceOf(candidate: Candidate, payload: TurnPayload): Record<string
  *
  * The collector reads a turn from its last user message onwards, so that id is what distinguishes
  * one extraction from the next. Turn-stopping fires repeatedly within a turn and the assistant
- * tail grows each time, which allowed one sentence to be extracted repeatedly.
+ * tail grows each time, which is how one sentence was extracted four times.
  *
  * @param payload The flushed turn.
  * @returns The message id, or `undefined` when the host supplied none.
@@ -1124,7 +1131,7 @@ export function usableDecision(
     }
   }
   // MERGE rewrites the target's text in place. For a kind that records what happened — a
-  // decision, an incident — that silently rewrites history, and it is how the incorrect
+  // decision, an incident — that silently rewrites history, and it is how the fabricated
   // decision propagated: the rewritten text kept the old row's authority. Two rows saying
   // similar things is recoverable; one row whose text no longer matches the record is not.
   //
@@ -1776,8 +1783,21 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     sealEntry: (secret, aad) => keyguard().sealEntry(secret, aad),
     openEntry: (blob, aad) => keyguard().openEntry(blob, aad),
     fingerprint: (secret) => keyguard().fingerprint(secret),
+    // v0.8.1 ready-write: sealing needs only the public key; opening needs the
+    // unlock-derived private half.
+    writeKeyAvailable: () => keyguard().writeKeyAvailable(),
+    prepareLockedWrite: () => keyguard().prepareLockedWrite(),
+    sealWhileLocked: (secret, aad) => keyguard().sealEntryWhileLocked(secret, aad),
+    openWriteSealedEntry: (blob, epk, aad) => keyguard().openWriteSealedEntry(blob, epk, aad),
   }
   const vaultRuntime: VaultRuntime = deps.vaultRuntime ?? lazyVaultRuntime
+  /**
+   * Capture degradations since plugin load (v0.8.1, design §5.3).
+   *
+   * Counted here so the next injection can say, in the conversation, that a
+   * credential was redacted instead of vaulted. Value-free by construction.
+   */
+  const captureDegraded = { count: 0, lastAt: 0, day: '' }
   /**
    * Resolve the host approval service at call time.
    *
@@ -1804,6 +1824,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           allowedCidrs: config.vault.use.allowedCidrs,
         },
         importLimits: config.vault.importLimits,
+        exec: config.vault.exec,
         ...(deps.vaultFetchImpl === undefined ? {} : { fetchImpl: deps.vaultFetchImpl }),
         ...(deps.vaultScrypt === undefined ? {} : { scrypt: deps.vaultScrypt }),
       }
@@ -1827,12 +1848,33 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         : deps.vaultRuntime.isUnlocked()
     const protectorKind = keyguardVault?.protectorKind
     const degradation = keyguardVault?.degradation
+    // A status read does not instantiate the keyguard, so before the first
+    // vault operation the guarded key file is the only evidence: reading it
+    // lets the first Vault render show the badge without waiting for a write.
+    const writeKeyAvailable =
+      keyguardVault !== undefined
+        ? keyguardVault.writeKeyAvailable() === true
+        : initialized && writeKeyAvailableInKeyFile(dataDir)
+    let pendingAuthorizationCount = 0
+    try {
+      pendingAuthorizationCount = listVaultEntries(db).filter(
+        (entry) =>
+          entry.auto && entry.allowlist.length === 0 && entry.commandAllowlist.length === 0,
+      ).length
+    } catch {
+      // Status is observability; an unreadable store must not break the page.
+    }
     return {
       enabled: true,
       initialized,
       unlocked,
+      writeKeyAvailable,
+      pendingAuthorizationCount,
       ...(protectorKind === undefined ? {} : { protectorKind }),
       ...(degradation === undefined ? {} : { degradation: { ...degradation } }),
+      ...(captureDegraded.count > 0 && !unlocked
+        ? { degraded: { count: captureDegraded.count, lastAt: captureDegraded.lastAt } }
+        : {}),
     }
   }
 
@@ -2113,6 +2155,24 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
     return output
   }
 
+  /**
+   * Conversation-visible notice of vault capture degradations (v0.8.1, §5.3).
+   *
+   * Returns `undefined` once the vault is unlocked: the unlock is the fix, and
+   * a stale warning after it would only be noise.
+   */
+  const captureDegradedNotice = (): string | undefined => {
+    if (!vaultEnabled) return undefined
+    if (vaultRuntime.isUnlocked()) {
+      // An unlock is the fix; drop the counter so a later re-lock does not
+      // resurrect a stale warning (v0.8.1 audit fix).
+      captureDegraded.count = 0
+      return undefined
+    }
+    if (captureDegraded.count === 0) return undefined
+    return `[vault] 本会话有 ${captureDegraded.count} 个凭据被涂抹；保险库锁定，未能入库。解锁 Vault 后，下一次出现会自动入库。`
+  }
+
   const injector = createInjector(
     {
       db,
@@ -2127,6 +2187,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       projectBlock: projectBlockFor,
       ...(hasCustomAccess(config) ? { access: config.access } : {}),
       writeProjectOnly: config.write.projectOnly,
+      notice: captureDegradedNotice,
     },
     {
       ...config.injection,
@@ -2464,6 +2525,7 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
       ? createAutoCapture({
           db,
           runtime: vaultRuntime,
+          allowLockedWrite: config.vault.writeWhileLocked !== false,
           logger: {
             warn(message: string) {
               warnExtraction(ctx, message)
@@ -2471,9 +2533,23 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
           },
         })
       : undefined
-    const autoCaptureHook = captureEnabled
+    const captureHookBase = captureEnabled
       ? (deps.autoCaptureHook ?? realAutoCapture)
       : undefined
+    // v0.8.1 strict capture: heuristics keep redacting instead of vaulting.
+    // Returning the same placeholder the redaction path would have produced
+    // keeps the text identical and avoids counting a non-capture as degraded.
+    const autoCaptureHook: AutoCaptureHook | undefined =
+      captureHookBase === undefined || config.vault.capturePatterns === 'all'
+        ? captureHookBase
+        : {
+            capture(secret) {
+              if (!isExplicitSecretPattern(secret.pattern)) {
+                return Promise.resolve(`${REDACTED_PREFIX}${secret.pattern}]`)
+              }
+              return captureHookBase.capture(secret)
+            },
+          }
     const similarityFor = (): SimilarityRuntime | null => {
       if (!isEmbeddingConfigured(config)) return null
       const shared = retrieval()
@@ -2491,6 +2567,27 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         const unclaimed = filterUnclaimedTurns(db, payload)
         if (unclaimed === undefined) return
         payload = unclaimed
+        // A locked capture cannot be deduplicated, so one turn may not flood the
+        // vault (design §3.3). Extra hits keep the redaction marker.
+        const lockedCaptureLimit = Math.max(
+          0,
+          Math.floor(config.vault.lockedCapturesPerTurn ?? 16),
+        )
+        let lockedCaptures = 0
+        const turnCaptureHook: AutoCaptureHook | undefined =
+          autoCaptureHook === undefined
+            ? undefined
+            : {
+                capture(secret) {
+                  if (!vaultRuntime.isUnlocked()) {
+                    if (lockedCaptures >= lockedCaptureLimit) {
+                      return Promise.resolve(`${REDACTED_PREFIX}${secret.pattern}]`)
+                    }
+                    lockedCaptures += 1
+                  }
+                  return autoCaptureHook.capture(secret)
+                },
+              }
         // Order is a hard constraint (design §8.1/§11.5): the extractor must
         // only ever receive the sanitized text.
         // Redact per message, not per blob: admission compares a candidate's quote against
@@ -2504,9 +2601,20 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
               const result = await replaceSecrets(
                 message.text,
                 scanSecrets(message.text),
-                autoCaptureHook,
+                turnCaptureHook,
                 JSON.stringify({ sessionId: payload.sessionId, messageId: message.id }),
               )
+              if (result.degraded > 0) {
+                const today = new Date().toDateString()
+                if (captureDegraded.day !== today) {
+                  captureDegraded.day = today
+                  captureDegraded.count = 0
+                }
+                // `degraded` is the number of hits that fell back, not the
+                // number of batches (v0.8.1 audit fix).
+                captureDegraded.count += result.degraded
+                captureDegraded.lastAt = Date.now()
+              }
               return { text: result.text, degraded: result.degraded }
             })()),
           })),
@@ -2587,7 +2695,11 @@ export function apply(ctx: Context, config: PluginConfig, deps: ApplyDeps = {}):
         })
         if (payload.projectKey !== undefined) {
           try {
-            refreshThreadDigest({ db, projectKey: payload.projectKey })
+            refreshThreadDigest({
+              db,
+              projectKey: payload.projectKey,
+              ...(payload.sessionId === undefined ? {} : { excludeSessionId: payload.sessionId }),
+            })
           } catch (error) {
             pluginLogger?.warn('thread digest refresh failed', {
               error: error instanceof Error ? error.message : String(error),

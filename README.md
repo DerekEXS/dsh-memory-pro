@@ -77,7 +77,7 @@ cold-pool mirror; installs that omit optional dependencies remain fully supporte
 
 - **Node.js >= 22.5** (the plugin uses `node:sqlite`; no required native dependency and no build step
   at install). The optional `@lancedb/lancedb` cold mirror is the only native package.
-- A **DSH** installation with plugin support (Cordis). The plugin injects `tools` and `systemPrompt`.
+- **DSH 0.4.0-rc.1** (declared via `engines.dsh: ^0.4.0-rc.1`) with plugin support (Cordis). The plugin injects `tools` and `systemPrompt`.
 - Supported platforms: Windows, macOS and Linux. The vault key protector is DPAPI on Windows; on
   macOS and Linux (or when DPAPI is unavailable) `vault.keyProtector: "auto"` resolves to the
   pure-Node passphrase protector. Only the `dpapi`, `passphrase` and test-only `memory` protectors
@@ -92,7 +92,7 @@ empty configuration. Install it into your DSH profile with the plugin manager â€
 the profile (every session gets the plugin after reload/restart):
 
 ```text
-plugin_manager install_bundle   target: https://github.com/DerekEXS/dsh-memory-pro/releases/download/v0.8.0/dsh-memory-pro-0.8.0.tgz
+plugin_manager install_bundle   target: https://github.com/DerekEXS/dsh-memory-pro/releases/download/v0.8.1/dsh-memory-pro-0.8.1.tgz
 ```
 
 The npm package `dsh-memory-pro` is not published yet; until it is, the GitHub release tarball above is
@@ -100,9 +100,9 @@ the one-line install source. For a local/offline build:
 
 ```bash
 npm ci
-npm pack                     # prepack validates and produces dsh-memory-pro-0.8.0.tgz
+npm pack                     # prepack validates and produces dsh-memory-pro-0.8.1.tgz
 
-plugin_manager install_bundle   target: file:/absolute/path/dsh-memory-pro-0.8.0.tgz
+plugin_manager install_bundle   target: file:/absolute/path/dsh-memory-pro-0.8.1.tgz
 ```
 
 If your DSH version does not support bundle installation, install the package with the profile's

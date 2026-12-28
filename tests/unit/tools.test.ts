@@ -1,4 +1,4 @@
-﻿import { after, test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -13,6 +13,8 @@ import { writeSettingsOverrides } from '../../src/remote.ts'
 import { isLanceDbInstalled } from '../../src/retrieval/lancedb-index.ts'
 import { openDb } from '../../src/store/db.ts'
 import { saveMemory } from '../../src/store/memories.ts'
+import { decodeVector } from '../../src/retrieval/vectors.ts'
+import { createMemoryTools } from '../../src/tools.ts'
 
 interface RegisteredTool {
   name: string
@@ -39,7 +41,7 @@ interface RegisteredCommand {
   handler(invocation: CommandInvocation): CommandResult | Promise<CommandResult>
 }
 
-/** A `ctx.timer` host service: `setTimeout` returns a disposer, as the host does. */
+/** A `ctx.std.timer` host service: `setTimeout` returns a disposer, as the host does. */
 interface FakeHostTimer {
   setTimeout(callback: () => void, delay: number): () => void
   readonly pending: number
@@ -176,7 +178,7 @@ function makeHarness(
     },
     get(name: string) {
       if (name === 'commands' && options.commands === true) return commandService
-      if (name === 'timer') return options.hostTimer
+      if (name === 'std:timer') return options.hostTimer
       return undefined
     },
     logger: {
@@ -400,6 +402,43 @@ test('memory_save redacts secrets before storing a manual memory', async () => {
     assert.doesNotMatch(JSON.stringify(found.memory), /MANUAL_SECRET_MARKER/)
   } finally {
     harness.dispose()
+  }
+})
+
+test('memory_save embeds the new memory so semantic search can find it', async () => {
+  const dataDir = makeDataDir()
+  const db = openDb(dataDir)
+  try {
+    const embedder = {
+      signature: 'fake|embed|2',
+      async embed(texts: string[]) {
+        return { vectors: texts.map(() => [1, 0]), model: 'fake-embed', dim: 2 }
+      },
+      async embedOne() {
+        return [1, 0]
+      },
+    }
+    const tools = createMemoryTools(db, { embedder: () => embedder })
+    const save = tools.find((tool) => tool.name === 'memory_save')! as unknown as RegisteredTool
+    const saved = (await save.execute(
+      {
+        scope: 'project',
+        kind: 'fact',
+        l0: 'Embedded memory',
+        l1: 'A saved memory must carry a vector so vector search can reach it.',
+        projectKey: 'E:/repo',
+      },
+      {},
+    )) as { id: string }
+
+    const row = db
+      .prepare('SELECT vector, embedding_signature FROM memories WHERE id = ?')
+      .get(saved.id) as { vector: Uint8Array | null; embedding_signature: string | null }
+    assert.ok(row.vector !== null, 'the saved row carries an embedding')
+    assert.equal(row.embedding_signature, 'fake|embed|2')
+    assert.equal(decodeVector(Buffer.from(row.vector!), 2).length, 2)
+  } finally {
+    db.close()
   }
 })
 
@@ -719,7 +758,7 @@ test('apply adapts the host timer service and stops it on dispose', () => {
   const harness = makeHarness({ hostTimer: host })
   apply(harness.ctx, Config({ dataDir: makeDataDir() }))
   try {
-    assert.equal(host.pending, 2, 'ctx.timer is used when no timer is injected')
+    assert.equal(host.pending, 2, 'ctx.std.timer is used when no timer is injected')
     assert.equal(host.armed, 2)
   } finally {
     harness.dispose()

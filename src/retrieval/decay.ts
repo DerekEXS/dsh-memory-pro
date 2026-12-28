@@ -1,5 +1,5 @@
 /**
- * Recency and importance decay for retrieval scores.
+ * Recency and importance decay for retrieval scores (design §9).
  *
  * Fusion (and rerank) scores say how well a memory matches the query, not how
  * much it still matters. Two memories with the same match score are not equally

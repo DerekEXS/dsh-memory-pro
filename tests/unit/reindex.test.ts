@@ -1,5 +1,5 @@
 /**
- * `memory_reindex` tests: restore the vector side of retrieval after an
+ * `memory_reindex` tests (R18e): restore the vector side of retrieval after an
  * import, where every row starts with `vector = NULL`.
  *
  * The embedder is a scripted in-memory double (no network, no credential); the

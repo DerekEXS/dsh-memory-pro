@@ -1,5 +1,5 @@
 /**
- * `usableDecision` guards one extraction decision against its target.
+ * `usableDecision` guards one extraction decision against its target (R14b/I7).
  *
  * A dedupe decision is made before the write transaction opens. The target may
  * have vanished, or it may be a `project_index` pointer that the project

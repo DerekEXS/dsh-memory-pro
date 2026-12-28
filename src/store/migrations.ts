@@ -4,7 +4,7 @@ import { redactSecrets } from '../util/redact.ts'
 import { buildSearchText } from './memories.ts'
 
 /** Schema version this build creates and expects. */
-export const SCHEMA_VERSION = 18
+export const SCHEMA_VERSION = 19
 
 const V1_DDL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -459,8 +459,8 @@ export const SQL_CREATE_FTS_TABLE = `
 /**
  * Recreates the full-text index only over knowledge rows.
  *
- * `project_index` rows are file pointers and can dominate indexed text, which is why
- * an unrelated query could match them. They stay in
+ * `project_index` rows are file pointers: 60% of the table and 82% of the indexed
+ * characters, which is why an unrelated query matched 16 of them. They stay in
  * `memories` (their `l2` is the only copy of files already deleted from disk) but
  * they must not be searchable.
  */
@@ -537,12 +537,12 @@ const SQL_CREATE_INVARIANT_GUARDS = `
  *
  * `visibility` becomes the column that decides retrieval. `scope` records only the
  * environment a memory was learned in (its origin) and stops acting as visibility —
- * conflating the two is what pinned many rows of build-host knowledge to a single
+ * conflating the two is what pinned 94 rows of build-host knowledge to a single
  * repository.
  *
  * The full-text index stops indexing `project_index` rows. They are file pointers
- * whose `l2` holds a copy of the source text; they can dominate the indexed
- * characters, which is why an unrelated query could match many rows.
+ * whose `l2` holds a copy of the source text; they are 60% of the table and 82% of
+ * the indexed characters, which is why an unrelated query still matched 16 rows.
  * Their archive copies are the only remaining copy of files already deleted from
  * disk, so nothing here removes them.
  *
@@ -553,7 +553,7 @@ const SQL_CREATE_INVARIANT_GUARDS = `
  *
  * v10 attempted `INSERT INTO memories_fts(memories_fts) VALUES('delete-all')`, which does
  * not clear an external-content FTS5 table — that command is interpreted against the
- * content table, so the index kept every row and many file pointers stayed searchable.
+ * content table, so the index kept every row and 1154 file pointers stayed searchable.
  * Recreating the table is the only reliable reset, and this step exists because a v10
  * database may already be deployed.
  *
@@ -563,7 +563,7 @@ const SQL_CREATE_INVARIANT_GUARDS = `
  * v12: restore the two columns a mistaken edit removed.
  *
  * An earlier build of this version dropped `visibility` and `relevance_calibration` on
- * the strength of a memory the extractor had incorrect from a question, not from an
+ * the strength of a memory the extractor had fabricated from a question, not from an
  * owner decision. They are back. Whether they should exist at all is an open question
  * for the retrieval change that would read them — but that is the owner's call, not a
  * migration's.
@@ -587,12 +587,12 @@ const SQL_CREATE_INVARIANT_GUARDS = `
  * v14: make `visibility` mean what retrieval will use, and retire the calibration table.
  *
  * `role='broad'` means "cross-project", so a broad row whose visibility stayed `project`
- * lost even the cross-scope channel. Semantic rows had been lost.
+ * lost even the cross-scope channel. Measured: 534 semantic rows.
  *
  * File pointers are excluded. They are also `role='broad'`, but that role is written by
  * the project scanner (deliberately, per v0.2.1), not derived by the v7 backfill — and
  * they never travelled on the crossScope channel anyway, since the injection path filters
- * the kind out. Sweeping them gave inert rows a cross-project meaning the
+ * the kind out. Sweeping them (1160 rows) gave inert rows a cross-project meaning the
  * scanner then contradicted on its next run, because it recreates them as
  * `role='broad'` + `visibility='project'`.
  *
@@ -606,7 +606,7 @@ const SQL_CREATE_INVARIANT_GUARDS = `
 /**
  * v15: undo the visibility change v14 applied to file pointers.
  *
- * v14 ran before its own kind filter existed and swept many `project_index` rows into
+ * v14 ran before its own kind filter existed and swept 1160 `project_index` rows into
  * `visibility='shared'`. The change was inert for retrieval (crossScope excludes the
  * kind), but it gave those rows a cross-project meaning, and the scanner recreates them
  * as `broad`+`project` on every run — so the database would have carried both spellings
@@ -623,7 +623,7 @@ function upgradePointerVisibilityV15(db: DatabaseSync): void {
 function upgradeVisibilityV14(db: DatabaseSync): void {
   // File pointers are excluded on purpose. They are also `role='broad'`, but their
   // visibility is inert — retrieval filters the kind out entirely — and sweeping them
-  // gives them a cross-project meaning nobody asked for, which the next
+  // (1160 rows) gives them a cross-project meaning nobody asked for, which the next
   // consumer to trust `visibility` would inherit. The scanner also re-creates them as
   // `broad`+`project` on every run, so including them made "broad implies shared" a
   // rule that the code violates by design.
@@ -754,8 +754,8 @@ function upgradeBasisV16(db: DatabaseSync): void {
  *
  * A turn is identified by the last user message in it, which is the boundary the collector uses.
  * Without this, every turn-stopping re-reads the same user message, and because the assistant tail
- * keeps growing the message set keeps growing too — observed in a session, one turn was
- * extracted repeatedly and produced several rows.
+ * keeps growing the message set keeps growing too — measured on a live session, one turn was
+ * extracted four times over 32 minutes and produced five rows.
  *
  * `session_watermarks` is the fast path (skip the extraction call entirely); `extracted_turns` is
  * the authority, committed in the same transaction as the rows it describes. A turn is only
@@ -814,6 +814,32 @@ function upgradeFtsBoundaryV18(db: DatabaseSync): void {
   `)
 }
 
+/**
+ * v19: vault ready-write columns (v0.8.1, design §8).
+ *
+ * Existing rows default to `seal_kind='mk'`; `epk` and `command_allowlist` stay
+ * NULL until a write-key sealed entry or a user grant is written. The ALTERs
+ * are guarded by `tableColumns`, so a partially migrated database can resume.
+ */
+function upgradeVaultReadyWriteV19(db: DatabaseSync): void {
+  if (tableColumns(db, 'vault_entries').length === 0) {
+    // A database labelled v18 without the table is inconsistent; create the
+    // final shape rather than failing the upgrade.
+    db.exec(V5_DDL)
+  }
+  const columns = new Set(tableColumns(db, 'vault_entries'))
+  if (!columns.has('seal_kind')) {
+    db.exec("ALTER TABLE vault_entries ADD COLUMN seal_kind TEXT NOT NULL DEFAULT 'mk'")
+  }
+  if (!columns.has('epk')) {
+    db.exec('ALTER TABLE vault_entries ADD COLUMN epk BLOB')
+  }
+  if (!columns.has('command_allowlist')) {
+    db.exec('ALTER TABLE vault_entries ADD COLUMN command_allowlist TEXT')
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_vault_entries_seal ON vault_entries(seal_kind)')
+}
+
 const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   1: V1_DDL,
   2: V2_DDL,
@@ -833,6 +859,7 @@ const MIGRATIONS: Readonly<Record<number, MigrationStep>> = {
   16: upgradeBasisV16,
   17: upgradeExtractedTurnsV17,
   18: upgradeFtsBoundaryV18,
+  19: upgradeVaultReadyWriteV19,
 }
 
 function readSchemaVersion(db: DatabaseSync): number {

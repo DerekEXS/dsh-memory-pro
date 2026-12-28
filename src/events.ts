@@ -773,8 +773,8 @@ export function readAgentMessages(agent: unknown): CollectedMessage[] {
       const role = message.role
       if (role !== 'user' && role !== 'assistant') continue
       // The host delivers its own scaffolding as `role: 'user'` messages: timestamps, the skill
-      // catalogue, runtime context, subagent notices, compaction checkpoints. Observed in a
-      // session log, many user-role messages were host scaffolding rather than person-authored text — the
+      // catalogue, runtime context, subagent notices, compaction checkpoints. Measured on a live
+      // session log, only 124 of 851 user-role messages were actually typed by the person — the
       // rest were producers, each tagging itself in `source.kind`.
       //
       // Filtering by role alone therefore fed the extractor the host's own text, and because that

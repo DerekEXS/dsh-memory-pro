@@ -1,15 +1,132 @@
-﻿# Changelog
+# Changelog
 
 All notable changes to `dsh-memory-pro` are documented in this file.
 
 The project follows [Semantic Versioning](https://semver.org/) and
 [Conventional Commits](https://www.conventionalcommits.org/).
 
-## 0.8.0 — 2026-11-29
+## 0.8.1 — 2026-12-28
+
+### Compatibility
+
+- **DSH 0.4.0-rc.1.** Updated `engines.dsh` to `^0.4.0-rc.1`, DSH peer and dev
+  dependencies to `0.4.0-rc.1`, Cordis to `4.3.0`, and schemastery to `3.21.0`.
+  Migrated the optional timer lookup to the `std:timer` service and the Client
+  Remote service keys to `remote:memory` / `remote:credentials`.
 
 ### Added
 
-- **Actor access control.** Model tools and injection derive scope, project and capability policy
+- **Vault ready-write (locked capture).** A key file now carries an X25519 write
+  public key whose private half is derived from the master key. While the vault is
+  locked, `vault_add` and automatic capture can seal new entries under that public
+  key (`seal_kind='write-key-v1'`); they cannot be decrypted, revealed, used,
+  exported or deleted until an unlock. The key file upgrades in place at the first
+  unlock of a pre-0.8.1 file. An HMAC binds the public key to the master key, so a
+  replaced key is rejected as `corrupt-keyfile` instead of silently redirecting
+  future writes.
+- **`vault_exec`: local command execution with a secret.** The user grants, per
+  entry, an exact program path and optional argument prefix; the model then runs
+  that program with the secret injected through an environment variable, stdin or a
+  short-lived 0600 file. No shell is used, `{{secret}}` is never substituted in
+  argv, interpreters (shells, Node, Python, …) are refused even when granted,
+  output is redacted and bounded, and every call is audited without the value.
+  Disabled by default (`vault.exec.enabled`).
+- **Pending authorization.** `vault_add` accepts a `proposedUse` object (hosts and
+  programs) that is stored in `meta` only; `vault_list` reports `pending` for
+  auto-captured entries with no grant. The Vault page shows the proposal, offers a
+  one-click adopt, and edits host and program grants; no model tool can write a
+  grant. `write-key-v1` rows show whether they are readable yet.
+- **Visible capture degradation.** When a detected credential cannot be vaulted
+  (locked without a write key, write failure), the next memory block carries one
+  untrusted notice line instead of the warning staying only in the plugin log; the
+  Vault status exposes the same counter.
+- **`injection.excludeCurrentSession`** (default true): a memory written by the
+  current session is not injected into that session. `origin=current-session`
+  remains as the label when the exclusion is turned off.
+- **`injection.threadDetail`** (default `l1`): thread digests render their overview
+  bullets, not only the title line.
+- **`vault.capturePatterns`** (default `strict`): only explicit credential shapes
+  (`sk-…`, GitHub/AWS/Slack/Google tokens, JWTs, PEM keys, Bearer, URL userinfo)
+  enter the vault; the entropy heuristic keeps redacting.
+
+### Changed
+
+- `vault_list` works while the vault is locked (metadata only) and reports
+  `sealKind`, `commandAllowlist` and `pending`.
+- Thread digests no longer include `event` rows or rows written by the current
+  session, and prefer decision/lesson/preference/fact rows over a raw recency list.
+- Schema v19 adds `seal_kind`, `epk` and `command_allowlist` to `vault_entries`.
+
+### Fixed (2026-12-12 audit)
+
+- **Locked writes survive a restart.** The write key block now carries a
+  KeyProtector-wrapped 32-byte guard and `guard_mac = HMAC(guard, public || mac)`.
+  Locked instances unwrap the guard through the OS protector and verify the MAC
+  before trusting the public key; without that anchor a replaced key file could
+  redirect future locked captures to an attacker's key. A passphrase-protected
+  key file cannot unwrap the guard while locked and keeps reporting
+  `vault-write-unavailable` until an unlock.
+- `vault_rotate` opens `write-key-v1` entries through the seal-kind dispatch and
+  re-seals them under the master key (`seal_kind='mk'`, `epk=NULL`).
+- `vault_exec` refuses versioned interpreters and launch wrappers
+  (`python3.11`, `nodejs`, `pwsh7`, `wsl.exe`, `env`, `timeout`, `xargs`, `sudo`,
+  …), and serializes executions so one child holds a secret at a time.
+- The capture-degradation counter adds the number of degraded hits (not the
+  number of batches), resets daily, and clears on unlock so a re-lock cannot
+  resurrect a stale warning.
+- `vault_add` reports `vault-write-unavailable` when the key file has no usable
+  write key, instead of the misleading `vault-locked`.
+- A multi-sentence evidence span made only of questions is refused for
+  `preference`/`decision` (multi-sentence boundary).
+- Locked captures are capped per extraction turn
+  (`vault.lockedCapturesPerTurn`, default 16); extra hits keep the redaction
+  marker.
+
+### Fixed (2026-12-13 re-audit)
+
+- **A transient key-protector failure no longer disables locked writes for the
+  process.** The memoized write-key load is cleared after a failed unwrap, so
+  the next `vault_add` or automatic capture retries; a DPAPI timeout or a key
+  file repaired by another process is recoverable. The permanently unavailable
+  cases (passphrase-protected file, no guarded write block) stay
+  `vault-write-unavailable`.
+- **The locked capture seals before `BEGIN IMMEDIATE`.** Automatic capture
+  warms the write key and seals the entry outside the SQLite write transaction;
+  the first DPAPI helper call (up to several seconds) no longer holds the
+  cross-process write lock through every other process's `busy_timeout`.
+- **The Vault badge is honest on the first render.** `writeKeyAvailable()`
+  falls back to a synchronous probe of the guarded key file while the
+  asynchronous protector unwrap is still in flight; a failed unwrap is still
+  reported as unavailable.
+- **`vault_exec` also refuses `pythonw.exe`/`pyw` and `busybox`**, on top of the
+  versioned interpreters and launch wrappers already blocked.
+- **The proposal summary shows the argument prefix** that "adopt" will grant,
+  not only the program name.
+- Documented limitation (unchanged): a passphrase-protected vault cannot unwrap
+  its guard while locked, so locked writes there work only in a process that
+  was unlocked. DPAPI-protected vaults keep locked writes across restarts.
+
+### Fixed
+
+- Dream's summary job no longer plans `decision`/`event` rows: `applyMerge` refuses to
+  rewrite them, so one such row threw inside the batch transaction and rolled back every
+  summary, then retried the same rows on the next run.
+- `memory_save` embeds the new memory before writing it, so a manually saved row is
+  reachable by vector search. A missing or failing provider still stores the row
+  unembedded rather than failing the save; `memory_reindex` remains the backfill path.
+- A project pointer refresh writes `search_text = ''` instead of rebuilding it, keeping
+  `project_index` rows out of the full-text source as schema v18 requires.
+- The Remote guard wrapper keeps each method's identifier parameter list instead of
+  collapsing it into `(...args)`. The Host Gateway reads the wire argument names out of
+  the function source in SRC mode and rejects rest parameters, so every `memory/*`
+  endpoint failed with `gateway/signature-invalid` and the Web memory pages showed only
+  errors on DSH 44.7.0.
+
+## 0.8.0 — 2026-11-28
+
+### Added
+
+- **Actor access control.** Model tools and injection now derive scope, project and capability policy
   from the live agent. Desktop roots are trusted; ACP workers, subagents and `write.projectOnly`
   actors are restricted, with import/export disabled by default. `memory_import` is UI/internal-only
   and refuses every model actor, including trusted roots; `memory_export` remains root/UI-only.
@@ -28,58 +145,177 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 ### Changed
 
-- Busy extraction sessions merge later turns in arrival order instead of overwriting a single parked
-  payload; `forceKeep` authorization is scoped to the message that requested it.
+- Busy extraction sessions now merge later turns in arrival order instead of overwriting a single
+  parked payload. `forceKeep` authorization is scoped to the message that requested it.
 - Injection deduplication uses host message identity; a new message with the same text is a new turn.
 - Decision injection remains forcibly disabled in v0.8.0, even when a persisted override asks for it.
-- `captureAssistant` and unused Vault/config switches are removed; explicit remember requests remain
+- `captureAssistant` and unused Vault/config switches are removed; explicit “remember this” remains
   the supported path for assistant evidence.
-- Restricted actors default to project-only reads/writes with delete/update/import/export off; an
-  explicit `access` block fails closed for omitted capability flags.
-- Machine rows (`project_index` / `thread_digest`) keep `pin_mode` NULL across import, so repeated
-  merges are no-ops; ordinary legacy pinned rows still land as `decaying`.
-- A redacted backup restore reports a value-free rewrite count, keeps stored original evidence when
-  only redaction differed, and recomputes `search_text` from the retained evidence.
 - Builds clean `dist/` before compilation, and `prepack` runs typecheck, tests, build and client check.
 
 ### Fixed
 
-- Cross-process turn claims happen before memory writes inside the same transaction, preventing
-  duplicate batches; merged empty extractions claim every covered turn.
-- Unload drains extraction, Dream and project refresh work for at most five seconds, then defers
-  SQLite close instead of closing it under a writer.
+- Cross-process turn claims now happen before memory writes inside the same `BEGIN IMMEDIATE`
+  transaction, preventing duplicate batches.
+- Empty extraction claims every turn covered by a merged batch and records its watermark/audit
+  atomically; unload drains extraction, Dream and project refresh work for at most 5 seconds,
+  warning and deferring SQLite close if work remains.
 - Schema v18 removes `project_index` from FTS while preserving pointer rows and their `l2` bodies;
   semantic evidence remains searchable.
 - MERGE re-embeds the final summary or clears the stale vector; visibility-only backup updates are
   no longer skipped.
 - Model writes cannot create machine-managed kinds/roles, mutate pinned or machine rows, set
-  `visibility: "global"`, or cross into decision/event history with new evidence.
-- UI writes redact secrets and preserve evidence identity across kind-family changes; the UI cannot
-  create or promote a decision or set a machine-managed kind.
-- Vault auto-capture serializes duplicate checks and writes; `vault_use` rejects private, loopback
-  and link-local destinations by default; imports reject oversized or expensive envelopes early.
-- Project scans use `open -> fstat -> bounded read`; project refresh deduplicates per root; Dream
+  `visibility: "global"`, or cross into decision/event history with new evidence. Update
+  authorization checks both before and after states against `writeScopes` and row-level policy.
+- UI writes redact secrets and preserve evidence identity across kind-family changes. The UI cannot
+  create/promote `fact` or `event` to `decision`, or set/change machine-managed kinds.
+- Vault auto-capture serializes duplicate checks and writes; `vault_use` rejects private/loopback/
+  link-local destinations by default; imports reject oversized or expensive envelopes before work.
+- Project scans use `open → fstat → bounded read`; project refresh deduplicates per root; Dream
   accounts for actual output and embedding budgets.
 - Anonymous root/subagent injection caches are isolated by ACL identity; decision rendering never
   includes the original quote.
 - UI evidence is immutable, MERGE preserves evidence history and summary revisions, FTS kind
-  transitions remove stale postings, and an explicit null `basis` clears imported authority.
+  transitions remove stale postings, and explicit null `basis` clears imported authority.
 - Merged extraction payloads claim every covered turn, mutation authorization runs inside the write
   transaction, and encrypted imports reject excessive scrypt cost before decryption.
-- Redacted backup restores preserve original `l2`, grounding and evidence history; genuine evidence
-  conflicts roll back and report a value-free conflict count.
-- Project index and thread digest imports no longer rewrite `pin_mode` on every merge.
 
 ### Security
 
-- `memory_export` keeps its existing plaintext-by-default behavior and does not gain an approval
-  prompt; whole-store export is root/UI-only.
-- `memory_import` is UI/internal-only: every model actor, including a trusted root, is refused with
-  `access-denied`, closing machine-row and authority forgery through backups.
-- Vault destinations are limited to globally routable unicast by default; NAT64, CGNAT/tailnet,
-  multicast and reserved ranges are rejected with explicit CIDR exceptions available.
-- Redaction is irreversible for detected spans; `project_index` rows are rebuilt by the next project
-  rescan, and redacting `l0`/`l1` can clear a stored vector, so run `memory_reindex` afterwards.
+- `memory_export` deliberately keeps its existing plaintext-by-default behavior and does not gain a
+  new approval prompt. Whole-store export is root/UI-only, so restricted model actors are refused.
+
+## 0.8.0 audit fixes — 2026-11-29
+
+### Blocking ACL and import findings
+
+- **B1:** whole-store export is root/UI-only; restricted model actors are refused rather than given
+  a row-filtered backup, so inaccessible scopes and original evidence cannot leak into the document.
+- **B2:** whole-store import is UI/internal-only; every model actor, including a trusted desktop
+  root, is refused instead of being able to forge machine rows/authority, clear the store with
+  `replace`, or overwrite original evidence. Whole-store export remains root/UI-only.
+- **B3:** a desktop root with no `access` block keeps full access; subagents and
+  `write.projectOnly: true` actors default to project-only reads/writes with
+  delete/update/import/export off. Any explicit `access` block defaults omitted `allow*` flags to
+  `false`, and duplicate or unknown scope entries cannot widen an actor into full access.
+
+### Major findings
+
+- **M1:** a legitimate empty extraction claims every turn covered by a merged batch, advances the
+  watermark to the last user message and writes its audit observation in one transaction.
+- **M2:** unload stops new work and gives extraction, Dream and project refresh work a shared
+  5-second drain budget. A timeout emits a value-free warning and defers database close until active
+  work settles instead of waiting forever or closing SQLite underneath a writer.
+- **M3:** the Owner UI shares the mutation policy and cannot create or promote a row to `decision`,
+  including from `fact`/`event`, or set/change a machine-managed kind. Cross-family changes clear
+  authority, and legacy rows do not gain a fictitious evidence-backed summary revision.
+- **M4:** model updates require both before and after states to be in `writeScopes` and pass the
+  applicable row-level read/write checks. Pin/unpin/restore re-read and authorize the current row
+  under `BEGIN IMMEDIATE`, including `writeScopes` and machine-row protection. No model actor can set
+  or promote `visibility: "global"`.
+- **M5:** duplicate scope entries are rejected or deduplicated fail-closed instead of bypassing ACL.
+- **M6:** Vault network policy allows only globally routable unicast destinations by default,
+  rejecting NAT64, CGNAT/tailnet, multicast, benchmarking and reserved ranges as well as
+  loopback/private/link-local addresses. Private-network/CIDR exceptions require explicit user
+  configuration.
+- **M7:** search evidence data is limited to `evidenceId`, `decisionId`, `evidenceMatch` and a
+  bounded `evidenceSnippet`, never full provenance/grounding/speaker evidence/evidence history.
+  Default `memory_get` omits `l2` and strips `grounding`, `speakerEvidence` and `evidenceHistory`;
+  `includeEvidence: true` is the explicit full-evidence path.
+
+### Minor findings and documentation
+
+- **m1:** `memory_stats` is authorized and reports only actor-visible rows; whole-store
+  `memory_reindex` is root/UI-only and refuses restricted actors.
+- **m2:** manual-save redaction covers tags and provenance as well as `l0`/`l1`/`l2`.
+- **m3:** missing legacy `basis` is normalized so repeated imports of the same old document are
+  idempotent.
+- **m4:** the health view consumes `extract-empty` audit observations and reports recent empty
+  extractions as a warning signal.
+- **m5:** UI summary revisions require real evidence; editing a legacy row cannot invent an
+  evidence-backed audit revision.
+- **m6:** DNS preflight has an independent timeout race inside the Vault request's shared
+  10-second budget and fails before opening the secret when that budget expires.
+- **m7:** the recall Skill no longer recommends manual `decision` writes; decisions are
+  extraction-only, and manual repair uses `lesson`, `event` or `fact`.
+- **m8:** documentation now states that automatic injection renders only `l0`; `l1` is for
+  `memory_get` and detail views. Relevant `broad` rows may be exposed automatically only through
+  the ACL-filtered, capped, relevance-gated cross-scope channel.
+- **m9:** UI `importBackup` recursively redacts user-controlled strings before storage while
+  preserving JSON shape and only format-validated DEC/EVD ids, summary hashes and speaker labels.
+  Session/message/turn ids and evidence prose are redacted like other untrusted strings. Existing
+  `evidenceId`, `decisionId`, `grounding`, `evidenceHistory` and `l2` remain import-immutable.
+- **m10:** unused evidence helpers are not counted as a production defense; immutable evidence is
+  enforced by the actual mutation and import paths.
+
+No remote-CI result is claimed by this entry.
+
+## 0.8.0 recheck fixes — 2026-11-29
+
+### Final R1–R8 boundary decisions
+
+- **R1:** `memory_import` is UI/internal-only and rejects every model actor, including a trusted
+  desktop root, with `access-denied`; `memory_export` deliberately remains root/UI-only.
+- **R2:** lifecycle refusals from pin/unpin/restore roll back the write transaction first, then
+  persist value-safe denial audit rows so `ROLLBACK` cannot erase the observation.
+- **R3:** `SEARCH_OUTPUT` no longer declares `provenance`; the closed item schema now matches the
+  runtime projection of evidence identifiers, match kind and bounded snippet.
+- **R4:** delayed database-close rejection is caught and logged without the failure value. Once
+  stopping begins, Remote methods and every memory/vault tool reject new work (`memory/stopped`
+  for Remote). Already-admitted tool and Remote calls share one activity counter and remain in
+  the drain; after a timeout, database close still waits for them. End-to-end tests hold extraction
+  and `vaultUnlock` open, verify the five-second unload return, and verify the delayed close.
+- **R5:** subagents default to project-only reads/writes rather than inheriting the session's
+  global/user scope. `injection.subagentIncludeUser` may restore ACL-permitted non-project scopes
+  (including `user`); capability defaults and row-level checks remain. This is an intentional
+  tightening from 0.7.x.
+- **R6:** redacted merge treats an incoming `l2` equal to `redactSecrets(existing.l2)` as a
+  redaction-only difference: it keeps the existing original evidence, recomputes `search_text`,
+  and still updates other fields; repeating that import is a no-op. Genuine `l2` conflicts roll
+  back the whole import and report the conflict count plus at most three ids, never evidence text
+  or secrets.
+- **R7:** disabled import/export capabilities use the same stable `access-denied` failure as the
+  actor-boundary refusal, while path and document failures keep their specific codes.
+- **R8:** restricted `memory_stats` still reads the full `memories` table and filters rows in
+  JavaScript. Actor-visible counts are correct, but this is recorded as known performance headroom,
+  not as an implemented SQL-aggregation optimization.
+
+Local validation for this entry: documentation-claim tests and typecheck. No remote-CI result is
+claimed.
+
+## 0.8.0 final polish — 2026-11-29
+
+### Final R9–R11 and pinMode decisions
+
+- **R9:** the `memory_import` tool description now states the real model-visible contract:
+  UI/internal-only whole-store restore, and every model actor, including a trusted root or subagent,
+  is refused with `access-denied`. The description no longer invites a model call that always fails;
+  the path, merge/replace, envelope and partial-vault contracts stay documented for UI/internal
+  callers.
+- **R10:** redacted merge extends the redaction-only equivalence leaf-wise to `grounding` and
+  `evidenceHistory`: an incoming value equal to the leaf-wise redaction of the stored one keeps the
+  stored original (format-validated ids, summary hashes and speaker labels keep their structural
+  exemption) and still recomputes `search_text`; genuine tampering is still rejected, and repeating
+  a redaction-only import stays a no-op.
+- **R11:** a redacted restore reports the value-free warning `redaction rewrote metadata on N rows`,
+  counting only rows whose persisted content redaction actually changed; a repeated no-op import
+  reports no warning. Redaction is irreversible for `sessionId`/message/turn ids and other detected
+  spans; `project_index` rows are derived pointers rebuilt by the next project rescan, and redacting
+  `l0`/`l1` can change `search_text` and clear the stored vector, so `memory_reindex` is the
+  documented recovery path for vector search.
+- **pinMode:** machine rows (`project_index`/`thread_digest`) carry `pinned` as a dream exemption,
+  not a user pin: import always lands them with `pin_mode` NULL regardless of the document, matching
+  the v9 migration exemption, so a repeated merge is a no-op instead of a pin-mode rewrite. An
+  ordinary legacy `pinned` row without a mode still lands as `decaying`, and genuine pin changes
+  still apply.
+
+Verified on a copy of the real production store: a fresh unredacted merge skipped every row; the
+first redacted merge reported `updated: 3470` with the warning `redaction rewrote metadata on 3470
+rows`; a repeated redacted merge skipped every row and reported no warning.
+
+Local validation for this entry: documentation-claim tests and typecheck. No remote-CI result is
+claimed.
+
 ## 0.7.2 — 2026-11-27
 
 ### Fixed
@@ -123,7 +359,8 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 - **A turn is extracted once.** Turn-stopping fires repeatedly within a single turn, and each time the
   assistant tail has grown, so the same user message was read again under a longer message set.
-  Repeated extraction under a growing message set could turn one user sentence into several rows. The store now records the turn (schema v17) and skips it.
+  Measured on a live session: one sentence, extracted four times over thirty-two minutes, became five
+  rows. The store now records the turn (schema v17) and skips it.
 - The watermark advances only after a turn's rows commit, so a failed extraction is retried rather
   than lost. A turn whose extraction returned nothing at all is not recorded either: an empty
   response from the model is a failure, not a finished turn with nothing to remember.
@@ -174,39 +411,41 @@ The project follows [Semantic Versioning](https://semver.org/) and
   from its project's active rows, and the early-exit branch only prevented *creating* one below two
   rows — an existing digest fell through and was rebuilt from a near-empty source. That left an
   empty row in the injection path: a block every turn pays for and nobody can act on. It is now
-  archived, so the state stays honest and a restore can bring it back.
+  archived, so the state stays honest and `memory_restore` can bring it back.
 ## 0.5.3 — 2026-11-26
 
 ### Fixed
 
 - **The extractor was reading the host's own scaffolding as if the user had typed it.** The collector
-  filtered incoming messages by `role` alone, excluding only this plugin's injected blocks. Every
-  producer on this host tags itself in `source.kind` while still arriving as `role: 'user'`:
-  timestamps, the skill catalogue, runtime context, subagent notices, compaction checkpoints, model
-  selection. Filtering by role therefore handed the extractor the host's text, and because that text
-  arrived as the user's own turn, it passed the verbatim-quote check added in 0.5.1 — the input
-  narrowing worked, it simply trusted a field that does not distinguish the two.
+  filtered incoming messages by `role` alone, excluding only this plugin's injected blocks. On this
+  host every producer tags itself in `source.kind`, and they all arrive as `role: 'user'`: timestamps,
+  the skill catalogue, runtime context, subagent notices, compaction checkpoints, model selection.
+  Measured on a live session log, **851 user-role messages of which only 124 were written by the
+  person**.
 
-  The store showed the result: memories recording the current time, and a `decision` whose text was
-  a skill description rewritten as "the user requires".
+  The consequence was visible in the store: 14 `fact`/`preference`/`event` rows recording the current
+  time, plus four `preference` rows and one active `decision` whose text was a skill description
+  rewritten as "the user requires". Because the scaffolding arrived as the user's own turn, it passed
+  the quote check that v0.5.1 added — the input narrowing was working, it was just trusting a field
+  that does not distinguish the two.
 
   The collector now accepts a user turn only when its producer tag is `user`, and an assistant turn
   only when it is `model`. A message carrying no tag is still accepted, so test doubles and older
-  hosts keep working, and a malformed `source` degrades to "no tag" for that message instead of
-  emptying the whole turn.
+  hosts keep working.
 
-- **A second line behind that filter.** A quote beginning with a known host template is refused at
-  admission even if it reaches it. Only unambiguous machine-generated phrasing is listed — rejecting
-  a real memory is worse than keeping noise — and the match is anchored at the start of the quote,
-  because a person can legitimately write a sentence that mentions one of those phrases.
+- **A second line behind that filter.** A quote opening with a known host template
+  (`Time sampled while preparing turn…`, `Browser time zone for this request…`,
+  `Elapsed since the preceding…`) is refused at admission even if it reaches it. Only unambiguous
+  machine-generated phrasing is listed: rejecting a real memory is worse than keeping noise.
 ## 0.5.2 — 2026-11-25
 
 ### Changed
 
 - **A decision or an event is append-only.** MERGE rewrites the target's text in place, which for a
-  kind that records what happened silently rewrites history: a merged row's text no longer matches
-  the record while keeping the old row's authority. Two rows saying similar things is recoverable;
-  one row whose text no longer matches the record is not. SUPERSEDE stays allowed: it appends the replacement and marks the old row, so a
+  kind that records what happened silently rewrites history — and that is exactly how the incident
+  propagated: a fabricated `decision` was merged into and its rewritten text kept the old row's
+  authority. Two rows saying similar things is recoverable; one row whose text no longer matches the
+  record is not. SUPERSEDE stays allowed: it appends the replacement and marks the old row, so a
   reversal is recorded rather than overwritten.
 - The supersede path now creates the replacement before retiring the old row. The batch is one
   transaction, so the old order was not a data-loss bug — the window it opened could only matter if
@@ -225,9 +464,9 @@ The project follows [Semantic Versioning](https://semver.org/) and
   the hypothetical is constructed", and an unclear case counts as constructed. A `fact`, `preference`
   or `decision` marked constructed is discarded; `event` and `pattern` are exempt, because recording
   "the user explored a hypothetical" is itself true.
-- This closes the last known variant of that failure mode. Narrowing the extractor to user turns
-  removed the assistant's guesses, but a user's own "假如我是…" carried valid grounding and landed
-  as a fact, where the next turn would read it as one.
+- This closes the last variant of the incident that the previous release left open. Narrowing the
+  extractor to user turns removed the assistant's guesses, but a user's own "假如我是…" carried valid
+  grounding and landed as a fact, where the next turn would read it as one.
 ## 0.5.1 — 2026-11-25
 
 ### Changed
@@ -242,8 +481,8 @@ The project follows [Semantic Versioning](https://semver.org/) and
   could be defeated — a label quoted inside a turn, a label cut off by the length budget, an
   unlabelled turn assumed to be the user — cannot occur without text to parse.
 - `decision` gains a bounded veto: a candidate whose quote sits in a question or a clause-initial
-  refusal is dropped. It covers the two shapes that have produced wrong rows; it is a filter, not a
-  consent detector.
+  refusal is dropped. It covers the two shapes that produced actual incidents; it is a filter, not a
+  consent detector, and §6 of the design says so.
 - "Remember this" opens the assistant turn **for that turn only**. It does not bypass the quote check,
   it does not survive a merge into a later turn, and "不要记住" does not open anything.
 - `forceKeep` no longer overrides grounding: an instruction to remember is not permission to remember
@@ -259,9 +498,10 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 ### Added
 
-- `prep/legacy-triage.mjs`, a one-off migration that archives the decisions one known
-  extraction-error session produced and nothing else. It pins that session id instead of guessing at
-  speakers, and leaves rows that arrived through an import, the UI or a tool untouched.
+- `prep/legacy-triage.mjs`, which archives the incident session's decisions and nothing else. The
+  first version of this classified legacy rows by "has no grounding"; measurement showed that is
+  exactly backwards — none of the 21 ungrounded decisions belong to the incident session, and they are
+  file imports of real owner rulings. The script pins the known session id instead of guessing.
 
 ### Removed
 
@@ -281,7 +521,7 @@ The project follows [Semantic Versioning](https://semver.org/) and
   user has actually decided) and `core` cannot be set (that is what pinning is). Content is out of scope:
   it is re-derived from extraction, so editing it would make "when did this change" unanswerable.
 - `memory_search` accepts `status: active | archived | all`. The tool previously claimed `pool:"cold"`
-  searched the archive; archived rows keep their pool, so the claim never
+  searched the archive; archived rows are 619 `pool='active'` and 44 `pool='cold'`, so the claim never
   held. Pool and status are now two separate questions.
 
 ### Fixed
@@ -291,15 +531,16 @@ The project follows [Semantic Versioning](https://semver.org/) and
   create one is the extraction flush, behind the guard below. Extraction is told that a decision may only be
   grounded in a user turn, and the guard demotes any decision whose `grounding`
   comes from an assistant turn or is empty, prefixing `l0` with `[unconfirmed]` (`l0` is what the block
-  renders, so the marker is visible where it matters). Prompt wording alone is not enough: the model
-  will write a decision from a technical choice or a question, and such a row is later read as the
-  user's approval.
+  renders, so the marker is visible where it matters). Prompt wording alone had
+  already failed once: one session produced 60 `decision` rows, most of them the assistant's own
+  technical choices, and one of them — "decided to delete the half-built visibility column", extracted
+  from a question — was later read as the owner's approval and acted on.
 - `visibility` is decided at write time instead of defaulting to `project`, which had silently excluded
   user-scope knowledge from the shared channel it belongs in.
 - The relevance gate is now absolute. The retrieval score is min-max normalised, so its top candidate is
   always exactly 1.0 and no threshold on it can express "nothing here is relevant". A coverage anchor
   (query terms present in the candidate, model independent) OR a conservative raw-cosine floor now
-  decides, which also keeps a Chinese question able to reach the ~many stored rows whose text is pure
+  decides, which also keeps a Chinese question able to reach the ~19% of the store whose text is pure
   Latin.
 
 ### Changed
@@ -308,8 +549,8 @@ The project follows [Semantic Versioning](https://semver.org/) and
   `shared`/`global` rows travel, `project` rows reach only their own repository. v0.3.5 made every
   repository's project rows reachable everywhere, which solved visibility by removing isolation.
   `scope` keeps its other job (subagent isolation) and is no longer a visibility predicate.
-- `role='broad'` rows with `visibility='project'` become `shared`: the role's meaning is
-  "meant to travel", and those rows are backfill products rather than anyone's decision.
+- `role='broad'` rows with `visibility='project'` (534 of them) become `shared`: the role's meaning is
+  "meant to travel", and those rows are v7 backfill products rather than anyone's decision.
 - The injected block is declared `form: 'recall'` rather than `'instructions'` — DSH's own category for
   material lifted out of another session's log.
 
@@ -323,8 +564,9 @@ The project follows [Semantic Versioning](https://semver.org/) and
 ### Fixed
 
 - **Two exclusive dead states are gone.** `pool` and `tier` describe one fact — where a memory
-  lives — and every writer changed only one of them, so rows could sit in `(cold, 2)` or
-  `(active, 3)`. Every search predicate requires the pair in agreement, so those memories matched
+  lives — and every writer changed only one of them. Measured on production: 3 rows in
+  `(cold, 2)` from revive writing only the tier, 22 rows in `(active, 3)` from the cold pass writing
+  only the pool. Every search predicate requires the pair in agreement, so those 25 memories matched
   nothing through any tool. All writers now move the pair together (`lifecycleStateSet`), the
   migration normalises the historical rows, and database triggers refuse the states outright.
 - `memory_restore` no longer keeps a cold tier on an active row, which was the same defect on a third
@@ -332,11 +574,11 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 ### Changed
 
-- **File pointers leave the full-text index.** `project_index` rows take up most of the table and of
-  the indexed characters, so an unrelated query ("how is the weather") could match file pointers
-  instead of memories. They are still stored — their `l2` holds a copy of the source text and is,
-  for files deleted from disk, the only remaining copy — but they are no longer searchable through
-  `memory_search`. Reading a file is `read`/`grep`/`glob` work.
+- **File pointers leave the full-text index.** `project_index` rows are 60% of the table and 82% of
+  the indexed characters, so an unrelated query ("how is the weather") matched 16 rows, 14 of them
+  file pointers. They are still stored — their `l2` holds a copy of the source text and is, for files
+  deleted from disk, the only remaining copy — but they are no longer searchable through `memory_search`.
+  Reading a file is `read`/`grep`/`glob` work.
 
 ### Fixed (same release)
 
@@ -355,14 +597,21 @@ The project follows [Semantic Versioning](https://semver.org/) and
   not a finished feature. Whether to finish or remove them belongs with the retrieval change that
   would use them.
 
+### Errata
+
+- The design document's claim that the 22 `(active, 3)` rows matched no search path was wrong: the
+  L3 predicate accepts `pool IN ('cold','active')`, so only the three `(cold, 2)` rows were truly
+  unreachable. Its rebuild SQL never matched the real schema, and the `delete-all` "defect" that
+  v11 was written against does not reproduce. All recorded in the document's 勘误 section.
+
 ### Notes
 
 - The migration runs with the invariant guards dropped and rebuilds them afterwards: a migration
   legitimately passes through states the guards forbid, and re-running an older step on a current
   database would otherwise deadlock against guards it installed itself.
-- An earlier build cleared the index with
+- Between v10 and v11 a mid-release build cleared the index with
   `INSERT INTO memories_fts(memories_fts) VALUES('delete-all')`, which does not clear an
-  external-content FTS5 table. The table is now recreated instead, which is the only reliable reset.
+  external-content FTS5 table. v11 recreates the table instead, which is the only reliable reset.
 ## 0.3.6 — 2026-11-23
 
 ### Changed
@@ -384,8 +633,8 @@ The project follows [Semantic Versioning](https://semver.org/) and
   consistent, so nothing failed — but any reader that trusted the naming would have resolved a superseded
   memory to the stale row and injected it. Supersede links are now named `superseded_by` and every relation
   points `from = replaced, to = replacement`, so a reader asks one question in one direction
-  (`WHERE from_id = ?` → has this been replaced, and by what). Existing rows are migrated and
-  verified to point archived → active.
+  (`WHERE from_id = ?` → has this been replaced, and by what). The nine existing production rows were
+  migrated and verified to point archived → active.
 
 ### Notes
 
@@ -397,9 +646,9 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 - **Cross-scope recall no longer filters by scope ownership.** Scope records the working directory that
   was active when a memory was written, not who the knowledge belongs to, so operating knowledge
-  accumulates under whichever repository happened to be open, so operating knowledge written in one
-  repository stays unreachable from any other project. v0.3.4's channel filtered on
-  `scope IN ('global','user')` and so
+  accumulates under whichever repository happened to be open. Measured: 94 of the build-host and
+  deployment memories were `scope='project'`, every one keyed to a single repository, and therefore
+  unreachable from any other project. v0.3.4's channel filtered on `scope IN ('global','user')` and so
   missed exactly those rows — the `broad` role was a real gap, but the scope was the binding
   constraint. The channel now reads every active semantic memory the caller may read and lets the
   stricter relevance threshold (0.55) decide. The project channel still runs first at the looser
@@ -419,9 +668,9 @@ The project follows [Semantic Versioning](https://semver.org/) and
 - **Cross-scope recall.** A second, stricter retrieval channel over `global`/`user` operating
   knowledge plus the current project. Before this release a session opened in a project with no
   memories of its own received nothing at all: the project channel filters by `project_key`, so a
-  working session could start with zero injected rows while high-importance cross-project memories
-  sat in the store unreachable — every one of them `role='broad'`, which has no automatic channel.
-  Thresholds: 0.55 (stricter than the project channel's 0.35), 2 rows, 400
+  measured session in another workspace had zero injected rows while 151 high-importance
+  cross-project memories sat in the store unreachable — every one of them `role='broad'`, which has
+  no automatic channel. Thresholds: 0.55 (stricter than the project channel's 0.35), 2 rows, 400
   tokens, rendered under `[L2 shared]`.
 - **Adaptive gating.** Greetings, slash commands, bare acknowledgements and emoji-only turns skip
   automatic injection; a memory keyword anywhere in the message overrides the skip, so "继续上次那个"
@@ -442,9 +691,9 @@ The project follows [Semantic Versioning](https://semver.org/) and
 ### Added
 
 - **Standing knowledge slot.** A second project channel that ignores query relevance and rotates
-  through the eligible pool, so cross-topic operating knowledge is not permanently invisible. A
-  "how to publish" memory scores below any relevance threshold unless you happen to ask about
-  publishing, so without this slot it would never surface. The slot
+  through the eligible pool, so cross-topic operating knowledge is not permanently invisible. Before
+  this release 221 of 415 `role='project'` memories had never been injected once: a "how to publish"
+  memory scores below any relevance threshold unless you happen to ask about publishing. The slot
   takes one row per turn (350 tokens, carved out of the project budget — the automatic total does not
   grow) and orders candidates by never-injected first, then importance, then age. Rows render under
   `[L2 standing]` rather than `[L2 project]`, because the model should weigh background differently
@@ -457,8 +706,8 @@ The project follows [Semantic Versioning](https://semver.org/) and
 - The rotation ordered on `last_injected_at IS NOT NULL`, a boolean. Once every eligible memory had
   been injected once, the ordering collapsed to `importance DESC` and the slot would have repeated the
   single highest-importance memory forever. It now orders on `COALESCE(last_injected_at, 0)`, so the
-  least-recently-shown row goes next. Fixed before release and pinned by a regression test that seeds
-  three rows all already injected.
+  least-recently-shown row goes next. Caught by an independent review agent on another machine before
+  release, and pinned by a regression test that seeds three rows all already injected.
 
 ### Notes
 
@@ -654,13 +903,12 @@ The project follows [Semantic Versioning](https://semver.org/) and
 
 ## 0.1.0 — 2026-11-05
 
-First functional milestone: a complete local memory system for DeepSeek Harness: storage and
-retrieval, injection, extraction, lifecycle and dream, the project index, the encrypted vault, the
-Web UI, import/export and release preparation.
+First functional milestone: a complete local memory system for DeepSeek Harness (M0–M6 plus Web UI,
+import/export and release preparation).
 
 ### Added
 
-**Storage and retrieval**
+**Storage and retrieval (M0–M1)**
 
 - SQLite store via `node:sqlite` with WAL, a 5 s busy timeout and schema migrations up to v6.
 - `memory_save`, `memory_get`, `memory_delete`, `memory_pin`, `memory_unpin`, `memory_search`,
@@ -669,14 +917,14 @@ Web UI, import/export and release preparation.
   decay/importance/MMR post-processing, optional provider rerank, and keyword-only degradation when a
   model provider is missing or failing.
 
-**Injection**
+**Injection (M2)**
 
 - Automatic L1 memory block prepended to a user message inside
   `<memory-context trust="untrusted">`, with a token/item budget.
 - A static usage section in the system prompt that marks memory and project blocks as reference data.
 - Project-scope memories for registered workspaces, global-only memories for subagents by default.
 
-**Extraction**
+**Extraction (M3)**
 
 - Turn-stopping collection with a debounce queue; dedicated provider/model route or the active
   session model.
@@ -684,21 +932,21 @@ Web UI, import/export and release preparation.
   merge and supersede with provenance.
 - Secret redaction before storage; credentials are moved to the vault first when it is enabled.
 
-**Tiers and dream**
+**Tiers and dream (M4)**
 
 - L1/L2/L3 state machine with hit recording, promotion, demotion, revival and forgetting; pinned
   memories are exempt.
 - Dream scheduler (daily, idle, manual) with a mechanical phase and a budgeted semantic phase
   (dedupe merge, supersede, summary rewrite, project re-index) and a stored run report.
 
-**Project knowledge index**
+**Project knowledge index (M5)**
 
 - Bounded incremental scan of text/code files with a `.gitignore` subset and configurable ignore
   directories.
 - `project_index` memories per file, a `<project-context trust="untrusted">` block, automatic
   background refresh and `/memory project`.
 
-**Encrypted vault**
+**Encrypted vault (M6)**
 
 - AES-256-GCM entry encryption under a random master key; key wrapping by
   `HKDF-SHA256(R || scrypt(passphrase))` with machine binding, a DPAPI protector on Windows and a
@@ -718,7 +966,7 @@ Web UI, import/export and release preparation.
 - Remote namespace `memory` covering settings, memory browsing, tier board, vault maintenance and
   dream control.
 
-**Import/export**
+**Import/export (T18)**
 
 - `memory_export` writes the store to a JSON file under `<dataDir>/exports` (atomic temp+rename,
   `0600` where supported) and returns only the path, counts and truncation warnings. `path` is a file
@@ -784,6 +1032,6 @@ Web UI, import/export and release preparation.
   run the `.ts` test suite without an external type-stripping step; CI treats 22.5 as a
   `continue-on-error` minimum-version probe and gates on Node 24.
 - Symbol-level code intelligence is out of scope; pair the plugin with a codebase-memory MCP server.
-- The optional LanceDB cold-pool vector index is wired but disabled by default
+- The optional LanceDB cold-pool vector index (M8) is wired but disabled by default
   (`retrieval.cold.enabled: false`). It requires the optional `@lancedb/lancedb` dependency; without
   it retrieval keeps using the exact SQLite L3 scan, and SQLite is authoritative in every case.

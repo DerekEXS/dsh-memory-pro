@@ -8,7 +8,7 @@
 | 要求 | 说明 |
 | --- | --- |
 | Node.js >= 22.5 | 插件使用 `node:sqlite`（Node 内置，无需原生编译）。`node --version` 必须是 22.5 或更高。Node 22.5 的 `node:sqlite` 仍需 `--experimental-sqlite`，且该版本没有内置 TypeScript type stripping（本仓库测试为 `.ts`）；CI 把 22.5 作为非阻塞探针（`continue-on-error`），门禁是 Node 24。 |
-| 支持插件的 DSH | 宿主必须提供 `tools` 与 `systemPrompt` 服务；UI 部分需要 DSH Web client。 |
+| DSH 0.4.0-rc.1（或兼容的 0.4.x） | 通过 `engines.dsh: ^0.4.0-rc.1` 声明。宿主必须提供 `tools` 与 `systemPrompt` 服务；UI 部分需要 DSH Web client。 |
 | 每个模型 provider 的凭据 | 存在 DSH credential store；插件只保存**引用**（`apiKeyRef`）。 |
 | 可选：provider 端点 | 未配置 embedding/rerank/抽取时，插件仍可用关键词保存与检索记忆，自动抽取保持关闭。 |
 
@@ -36,7 +36,7 @@
 用 DSH 插件管理器一行安装，对该 profile 全局生效：
 
 ```text
-plugin_manager install_bundle   target: https://github.com/DerekEXS/dsh-memory-pro/releases/download/v0.8.0/dsh-memory-pro-0.8.0.tgz
+plugin_manager install_bundle   target: https://github.com/DerekEXS/dsh-memory-pro/releases/download/v0.8.1/dsh-memory-pro-0.8.1.tgz
 ```
 
 npm 包 `dsh-memory-pro` 尚未发布；在此之前上面的 GitHub Release tarball 就是一行安装源。
@@ -45,11 +45,11 @@ npm 包 `dsh-memory-pro` 尚未发布；在此之前上面的 GitHub Release tar
 
 ```bash
 npm ci
-npm pack                       # prepack 校验后生成 dsh-memory-pro-0.8.0.tgz
+npm pack                       # prepack 校验后生成 dsh-memory-pro-0.8.1.tgz
 ```
 
 ```text
-plugin_manager install_bundle   target: file:/绝对路径/dsh-memory-pro-0.8.0.tgz
+plugin_manager install_bundle   target: file:/绝对路径/dsh-memory-pro-0.8.1.tgz
 ```
 
 `file:` spec 会把 tarball 安装到当前 profile。路径请用绝对路径，且不要放在随后会删除的临时目录里。
@@ -57,7 +57,7 @@ plugin_manager install_bundle   target: file:/绝对路径/dsh-memory-pro-0.8.0.
 ### 手动挂载
 
 若 DSH 版本尚不支持 bundle 安装，可用 profile 的包管理器安装本包（例如在 profile 目录执行
-`npm install /绝对路径/dsh-memory-pro-0.8.0.tgz`），再把同样的 `insert` 行加入 profile 的
+`npm install /绝对路径/dsh-memory-pro-0.8.1.tgz`），再把同样的 `insert` 行加入 profile 的
 `cordis.patch.yml`。插件 `name` 必须能解析到已安装的包。
 
 安装完成后**重载或重启 DSH**。宿主在加载时注册工具与 Remote 服务；客户端入口在下次页面加载时由

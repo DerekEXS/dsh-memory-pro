@@ -57,8 +57,10 @@ import {
   getVaultEntry,
   listVaultEntries,
   setVaultAllowlist,
+  setVaultCommandAllowlist,
   touchVaultEntry,
   updateVaultEntry,
+  type VaultCommandGrant,
 } from './store/vault.ts'
 import {
   pinMemory,
@@ -74,7 +76,7 @@ import { nowMs } from './util/time.ts'
 import { normalizeProjectKey } from './util/project-key.ts'
 import { redactSecrets } from './util/redact.ts'
 import { assertEntrySize, VaultError } from './vault/keyguard.ts'
-import { newVaultId, removeVaultEntry, vaultEntryAad, type VaultRuntime } from './vault/use.ts'
+import { newVaultId, openEntryForRow, removeVaultEntry, vaultEntryAad, type VaultRuntime } from './vault/use.ts'
 import type { ScryptParams } from './vault/crypto.ts'
 import { makePlaceholder } from './vault/placeholders.ts'
 import { deleteMemoryWithPolicy, UPDATABLE_KINDS } from './store/update.ts'
@@ -139,6 +141,15 @@ export interface VaultStatusView {
     effective: string
     message: string
   }
+  /** Whether the key file carries a ready-write public key (v0.8.1). */
+  writeKeyAvailable?: boolean
+  /** Redactions that could not be vaulted since plugin load (v0.8.1). */
+  degraded?: {
+    count: number
+    lastAt: number
+  }
+  /** Auto-captured entries with no host or program grant yet (v0.8.1). */
+  pendingAuthorizationCount?: number
 }
 
 /**
@@ -239,6 +250,12 @@ export interface VaultListItem {
   name: string
   auto: boolean
   allowlist: string[]
+  /** Programs vault_exec may run with this entry (v0.8.1). */
+  commandAllowlist: VaultCommandGrant[]
+  /** How the entry was sealed: `mk` or `write-key-v1`. */
+  sealKind: 'mk' | 'write-key-v1'
+  /** Auto-captured and not yet authorized for any host or program. */
+  pending: boolean
   createdAt: number
   updatedAt: number
   lastUsedAt: number | null
@@ -991,6 +1008,41 @@ function allowlistHosts(value: unknown): string[] {
   return hosts
 }
 
+/**
+ * Validate the program grants a user submits from the Vault page.
+ *
+ * Grants are structured (`program` plus optional argument prefix) rather than a
+ * shell string, so there is no quoting to get wrong. Bounds mirror the executor:
+ * a short list of programs, each a non-empty path, and a short argument prefix.
+ */
+function commandGrantsOf(value: unknown): VaultCommandGrant[] {
+  if (!Array.isArray(value)) {
+    throw invalidInput('commandAllowlist', 'must be a list of program grants')
+  }
+  if (value.length > 32) {
+    throw invalidInput('commandAllowlist', 'must contain at most 32 grants')
+  }
+  const grants: VaultCommandGrant[] = []
+  for (const item of value) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+      throw invalidInput('commandAllowlist', 'entries must be objects')
+    }
+    const record = item as { program?: unknown; argsPrefix?: unknown }
+    const program = requiredText(record.program, 'program', 4096)
+    let argsPrefix: string[] | undefined
+    if (record.argsPrefix !== undefined) {
+      if (!Array.isArray(record.argsPrefix) || record.argsPrefix.length > 16) {
+        throw invalidInput('argsPrefix', 'must be a list of at most 16 strings')
+      }
+      argsPrefix = record.argsPrefix.map((arg) =>
+        requiredText(arg, 'argsPrefix', 4096),
+      )
+    }
+    grants.push(argsPrefix === undefined ? { program } : { program, argsPrefix })
+  }
+  return grants
+}
+
 /** Build the audit-safe label of one vault entry. */
 function auditLabel(label: string): string {
   const cleaned = redactSecrets(label.replace(/[\u0000-\u001f\u007f]/g, ' ')).trim()
@@ -1387,14 +1439,7 @@ export function markRemoteMethods(
     }
     const guarded = beforeCall === undefined
       ? method
-      : async function (this: object, ...args: unknown[]): Promise<unknown> {
-          const afterCall = beforeCall(this)
-          try {
-            return await method.apply(this, args)
-          } finally {
-            afterCall?.()
-          }
-        }
+      : guardedMethod(method as (...args: never[]) => unknown, beforeCall)
     Reflect.set(prototype, name, guarded)
     Remote(
       guarded as (this: object, ...args: unknown[]) => unknown,
@@ -1413,6 +1458,83 @@ export function markRemoteMethods(
   for (const initializer of initializers) {
     ;(initializer as (this: object) => void).call(instance)
   }
+}
+
+/** One method implementation reachable through the Remote markers. */
+type RemoteImplementation = (...args: never[]) => unknown
+
+/** Guard hook run before a marked method; its returned end hook runs after settle. */
+type RemoteGuard = (instance: object) => (() => void) | void
+
+/**
+ * Wrap one marked method with the guard hooks while keeping its parameter list.
+ *
+ * The Gateway's SRC mode reads the wire argument names out of the function
+ * source and rejects rest parameters, so a `(...args)` wrapper would make
+ * every method of this service uninvokable (`gateway/signature-invalid`). The
+ * wrapper is therefore rebuilt from the original parameter names and forwards
+ * the same positional arguments; it has to be generated because JavaScript has
+ * no way to alias a parameter list. A method whose parameters the Gateway could
+ * not read either is rejected here with a clear error instead of failing at
+ * call time.
+ *
+ * @param method Original method implementation.
+ * @param beforeCall Guard hook; its returned end hook runs after settle.
+ * @returns The guarded method with the original identifier parameter list.
+ */
+function guardedMethod(
+  method: RemoteImplementation,
+  beforeCall: RemoteGuard,
+): RemoteImplementation {
+  const parameters = declaredParameterNames(method)
+  const create = new Function(
+    'beforeCall',
+    'method',
+    `return async function (${parameters.join(', ')}) {
+  const afterCall = beforeCall(this)
+  try {
+    return await method.apply(this, arguments)
+  } finally {
+    afterCall?.()
+  }
+}`,
+  ) as (beforeCall: RemoteGuard, method: RemoteImplementation) => RemoteImplementation
+  return create(beforeCall, method)
+}
+
+/**
+ * Read the identifier parameter names of a method, the way the Gateway does.
+ *
+ * @param method Implementation to read.
+ * @returns Parameter names in declaration order.
+ * @throws {TypeError} when a parameter is destructured, defaulted or rest.
+ */
+function declaredParameterNames(method: RemoteImplementation): string[] {
+  const source = Function.prototype.toString.call(method)
+  const open = source.indexOf('(')
+  const close = source.indexOf(')', open + 1)
+  if (open < 0 || close < 0) {
+    throw new TypeError('memory remote: cannot read the parameter list of a marked method')
+  }
+  const body = source.slice(open + 1, close).trim()
+  if (body === '') return []
+  const names: string[] = []
+  const seen = new Set<string>()
+  for (const part of body.split(',')) {
+    const trimmed = part.trim()
+    // A multi-line TypeScript signature keeps a trailing comma; the compiled
+    // method the Gateway reads does not, so an empty part is simply skipped.
+    if (trimmed === '') continue
+    const name = trimmed.split(/[\s:=?]/)[0] ?? ''
+    if (!/^[$A-Z_a-z][$\w]*$/.test(name) || seen.has(name)) {
+      throw new TypeError(
+        `memory remote: marked methods must declare plain parameter names, got ${JSON.stringify(body)}`,
+      )
+    }
+    seen.add(name)
+    names.push(name)
+  }
+  return names
 }
 
 /**
@@ -2603,6 +2725,13 @@ export class MemoryRemote extends TypertRemoteService {
       name: row.name,
       auto: row.auto,
       allowlist: [...row.allowlist],
+      commandAllowlist: row.commandAllowlist.map((grant) => ({
+        program: grant.program,
+        ...(grant.argsPrefix === undefined ? {} : { argsPrefix: [...grant.argsPrefix] }),
+      })),
+      sealKind: row.sealKind,
+      pending:
+        row.auto && row.allowlist.length === 0 && row.commandAllowlist.length === 0,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
       lastUsedAt: row.lastUsedAt,
@@ -2707,15 +2836,24 @@ export class MemoryRemote extends TypertRemoteService {
       throw new RemoteError('vault-not-found', `vault entry ${id} does not exist`, {})
     }
     try {
-      const secret = session.openEntry(
-        { ciphertext: row.ciphertext, nonce: row.nonce, tag: row.tag },
-        vaultEntryAad(id),
-      )
+      // A write-key sealed entry needs the derived private key, which only the
+      // full runtime exposes; the session adapter remains the fallback for
+      // tests and UI-only hosts.
+      const secret =
+        this.deps.vaultRuntime !== undefined
+          ? openEntryForRow(this.deps.vaultRuntime, row)
+          : session.openEntry(
+              { ciphertext: row.ciphertext, nonce: row.nonce, tag: row.tag },
+              vaultEntryAad(id),
+            )
       const blob = session.sealEntry(secret, vaultEntryAad(id))
       updateVaultEntry(this.deps.db, id, {
         ciphertext: blob.ciphertext,
         nonce: blob.nonce,
         tag: blob.tag,
+        // A rotate always re-seals under the master key.
+        sealKind: 'mk',
+        epk: null,
         updatedAt: nowMs(),
       })
     } catch (error) {
@@ -2766,6 +2904,47 @@ export class MemoryRemote extends TypertRemoteService {
         detail: { id, before: row.allowlist.length, after: hosts.length },
       })
       return { ok: true, id, allowlist: hosts }
+    })
+  }
+
+  /**
+   * Replace the program grants of one entry as the user (v0.8.1, design §4.2).
+   *
+   * Only the Vault page reaches this method; no model tool writes grants. The
+   * executor re-checks the stored grants on every call, so a revoked program
+   * stops working immediately even for an already-unlocked vault. Editing
+   * metadata does not require an unlocked vault.
+   *
+   * @param input `{ id, commandAllowlist }`.
+   * @param signal Caller cancellation.
+   * @returns `{ ok, id, commandAllowlist }` with the normalized grants.
+   */
+  async vaultSetCommandAllowlist(
+    input: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; id: string; commandAllowlist: VaultCommandGrant[] }> {
+    throwIfAborted(signal)
+    if (!this.sessionStatus().enabled) {
+      throw new RemoteError('vault-disabled', 'the vault is disabled in the plugin configuration', {})
+    }
+    const record = recordOf(input, 'input')
+    const id = requiredId(record.id)
+    const grants = commandGrantsOf(record.commandAllowlist)
+    return this.inTransaction(() => {
+      const row = getVaultEntry(this.deps.db, id)
+      if (row === null) {
+        throw new RemoteError('vault-not-found', `vault entry ${id} does not exist`, {})
+      }
+      if (!setVaultCommandAllowlist(this.deps.db, id, grants)) {
+        throw new RemoteError('vault-not-found', `vault entry ${id} does not exist`, {})
+      }
+      this.audit({
+        actor: 'ui',
+        action: 'vault_command_allowlist',
+        memoryId: id,
+        detail: { id, before: row.commandAllowlist.length, after: grants.length },
+      })
+      return { ok: true, id, commandAllowlist: grants }
     })
   }
 

@@ -576,6 +576,40 @@ test('runSemantic rewrites an over-long overview, re-embeds it and keeps its tie
   })
 })
 
+test('a summary batch skips events and decisions instead of rolling the batch back', async () => {
+  await withDb(async (db) => {
+    const fact = seed(db, { l0: 'Rewritable fact', l1: 'F'.repeat(300) }, NOW)
+    const decision = seed(
+      db,
+      {
+        kind: 'decision',
+        l0: 'Immutable decision',
+        l1: 'D'.repeat(300),
+        l2: 'the owner decided this and it cannot be rewritten',
+      },
+      NOW,
+    )
+    const generate = createGenerator(() =>
+      JSON.stringify({ l0: 'Rewritten fact', l1: 'Compressed overview' }),
+    )
+
+    const stats = await runSemantic(makeDeps(db, { generate }), {
+      ...SEMANTIC,
+      summaryMaxChars: 100,
+    })
+
+    assert.equal(
+      stats.warnings.some((warning) => /batch rolled back/.test(warning)),
+      false,
+      `an immutable row must not roll back the batch: ${JSON.stringify(stats.warnings)}`,
+    )
+    assert.equal(stats.summarized, 1)
+    assert.equal(memoryOf(db, fact)?.l0, 'Rewritten fact')
+    assert.equal(memoryOf(db, decision)?.l0, 'Immutable decision')
+    assert.equal(memoryOf(db, decision)?.summarized_at, null)
+  })
+})
+
 test('runSemantic warns and writes nothing when the summary response is invalid', async () => {
   await withDb(async (db) => {
     const long = seed(db, { l0: 'Unchanged summary', l1: 'B'.repeat(300) }, NOW)

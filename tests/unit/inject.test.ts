@@ -1105,7 +1105,7 @@ test('cross-scope recall reaches global knowledge a project channel cannot see',
   const db = makeDb()
   try {
     // A session in a project with no memories of its own: only global/user
-    // operating knowledge can answer. This is the other-workspace case from the design
+    // operating knowledge can answer. This is the aicove case from the design
     // doc — without this channel the block is empty.
     const shared = saveMemory(db, {
       scope: 'global',
@@ -1416,7 +1416,7 @@ test('the injected block opens with a contract that says it is not the user spea
   }
 })
 
-test('a memory written by this session is labelled as such', async () => {
+test('a memory written by this session is excluded by default (v0.8.1)', async () => {
   const db = makeDb()
   try {
     const agent = makeAgent()
@@ -1438,6 +1438,33 @@ test('a memory written by this session is labelled as such', async () => {
       async () => enter(userMessage('recall everything')),
     )
     const block = memoryTexts(decision).find((text) => text.includes('<memory-context'))!
+    assert.ok(!block.includes('A self-written fact'), 'the session\'s own memory is not injected')
+    assert.ok(block.includes('A fact from elsewhere'), 'a foreign memory is still injected')
+  } finally {
+    db.close()
+  }
+})
+
+test('with the exclusion off, a memory written by this session is labelled', async () => {
+  const db = makeDb()
+  try {
+    const agent = makeAgent()
+    const sessionId = (agent as unknown as { session: { id: string } }).session.id
+    const own = saveL1(db, { l0: 'A self-written fact' })
+    const foreign = saveL1(db, { l0: 'A fact from elsewhere' })
+    db.prepare('UPDATE memories SET provenance = ? WHERE id = ?').run(
+      JSON.stringify({ sessionId }),
+      own,
+    )
+    db.prepare('UPDATE memories SET provenance = ? WHERE id = ?').run(
+      JSON.stringify({ sessionId: 'some-other-session-id' }),
+      foreign,
+    )
+    const decision = await createInjector(
+      { db },
+      injectionConfig({ excludeCurrentSession: false }),
+    ).handlePreStep({ agent }, async () => enter(userMessage('recall everything')))
+    const block = memoryTexts(decision).find((text) => text.includes('<memory-context'))!
     assert.ok(block.includes('origin=current-session'), 'the session\'s own memory is marked')
     assert.ok(block.includes('origin=some-oth'), 'a foreign session is shown by its id prefix')
     assert.ok(/age=\d+[mhd]/.test(block), 'every row carries an age')
@@ -1446,7 +1473,7 @@ test('a memory written by this session is labelled as such', async () => {
   }
 })
 
-test('the failure replay: the block disclaims authorship and marks the origin', async () => {
+test('the incident replay: the block disclaims authorship and marks the origin', async () => {
   // v0.5.1 drops the sentence before it reaches the store, so there is no demoted row to render.
   // What remains to verify at this layer is the reading contract: a memory the current session
   // wrote says so, and the block says it is not the user speaking.
@@ -1462,7 +1489,10 @@ test('the failure replay: the block disclaims authorship and marks the origin', 
     db.prepare(
       "UPDATE memories SET tier = 1, pool = 'active', cold_since = NULL, role = 'core', pinned = 1, visibility = 'shared' WHERE id = ?",
     ).run(id)
-    const decision = await createInjector({ db }, injectionConfig()).handlePreStep(
+    const decision = await createInjector(
+      { db },
+      injectionConfig({ excludeCurrentSession: false }),
+    ).handlePreStep(
       { agent: makeAgent() },
       async () => enter(userMessage('what do you recall')),
     )
@@ -1577,7 +1607,9 @@ test('D5 the decisions section stays inside the total injection budget', async (
     })
     const injector = createInjector(
       { db },
-      injectionConfig({ autoMaxTokens: 60, decisions: { enabled: true, maxItems: 1, maxTokens: 500 } }),
+      // 100 tokens covers the contract header, origin/age stamps and the core line;
+      // the decision line alone does not fit, which is what this test verifies.
+      injectionConfig({ autoMaxTokens: 100, decisions: { enabled: true, maxItems: 1, maxTokens: 500 } }),
     )
     const decision = await injector.handlePreStep(
       { agent: makeAgent() },

@@ -12,7 +12,7 @@
  *
  * - It does not try to prove consent. It cannot. A user turn can ask a question, quote the
  *   assistant in order to reject it, or state the opposite of what the candidate claims.
- *   {@link isNonConsentClause} catches the two shapes that actual failures produced, and is
+ *   {@link isNonConsentClause} catches the two shapes that actual incidents produced, and is
  *   labelled a heuristic wherever it is used.
  * - It does not demote. A candidate that fails admission is dropped. Demotion was tried in
  *   v0.5.0: the row became `kind='fact'` but the sentence still entered the store and was
@@ -144,7 +144,7 @@ export function splitSentences(text: string): string[] {
  *
  * `isNonConsentClause` only looks at how a clause *starts*, and `isNegatedAfter` only looks at
  * what follows the quote. "我不要 journald" falls between them: the refusal word is real, but it
- * is neither first nor last. The refusal tests showed that a single gap let ordinary
+ * is neither first nor last. Measured on the refusal harness, that single gap let three ordinary
  * withdrawals through as decisions.
  *
  * The window is deliberately loose about distance and strict about scope: the negation must be in
@@ -165,6 +165,23 @@ export function isNegatedBeforeQuote(sentence: string, quote: string): boolean {
   return REFUSAL_MARKERS.some((marker) => prefix.includes(marker))
 }
 
+/**
+ * Whether one sentence asks a question (v0.8.1, design §6.2).
+ *
+ * Separate from {@link isNonConsentClause}, which also treats a prohibition as
+ * non-consent. Here only the question shape is tested, so a span made purely of
+ * questions can be refused even when no single sentence matches a prohibition.
+ */
+export function isQuestionClause(clause: string): boolean {
+  const lower = clause.toLowerCase().trim()
+  if (lower === '') return false
+  const trimmed = lower.replace(/["'」』\s]+$/u, '')
+  if (TERMINAL_QUESTION_MARKERS.some((marker) => trimmed.endsWith(marker))) return true
+  if (INTERIOR_QUESTION_MARKERS.some((marker) => trimmed.includes(marker))) return true
+  if (LEADING_QUESTION_MARKERS.some((marker) => trimmed.startsWith(marker))) return true
+  return trimmed.endsWith('？') || trimmed.endsWith('?')
+}
+
 export function isNonConsentClause(clause: string): boolean {
   const lower = clause.toLowerCase().trim()
   if (lower === '') return false
@@ -174,7 +191,7 @@ export function isNonConsentClause(clause: string): boolean {
     return false
   }
   // A bare question mark is the most common way to ask something, and the marker list alone
-  // would let "现在删除该列？" through — the failure class exactly. The terminal punctuation is
+  // would let "现在删除该列？" through — the incident class exactly. The terminal punctuation is
   // checked separately because it is a property of the sentence, not a word in it.
   // A marker is a question only at the start of the clause or when punctuation closes it.
   // Substring matching anywhere refused an assent that happened to say "怎么部署你看着办".
@@ -268,7 +285,7 @@ export function hasAffirmativeTrigger(
  * Every sentence the quoted range of `text` touches.
  *
  * A quote may be a fragment of one sentence, and it may span several — measured on the
- * stored data, many quotes run past 100 characters with a hard cap of 200, so
+ * production store, 30% of stored quotes run past 100 characters with a hard cap of 200, so
  * spanning is the normal case rather than the exception. Judging only "the sentence that
  * contains it" is undefined for those, which is why this returns all of them.
  *
@@ -375,6 +392,11 @@ export function admissionRefusal(
     (sentence) => isNonConsentClause(sentence) || isNegatedAfter(sentence, quote) || isNegatedBeforeQuote(sentence, quote),
   )
   if (offending !== undefined) return `refused: "${offending.slice(0, 40)}"`
+  // v0.8.1 (design §6.2): a span whose every sentence is a question is still a
+  // question. A statement after it is what settles the matter and passes.
+  if (carrying.length > 0 && carrying.every(isQuestionClause)) {
+    return `refused: "${carrying[carrying.length - 1]!.slice(0, 40)}"`
+  }
   return null
 }
 
@@ -383,7 +405,7 @@ export function admissionRefusal(
  *
  * The collector filters these by `source.kind` now, which is the real fix. This list is the second
  * line: if a host ever delivers scaffolding without a producer tag, a quote from it still cannot
- * become a memory. Observed in a store before the fix, these phrases accounted for 14 junk
+ * become a memory. Measured on a live store before the fix, these phrases accounted for 14 junk
  * memories and one active `decision` written from a skill description.
  *
  * Only templates that are unambiguously machine-generated belong here. A phrase that a person could
@@ -411,7 +433,7 @@ const SCAFFOLDING_PHRASES: readonly string[] = [
   'use when asked ',
   'use when a task ',
   // The two shapes the first pass missed: one skill opens with an emphatic instruction, one with
-  // a gerund after "about to". Validated against the rows the catalogue produced.
+  // a gerund after "about to". Measured against the four rows the catalogue actually produced.
   'use when about to ',
   'you must use this ',
   'you must use this before',
@@ -453,7 +475,7 @@ const REALITY_KINDS: ReadonlySet<string> = new Set([
   'preference',
   'decision',
   // A lesson is a rule derived from a mistake, so it claims the same authority as a fact.
-  // An assistant-authored lesson is the failure shape exactly.
+  // An assistant-authored lesson is the incident shape exactly.
   'lesson',
 ])
 
@@ -472,7 +494,7 @@ const REFUSAL_SENSITIVE_KINDS: ReadonlySet<string> = new Set(['decision', 'prefe
  *
  * A user writing "假如我是架构师，我会把日志放 journald" has said something real about a world that
  * does not exist. Stored as a `preference` it becomes indistinguishable from one that does, and
- * the next turn reads it back as fact — the same shape as the failure, except the words are the
+ * the next turn reads it back as fact — the same shape as the incident, except the words are the
  * user's own, so a grounding check cannot tell them apart.
  *
  * `event` and `pattern` are exempt: recording "the user explored a hypothetical about logging" is

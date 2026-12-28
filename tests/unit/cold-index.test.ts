@@ -1,5 +1,5 @@
 /**
- * Cold vector mirror.
+ * Cold vector mirror (Task 19, M8).
  *
  * The cold index is an *optional* acceleration of the L3 pool: SQLite stays the
  * only authority and the mirror stores `{id, vector, signature}` only. These

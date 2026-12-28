@@ -24,6 +24,7 @@ import {
   deleteMemory,
   getMemory,
   saveMemory,
+  saveMemoryWithVector,
   setMemoryVector,
   type MemoryKind,
   type MemoryRole,
@@ -77,6 +78,12 @@ import {
   type VaultRow,
 } from './store/vault.ts'
 import { VaultCryptoError, type ScryptParams } from './vault/crypto.ts'
+import {
+  VaultExecError,
+  execVaultEntry,
+  type VaultExecConfig,
+  type VaultExecInput,
+} from './vault/exec.ts'
 import { assertEntrySize, VaultError } from './vault/keyguard.ts'
 import { makePlaceholder } from './vault/placeholders.ts'
 import {
@@ -89,6 +96,7 @@ import {
   httpVaultUse,
   importVault,
   newVaultId,
+  openEntryForRow,
   removeVaultEntry,
   requestVaultApproval,
   revealVaultEntry,
@@ -585,6 +593,8 @@ export interface VaultToolsOptions {
   use?: VaultUseOptions
   /** Resource ceilings for vault_import. */
   importLimits?: Partial<VaultImportLimits>
+  /** Local executor configuration; `vault_exec` is registered only when enabled. */
+  exec?: VaultExecConfig
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -862,6 +872,30 @@ function parseSaveArgs(args: unknown): SaveMemoryInput {
   const source = optionalString(record, 'source')
   if (source !== undefined) input.source = source
   return input
+}
+
+/**
+ * Embed one manually saved memory before it is written.
+ *
+ * A missing provider or a failed call must not cost the memory: the row is then
+ * stored unembedded and `memory_reindex` can fill the vector later, the same
+ * degradation extraction uses when its embedding call fails.
+ *
+ * @param embedder Configured embedder, or `null` when none is available.
+ * @param input Validated memory fields.
+ * @returns The encoded vector and its signature, or `undefined` to store none.
+ */
+async function embeddingForSave(
+  embedder: Embedder | null,
+  input: SaveMemoryInput,
+): Promise<{ bytes: Uint8Array; signature: string } | undefined> {
+  if (embedder === null) return undefined
+  try {
+    const values = await embedder.embedOne(`${input.l0}\n${input.l1}`, { inputType: 'document' })
+    return { bytes: encodeVector(new Float32Array(values)), signature: embedder.signature }
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -1663,6 +1697,27 @@ const VAULT_ADD_PARAMETERS = {
       type: 'object',
       description: 'Small JSON provenance object; never put the secret itself here.',
     },
+    proposedUse: {
+      type: 'object',
+      description:
+        'Suggested hosts/programs for the user to authorize in the Vault UI. Never applied automatically; the user confirms each grant.',
+      properties: {
+        hosts: { type: 'array', items: { type: 'string' } },
+        commands: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              program: { type: 'string' },
+              argsPrefix: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['program'],
+            additionalProperties: false,
+          },
+        },
+      },
+      additionalProperties: false,
+    },
   },
   required: ['label', 'secret'],
   additionalProperties: false,
@@ -1678,7 +1733,24 @@ const VAULT_LIST_OUTPUT = vaultOutputSchema(
           id: { type: 'string' },
           name: { type: 'string' },
           allowlist: { type: 'array', items: { type: 'string' } },
+          commandAllowlist: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                program: { type: 'string' },
+                argsPrefix: { type: 'array', items: { type: 'string' } },
+              },
+              required: ['program'],
+              additionalProperties: false,
+            },
+          },
           auto: { type: 'boolean' },
+          sealKind: { type: 'string', enum: ['mk', 'write-key-v1'] },
+          pending: {
+            type: 'boolean',
+            description: 'Auto-captured and not yet authorized for any host or program.',
+          },
           meta: { description: 'Provenance metadata, or null.' },
           uses: { type: 'integer' },
           createdAt: { type: 'integer' },
@@ -1687,7 +1759,19 @@ const VAULT_LIST_OUTPUT = vaultOutputSchema(
             description: 'Unix epoch milliseconds of the last use, or null.',
           },
         },
-        required: ['id', 'name', 'allowlist', 'auto', 'meta', 'uses', 'createdAt', 'updatedAt'],
+        required: [
+          'id',
+          'name',
+          'allowlist',
+          'commandAllowlist',
+          'auto',
+          'sealKind',
+          'pending',
+          'meta',
+          'uses',
+          'createdAt',
+          'updatedAt',
+        ],
         additionalProperties: false,
       },
     },
@@ -1801,6 +1885,49 @@ const VAULT_IMPORT_OUTPUT = vaultOutputSchema(
   ['imported', 'skipped'],
 )
 
+const VAULT_EXEC_PARAMETERS = {
+  type: 'object',
+  properties: {
+    id: { type: 'string', description: 'Vault entry holding the secret.' },
+    argv: {
+      type: 'array',
+      items: { type: 'string' },
+      description:
+        'Program and arguments. argv[0] is an absolute path or a program on PATH; no shell is used and {{secret}} is never substituted in arguments.',
+    },
+    inject: {
+      type: 'string',
+      enum: ['env', 'stdin', 'file'],
+      description:
+        'How the secret reaches the program: an environment variable (default), stdin, or a short-lived 0600 file referenced by {{vaultFile}}.',
+    },
+    envName: {
+      type: 'string',
+      description: 'Environment variable used with inject=env; defaults to VAULT_SECRET.',
+    },
+    cwd: { type: 'string', description: 'Working directory of the child process.' },
+    timeoutMs: {
+      type: 'integer',
+      description: 'Timeout in milliseconds; defaults to the configured default.',
+    },
+  },
+  required: ['id', 'argv'],
+  additionalProperties: false,
+} satisfies JsonSchemaNode
+
+const VAULT_EXEC_OUTPUT = vaultOutputSchema(
+  {
+    exitCode: { description: 'Exit code, or null when the process was signalled.' },
+    signal: { description: 'Signal that terminated the process, or null.' },
+    stdout: { type: 'string', description: 'Bounded stdout with the secret redacted.' },
+    stderr: { type: 'string', description: 'Bounded stderr with the secret redacted.' },
+    truncated: { type: 'boolean' },
+    program: { type: 'string', description: 'Resolved absolute program path.' },
+    durationMs: { type: 'integer' },
+  },
+  ['exitCode', 'signal', 'stdout', 'stderr', 'truncated', 'program', 'durationMs'],
+)
+
 /** Parse tool arguments into an object, rejecting anything else. */
 function vaultArgs(args: unknown): Record<string, unknown> {
   if (!isRecord(args)) throw new VaultEntryError('invalid-argument')
@@ -1867,7 +1994,12 @@ function auditLabel(label: string): string {
 
 /** Map any vault failure to the stable code the tool result reports. */
 function vaultErrorCode(error: unknown): string {
-  if (error instanceof VaultError) return error.code === 'locked' ? 'vault-locked' : 'vault-error'
+  if (error instanceof VaultError) {
+    if (error.code === 'locked') return 'vault-locked'
+    if (error.code === 'write-unavailable') return 'vault-write-unavailable'
+    return 'vault-error'
+  }
+  if (error instanceof VaultExecError) return error.code
   if (error instanceof VaultUseError) return error.code
   if (error instanceof VaultApprovalError) return error.code
   if (error instanceof VaultExportError) return error.code
@@ -1883,7 +2015,11 @@ function publicVaultEntry(row: VaultRow): Record<string, unknown> {
     id: row.id,
     name: row.name,
     allowlist: row.allowlist,
+    commandAllowlist: row.commandAllowlist,
     auto: row.auto,
+    sealKind: row.sealKind,
+    pending:
+      row.auto && row.allowlist.length === 0 && row.commandAllowlist.length === 0,
     meta: row.meta,
     uses: row.uses,
     createdAt: row.createdAt,
@@ -2003,11 +2139,11 @@ export function createVaultTools(
     return null
   }
 
-  return [
+  const tools: ToolDefinition[] = [
     {
       name: 'vault_add',
       description:
-        'Encrypt one secret into the vault and return its id and {{vault:<id>}} placeholder. The secret never appears in the result, the model context or any log; use vault_use to inject it into an allowlisted HTTP request.',
+        'Store one credential in the encrypted vault and return its id and {{vault:<id>}} placeholder. Call it as soon as a credential appears in the conversation or tool output, before writing it anywhere else; it works even while the vault is locked. The secret never appears in the result, the model context or any log. The user authorizes hosts (vault_use) and programs (vault_exec) for the entry in the Vault page; propose them with proposedUse.',
       parameters: VAULT_ADD_PARAMETERS,
       output: {
         schema: VAULT_ADD_OUTPUT,
@@ -2018,7 +2154,8 @@ export function createVaultTools(
         },
       },
       async execute(args: unknown): Promise<unknown> {
-        return guard(async (vault) => {
+        if (runtime === null) return { ok: false, error: 'vault-disabled' }
+        try {
           const record = vaultArgs(args)
           // R17b: the allowlist is user-authoritative. The model cannot create
           // an entry that already authorizes a host; a model-created (or
@@ -2028,26 +2165,62 @@ export function createVaultTools(
           const label = vaultStringArg(record, 'label')
           const secret = vaultStringArg(record, 'secret')
           const meta = vaultOptionalRecord(record, 'meta')
-          assertEntrySize(secret, vault.cfg.maxEntryBytes ?? 65536)
+          const proposedUse = vaultOptionalRecord(record, 'proposedUse')
+          assertEntrySize(secret, runtime.cfg.maxEntryBytes ?? 65536)
           const at = now()
-          const fingerprint = fingerprintVaultSecret(vault, secret)
-          // The same secret is one entry: reuse the existing id and count the
-          // call as a use, exactly like automatic capture does.
-          if (fingerprint !== null) {
-            const existing = findByFingerprint(db, fingerprint)
-            if (existing !== null) {
-              touchVaultEntry(db, existing.id, at)
-              audit({
-                action: 'vault_add',
-                memoryId: existing.id,
-                at,
-                detail: { id: existing.id, label: auditLabel(label), deduplicated: true },
-              })
-              return { ok: true, id: existing.id, placeholder: makePlaceholder(existing.id) }
-            }
-          }
           const id = newVaultId()
-          const blob = vault.sealEntry(secret, vaultEntryAad(id))
+          const aad = vaultEntryAad(id)
+          const entryMeta: Record<string, unknown> = { ...(meta ?? {}) }
+          if (proposedUse !== undefined) entryMeta.proposedUse = proposedUse
+          const storedMeta = Object.keys(entryMeta).length === 0 ? null : entryMeta
+          if (runtime.isUnlocked()) {
+            const fingerprint = fingerprintVaultSecret(runtime, secret)
+            // The same secret is one entry: reuse the existing id and count the
+            // call as a use, exactly like automatic capture does.
+            if (fingerprint !== null) {
+              const existing = findByFingerprint(db, fingerprint)
+              if (existing !== null) {
+                touchVaultEntry(db, existing.id, at)
+                audit({
+                  action: 'vault_add',
+                  memoryId: existing.id,
+                  at,
+                  detail: { id: existing.id, label: auditLabel(label), deduplicated: true },
+                })
+                return { ok: true, id: existing.id, placeholder: makePlaceholder(existing.id) }
+              }
+            }
+            const blob = runtime.sealEntry(secret, aad)
+            addVaultEntry(db, {
+              id,
+              name: label,
+              ciphertext: blob.ciphertext,
+              nonce: blob.nonce,
+              tag: blob.tag,
+              allowlist: [],
+              auto: false,
+              fingerprint,
+              sealKind: 'mk',
+              meta: storedMeta,
+              createdAt: at,
+              updatedAt: at,
+            })
+            audit({
+              action: 'vault_add',
+              memoryId: id,
+              at,
+              detail: { id, label: auditLabel(label), deduplicated: false, sealed: 'mk' },
+            })
+            return { ok: true, id, placeholder: makePlaceholder(id) }
+          }
+          // v0.8.1: a locked vault with a usable write key can still accept a
+          // new secret. The entry cannot be deduplicated (no fingerprint) or
+          // read until the next unlock. No write key is `write-unavailable`
+          // (not `locked`): the vault is fine, only this capability is missing.
+          if (typeof runtime.sealWhileLocked !== 'function') {
+            throw new VaultError('write-unavailable')
+          }
+          const blob = await runtime.sealWhileLocked(secret, aad)
           addVaultEntry(db, {
             id,
             name: label,
@@ -2056,8 +2229,10 @@ export function createVaultTools(
             tag: blob.tag,
             allowlist: [],
             auto: false,
-            fingerprint,
-            meta: meta ?? null,
+            fingerprint: null,
+            sealKind: 'write-key-v1',
+            epk: blob.epk,
+            meta: storedMeta,
             createdAt: at,
             updatedAt: at,
           })
@@ -2065,16 +2240,23 @@ export function createVaultTools(
             action: 'vault_add',
             memoryId: id,
             at,
-            detail: { id, label: auditLabel(label), deduplicated: false },
+            detail: {
+              id,
+              label: auditLabel(label),
+              deduplicated: false,
+              sealed: 'write-key-v1',
+            },
           })
           return { ok: true, id, placeholder: makePlaceholder(id) }
-        })
+        } catch (error) {
+          return { ok: false, error: vaultErrorCode(error) }
+        }
       },
     },
     {
       name: 'vault_list',
       description:
-        'List vault entries with their labels, allowlists and provenance metadata. Never returns a secret or ciphertext.',
+        'List vault entries with their labels, allowlists, program grants, seal kind and pending-authorization flag. Works while locked. Never returns a secret or ciphertext.',
       parameters: {
         type: 'object',
         properties: {},
@@ -2083,9 +2265,14 @@ export function createVaultTools(
       } satisfies JsonSchemaNode,
       output: { schema: VAULT_LIST_OUTPUT, render: (_args, value) => text(value) },
       async execute(): Promise<unknown> {
-        return guard(async () => {
+        // Listing metadata needs no key; a locked vault still shows what it
+        // holds, including its pending authorizations.
+        if (runtime === null) return { ok: false, error: 'vault-disabled' }
+        try {
           return { ok: true, entries: listVaultEntries(db).map(publicVaultEntry) }
-        })
+        } catch (error) {
+          return { ok: false, error: vaultErrorCode(error) }
+        }
       },
     },
     {
@@ -2106,15 +2293,16 @@ export function createVaultTools(
           const id = vaultStringArg(vaultArgs(args), 'id')
           const row = getVaultEntry(db, id)
           if (row === null) throw new VaultEntryError('not-found')
-          const secret = vault.openEntry(
-            { ciphertext: row.ciphertext, nonce: row.nonce, tag: row.tag },
-            vaultEntryAad(id),
-          )
+          const secret = openEntryForRow(vault, row)
           const blob = vault.sealEntry(secret, vaultEntryAad(id))
           updateVaultEntry(db, id, {
             ciphertext: blob.ciphertext,
             nonce: blob.nonce,
             tag: blob.tag,
+            // A rotate always re-seals under the master key, so the entry must
+            // stop being a write-key row.
+            sealKind: 'mk',
+            epk: null,
             updatedAt: now(),
           })
           audit({ action: 'vault_rotate', memoryId: id, at: now(), detail: { id } })
@@ -2284,6 +2472,51 @@ export function createVaultTools(
       },
     },
   ]
+  if (options.exec?.enabled === true) {
+    tools.push({
+      name: 'vault_exec',
+      description:
+        'Run one local program authorized for this vault entry. The secret is injected through an environment variable, stdin or a short-lived file and never appears in argv, output, the audit row or the model context. Only the exact program and argument prefix the user granted is accepted; interpreters are refused. Use vault_use for HTTP instead.',
+      parameters: VAULT_EXEC_PARAMETERS,
+      output: {
+        schema: VAULT_EXEC_OUTPUT,
+        render: (_args, value) => {
+          const result = value as { ok?: boolean; exitCode?: number | null; stdout?: string; stderr?: string }
+          if (result !== null && typeof result === 'object' && result.ok === false) return text(value)
+          const stdout = typeof result.stdout === 'string' && result.stdout !== '' ? `\n${result.stdout}` : ''
+          const stderr = typeof result.stderr === 'string' && result.stderr !== '' ? `\n[stderr]\n${result.stderr}` : ''
+          return text(`vault_exec exited ${String(result.exitCode)}${stdout}${stderr}`)
+        },
+      },
+      async execute(args: unknown): Promise<unknown> {
+        return guard(async (vault) => {
+          const record = vaultArgs(args)
+          const argv = record.argv
+          if (!Array.isArray(argv)) throw new VaultEntryError('invalid-argument')
+          const input: VaultExecInput = {
+            id: vaultStringArg(record, 'id'),
+            argv: argv as string[],
+            ...(typeof record.inject === 'string' ? { inject: record.inject as VaultExecInput['inject'] } : {}),
+            ...(typeof record.envName === 'string' ? { envName: record.envName } : {}),
+            ...(typeof record.cwd === 'string' ? { cwd: record.cwd } : {}),
+            ...(typeof record.timeoutMs === 'number' ? { timeoutMs: record.timeoutMs } : {}),
+          }
+          const result = await execVaultEntry(
+            {
+              db,
+              runtime: vault,
+              config: options.exec ?? {},
+              now,
+              audit,
+            },
+            input,
+          )
+          return { ok: true, ...result }
+        })
+      },
+    })
+  }
+  return tools
 }
 
 
@@ -2468,13 +2701,26 @@ export function createMemoryTools(
         if (options.writeProjectOnly === true && input.scope !== 'project') {
           throw new Error('this profile may only write project-scoped memories')
         }
-        if (!pin) return { id: saveMemory(db, input) }
+        // The embedding is computed before the write (and before the pin
+        // transaction opens) so a slow provider never holds the write lock.
+        const embedding = await embeddingForSave(options.embedder?.() ?? null, input)
+        if (!pin) {
+          return {
+            id:
+              embedding === undefined
+                ? saveMemory(db, input)
+                : saveMemoryWithVector(db, input, embedding.bytes, embedding.signature),
+          }
+        }
 
         // Saving and pinning is one user-visible action: a failure between the
         // two statements must not leave a row the caller believes is pinned.
         db.exec('BEGIN IMMEDIATE')
         try {
-          const id = saveMemory(db, input)
+          const id =
+            embedding === undefined
+              ? saveMemory(db, input)
+              : saveMemoryWithVector(db, input, embedding.bytes, embedding.signature)
           if (!pinMemory(db, id, nowMs(), { mode: 'decaying' })) {
             // Scope and kind were checked above, so a fresh row is always
             // pinnable; a false here is a contract violation, not a no-op.

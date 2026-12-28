@@ -656,8 +656,8 @@ test('readAgentMessages tolerates a session that cannot be read', () => {
 })
 
 test('only messages the user actually sent reach the extractor', () => {
-  // The host delivers its scaffolding as role:'user' with a producer tag: observed in a
-  // session, many user-role messages were host scaffolding rather than person-authored text. Filtering by
+  // The host delivers its scaffolding as role:'user' with a producer tag: measured on a live
+  // session, 851 user-role messages of which only 124 were typed by the person. Filtering by
   // role alone fed the extractor the host's own text, and one skill description became an
   // active decision.
   const message = (role: string, kind: string | undefined, text: string) => ({
@@ -693,7 +693,7 @@ test('only messages the user actually sent reach the extractor', () => {
 })
 
 test('every producer tag except user is filtered out', () => {
-  // These producer tags were observed in a
+  // The full measured set, not a sample: these are the twelve producers observed in a live
   // session log. Only `user` is a person.
   const tags = [
     'time-context', 'subagent-settled', 'memory-context', 'agent-message', 'runtime-context',

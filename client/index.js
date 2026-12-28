@@ -163,7 +163,7 @@ window.__ModuleLoader__.load({
     function remoteView(ctx) {
       return {
         get memory() {
-          return remoteNamespace(ctx, 'remote.memory')
+          return remoteNamespace(ctx, 'remote:memory')
         },
         get credentials() {
           // Host-provided and declared in `inject`, so the guarded property is
@@ -191,7 +191,7 @@ window.__ModuleLoader__.load({
     async function mountMemoryNamespace(ctx) {
       const remote = ctx.remote
       if (remote === undefined || remote === null) return
-      const existing = remoteNamespace(ctx, 'remote.memory')
+      const existing = remoteNamespace(ctx, 'remote:memory')
       if (existing !== undefined && typeof existing.getSettings === 'function') return
       if (typeof remote.$mount !== 'function') return
       try {
@@ -350,7 +350,7 @@ window.__ModuleLoader__.load({
       // it before this plugin loads) and lets the model sections store a key
       // without ever writing it into the plugin config. `remote.memory` is
       // deliberately absent: this plugin mounts that namespace itself.
-      inject: ['slots', 'locale', 'remote', 'remote.credentials'],
+      inject: ['slots', 'locale', 'remote', 'remote:credentials'],
       apply,
     }
   },

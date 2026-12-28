@@ -1,5 +1,5 @@
 /**
- * One canonical spelling of a project root: the key every
+ * One canonical spelling of a project root (design §10, R14a): the key every
  * component derives and compares.
  *
  * A project key is stored in `memories.project_key` and compared against the

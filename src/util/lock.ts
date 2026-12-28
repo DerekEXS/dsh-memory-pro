@@ -1,5 +1,5 @@
 /**
- * Exclusive cross-process file lock.
+ * Exclusive cross-process file lock (design §19.1-8, §12.2).
  *
  * The memory database is shared by every DSH process that uses the same
  * `dataDir`, so background maintenance must be single-writer across processes,

@@ -1,5 +1,6 @@
 /**
  * Cold-pool vector mirror — interface, dependency-free adapter and sync.
+ * (Task 19, M8, design §9.1.)
  *
  * The three-tier store keeps L3/archived memories in SQLite forever: SQLite is
  * the **only authority** for text, metadata, hits and transactions. This module
@@ -51,7 +52,7 @@ export interface ColdVectorEntry {
  * computes an exact cosine in `[-1, 1]`; the LanceDB adapter derives an
  * approximation from its stored L2 distance. Retrieval never gates on this
  * value: the pipeline uses these hits to select candidate ids and then computes
- * the exact cosine from the vectors stored in SQLite, because the native
+ * the exact cosine from the vectors stored in SQLite (R10), because the native
  * distance is unverified until the real release gate runs.
  */
 export interface ColdSearchHit {

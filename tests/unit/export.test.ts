@@ -1967,7 +1967,7 @@ test('memory_export reports its truncation warnings in the tool result', async (
   }
 })
 
-test('remote importBackup stores every distinct vault secret (no incorrect fingerprint)', async () => {
+test('remote importBackup stores every distinct vault secret (no fabricated fingerprint)', async () => {
   const source = makeFileDb()
   const target = makeFileDb()
   const sourceSession = makeSession()

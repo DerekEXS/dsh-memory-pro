@@ -198,10 +198,14 @@ test('LockBusyError is a distinct error type', async () => {
 test('refresh rewrites the record and mtime so a long run is not reclaimed', async () => {
   const lockPath = makeLockPath()
   let now = NOW
-  const lock = await acquireFileLock(lockPath, { now: () => now, staleMs: 200 })
+  // Use a staleness window with ample scheduling slack: the check below relies on
+  // the real wall clock, and a loaded test runner can pause for >200 ms between
+  // refresh() and the competing acquire.
+  const staleMs = 30_000
+  const lock = await acquireFileLock(lockPath, { now: () => now, staleMs })
   // Simulate a run that has already outlived the staleness window: the file's
   // mtime is old and no heartbeat has fired yet.
-  ageLock(lockPath, 5)
+  ageLock(lockPath, 60)
   now += 60_000
 
   assert.equal(await lock.refresh(), true)
@@ -212,7 +216,7 @@ test('refresh rewrites the record and mtime so a long run is not reclaimed', asy
   )
 
   await assert.rejects(
-    acquireFileLock(lockPath, { now: () => now, staleMs: 200 }),
+    acquireFileLock(lockPath, { now: () => now, staleMs }),
     LockBusyError,
     'a refreshed live lock must not be reclaimed',
   )

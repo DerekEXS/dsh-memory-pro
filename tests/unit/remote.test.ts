@@ -339,6 +339,27 @@ test('markRemoteMethods keeps guard-only callbacks compatible', async () => {
   assert.equal(guarded, 2)
 })
 
+test('the guard wrapper keeps the identifier parameter list the Gateway reflects', async () => {
+  const prototype = {
+    async work(input: unknown, signal?: AbortSignal): Promise<unknown> {
+      return { input, signal }
+    },
+  }
+  markRemoteMethods(prototype, ['work'], () => {})
+  // The Gateway's SRC mode reads wire argument names out of the function source
+  // and rejects destructuring, defaults and rest parameters. A `(...args)`
+  // wrapper makes every marked method uninvokable, so the parameter list must
+  // survive the guard.
+  const source = Function.prototype.toString.call(prototype.work)
+  const open = source.indexOf('(')
+  const close = source.indexOf(')', open + 1)
+  const names = source.slice(open + 1, close).split(',').map((part) => part.trim()).filter(Boolean)
+  assert.deepEqual(names, ['input', 'signal'])
+  const instance = Object.create(prototype) as typeof prototype
+  const result = await instance.work(7, undefined)
+  assert.deepEqual(result, { input: 7, signal: undefined })
+})
+
 test('getSettings returns a public summary without any secret material', async () => {
   const fixture = makeFixture()
   const previous = process.env.BAILIAN
@@ -1088,7 +1109,7 @@ test('client halves parse, locale copy is complete and the manifest exports the 
   )
   assert.ok(dreamSource.includes("t('dreamStatRoute')"), 'the route label is localized')
   const entrySource = readFileSync(join(root, 'client', 'index.js'), 'utf8')
-  for (const marker of ['Tabs', 'RolesPage', 'VaultPage', 'DreamPage', 'roleBoard', 'vaultUnlock', 'dreamHistory', 'health', 'remote.credentials', 'remoteNamespace']) {
+  for (const marker of ['Tabs', 'RolesPage', 'VaultPage', 'DreamPage', 'roleBoard', 'vaultUnlock', 'dreamHistory', 'health', 'remote:credentials', 'remoteNamespace']) {
     assert.ok(entrySource.includes(marker), `client/index.js wires ${marker}`)
   }
   // The pages receive a plain Remote view; handing them `ctx.remote` made every
@@ -1413,7 +1434,7 @@ test('client entry mounts the memory contribution and registers its UI surfaces'
       inject: string[]
       apply(ctx: unknown): Promise<void>
     }
-    assert.deepEqual(plugin.inject, ['slots', 'locale', 'remote', 'remote.credentials'])
+    assert.deepEqual(plugin.inject, ['slots', 'locale', 'remote', 'remote:credentials'])
 
     // Run the real Client Remote stack: the installed Typert registry and API
     // Gateway browser bundles, one stub carrier connection, and stub slot/locale
@@ -1454,7 +1475,7 @@ test('client entry mounts the memory contribution and registers its UI surfaces'
         return undefined
       },
     }
-    ctx.provide('remote.credentials', credentials)
+    ctx.provide('remote:credentials', credentials)
     ctx.provide('slots', {
       inject(_name: string, callback: () => unknown) {
         return callback()
@@ -2097,10 +2118,13 @@ test('vaultList exposes entry metadata only and no secret or ciphertext field', 
     assert.deepEqual(Object.keys(item).sort(), [
       'allowlist',
       'auto',
+      'commandAllowlist',
       'createdAt',
       'id',
       'lastUsedAt',
       'name',
+      'pending',
+      'sealKind',
       'updatedAt',
       'uses',
     ])
@@ -3743,7 +3767,7 @@ test('UI kind policy refuses machine kinds and pinned cross-family changes', asy
   } finally { fixture.db.close() }
 })
 
-test('UI summary edits leave legacy rows without incorrect revision metadata', async () => {
+test('UI summary edits leave legacy rows without fabricated revision metadata', async () => {
   const fixture = makeFixture()
   try {
     const id = saveMemory(fixture.db, {

@@ -163,7 +163,7 @@ function auditRows(db: DatabaseSync, action: string): Array<{ actor: string; act
 test('schema v6 adds vault entry metadata columns and keeps v5 rows', () => {
   const db = new DatabaseSync(':memory:')
   try {
-    assert.equal(SCHEMA_VERSION, 18)
+    assert.equal(SCHEMA_VERSION, 19)
     migrate(db, 5)
     assert.equal(schemaVersionOf(db), '5')
     assert.deepEqual(
@@ -769,7 +769,7 @@ test('httpVaultUse rejects every non-global destination before opening the secre
     const privateUrls = [
       'http://10.1.2.3/',
       'http://172.16.0.1/',
-      'http://10.20.30.40/',
+      'http://192.168.1.1/',
       'http://[fd00::1]/',
     ]
     const nonGlobalUrls = [
@@ -1009,7 +1009,7 @@ test('httpVaultUse fails closed on mixed DNS answers and invalid network options
     addSealedEntry(db, runtime, 'mixed', TEST_SECRET, { allowlist: ['mixed.example'] })
     const mixedLookup: VaultDnsLookup = async () => [
       { address: '93.184.216.34', family: 4 },
-      { address: '10.20.30.41', family: 4 },
+      { address: '192.168.0.2', family: 4 },
     ]
     await assert.rejects(
       () =>
@@ -2146,16 +2146,14 @@ test('apply registers all eight vault tools and reports a disabled vault', async
   }
 })
 
-test('every vault tool fails closed while the vault is locked', async () => {
+test('vault tools fail closed while locked, except the metadata list (v0.8.1)', async () => {
   const dataDir = makeDataDir()
   const runtime = makeRuntime()
   runtime.setUnlocked(false)
   const harness = makeToolHarness()
   try {
     applyTools(harness, { dataDir, runtime })
-    const calls: Array<[string, unknown]> = [
-      ['vault_add', { label: 'x', secret: TEST_SECRET }],
-      ['vault_list', {}],
+    const lockedCalls: Array<[string, unknown]> = [
       ['vault_rotate', { id: 'entry-1' }],
       ['vault_delete', { id: 'entry-1' }],
       ['vault_use', { id: 'entry-1', url: 'https://api.example.com/' }],
@@ -2163,11 +2161,28 @@ test('every vault tool fails closed while the vault is locked', async () => {
       ['vault_export', { passphrase: 'p' }],
       ['vault_import', { blob: 'x', passphrase: 'p' }],
     ]
-    for (const [name, args] of calls) {
+    for (const [name, args] of lockedCalls) {
       const result = (await vaultTool(harness, name).execute(args, { agent: {} })) as { ok: boolean; error?: string }
       assert.equal(result.ok, false, `${name} fails while locked`)
       assert.equal(result.error, 'vault-locked', `${name} reports vault-locked`)
     }
+
+    // A runtime without a locked-write capability reports the missing feature,
+    // not `vault-locked` (v0.8.1 audit fix: §3.8 error code).
+    const addLocked = (await vaultTool(harness, 'vault_add').execute(
+      { label: 'x', secret: TEST_SECRET },
+      { agent: {} },
+    )) as { ok: boolean; error?: string }
+    assert.equal(addLocked.ok, false)
+    assert.equal(addLocked.error, 'vault-write-unavailable')
+
+    // v0.8.1: metadata listing works while locked; it never decrypts anything.
+    const listed = (await vaultTool(harness, 'vault_list').execute({}, { agent: {} })) as {
+      ok: boolean
+      entries?: unknown[]
+    }
+    assert.equal(listed.ok, true)
+    assert.ok(Array.isArray(listed.entries))
   } finally {
     await harness.dispose()
   }

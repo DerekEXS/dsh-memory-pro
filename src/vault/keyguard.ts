@@ -1,5 +1,6 @@
 /**
- * Vault key lifecycle: initialization, unlock, auto-lock and key-file format.
+ * Vault key lifecycle: initialization, unlock, auto-lock and key-file format
+ * (design §11.2, Q1=B "machine binding + passphrase"; R15b/R15d/R15e).
  *
  * Key hierarchy (key-file format `scrypt-hkdf-v1`):
  *
@@ -54,14 +55,21 @@ import {
   DEFAULT_SCRYPT_P,
   DEFAULT_SCRYPT_R,
   VaultCryptoError,
+  deriveWriteKeyPair,
   deviceIdentity,
   deviceIdentityForSource,
   fingerprintOf,
   hkdf,
   open,
+  openWithWriteKey,
   randomBytes,
   scryptKey,
   seal,
+  sealToPublicKey,
+  verifyWriteKeyGuardMac,
+  verifyWriteKeyMac,
+  writeKeyGuardMac,
+  writeKeyMac,
   zeroize,
 } from './crypto.ts'
 import type {
@@ -69,6 +77,7 @@ import type {
   DeviceIdentity,
   ScryptParams,
   SealedBlob,
+  WriteSealedBlob,
 } from './crypto.ts'
 import {
   PROTECTED_BLOB_LAYOUT,
@@ -88,14 +97,17 @@ export const VAULT_KEY_LOCK_FILE = 'vault-key.lock'
 /** On-disk format version of `vault-key.json`. */
 const KEY_FILE_VERSION = 1
 
-/** KDF construction written to the key file. */
+/** KDF construction written to the key file (R15b). */
 const KDF_NAME = 'scrypt-hkdf-v1'
 
-/** HKDF domain separation label of the wrapping key. */
+/** HKDF domain separation label of the wrapping key (design §11.2, R15b). */
 const KDF_INFO = 'dsh-memory-pro/v1'
 
 /** AAD that binds the wrapped master key to its purpose. */
 const MK_AAD = Buffer.from('mk:v1', 'utf8')
+
+/** Algorithm tag of the ready-write public key block (v0.8.1, design §3.2). */
+const WRITE_KEY_ALG = 'x25519-hkdf-aes-256-gcm-v1'
 
 /** Default idle minutes before an unlocked vault locks itself. */
 const DEFAULT_AUTO_LOCK_MINUTES = 15
@@ -138,6 +150,7 @@ export type VaultErrorCode =
   | 'not-initialized'
   | 'locked'
   | 'protector-failed'
+  | 'write-unavailable'
 
 /** Thrown for key-file, passphrase and locking failures. Never carries key bytes. */
 export class VaultError extends Error {
@@ -163,6 +176,8 @@ function defaultVaultMessage(code: VaultErrorCode): string {
       return 'the vault has not been initialized yet'
     case 'locked':
       return 'the vault is locked'
+    case 'write-unavailable':
+      return 'the vault key file has no write key yet; unlock the vault once to enable locked writes'
     default:
       return 'the vault key could not be protected'
   }
@@ -192,7 +207,7 @@ export interface VaultLogger {
 /**
  * The unlocked vault facade.
  *
- * `sealEntry`/`openEntry` are the convenience layer that encrypts stored
+ * `sealEntry`/`openEntry` are the convenience layer T15 uses to encrypt stored
  * entries while `MK` never leaves this closure; when locked they throw
  * {@link VaultError} `locked` instead of touching a zeroized key.
  */
@@ -234,10 +249,49 @@ export interface Vault {
   readonly protectorKind?: 'dpapi' | 'passphrase' | 'memory'
   /** Init-time safety downgrade, if this instance recorded one. */
   readonly degradation?: VaultDegradation
+  /**
+   * Whether the key file carries a usable write public key (v0.8.1).
+   *
+   * A key file written before v0.8.1 has none until the next successful unlock
+   * upgrades it; while it has none, locked writes are unavailable rather than
+   * silently falling back to something weaker. The answer may be positive
+   * before the asynchronous protector unwrap completes: the guarded key file
+   * is the readable promise, and a transient unwrap failure is reported by the
+   * write itself.
+   */
+  writeKeyAvailable(): boolean
+  /**
+   * Warm the protected write key without sealing anything (v0.8.1).
+   *
+   * Automatic capture calls this before opening its SQLite write transaction:
+   * the first OS-protector unwrap spawns a helper process and can take
+   * seconds, which must not be spent holding `BEGIN IMMEDIATE`. A failure is
+   * absorbed; the following `sealEntryWhileLocked` reports
+   * `write-unavailable` and the next write retries.
+   */
+  prepareLockedWrite(): Promise<void>
   /** Seal a vault entry secret with the in-memory master key. */
   sealEntry(secret: string, aad: Buffer): SealedBlob
   /** Open a sealed vault entry secret with the in-memory master key. */
   openEntry(blob: SealedBlob, aad: Buffer): string
+  /**
+   * Seal a new entry under the write public key; requires no unlock.
+   *
+   * The result is `seal_kind='write-key-v1'` and can only be opened after an
+   * unlock, when the private half is derived from `MK`. The first call may wait
+   * for the protected write key to be unwrapped by the OS protector.
+   *
+   * @throws {VaultError} `write-unavailable` when the key file has no usable
+   *   write key in this process (passphrase-protected file, or no protected copy).
+   */
+  sealEntryWhileLocked(secret: string, aad: Buffer): Promise<WriteSealedBlob>
+  /**
+   * Open a write-key sealed entry; requires an unlocked vault.
+   *
+   * @throws {VaultError} `locked` when the master key is not held,
+   *   `corrupt-keyfile` when the derived private key does not match.
+   */
+  openWriteSealedEntry(blob: SealedBlob, epk: Buffer, aad: Buffer): string
   /**
    * Keyed fingerprint of a secret, derived from the in-memory master key.
    *
@@ -291,6 +345,24 @@ interface KeyFileJson {
   R_cipher: CipherJson
   MK_cipher: CipherJson
   device_binding: { kind: ProtectorKind; source: DeviceBindingSource; id: string }
+  /**
+   * Ready-write public key block (v0.8.1, optional for backward compatibility).
+   *
+   * `mac` binds `public` to the master key and is verified at unlock. Locked
+   * writes cannot verify it (the master key is absent), so they trust `public`
+   * only when `guard_mac` verifies under a KeyProtector-wrapped 32-byte guard
+   * key. Without that anchor a file-level attacker could swap the public key
+   * and read future locked captures from the database.
+   */
+  write_key?: {
+    alg: string
+    public: string
+    mac: string
+    /** Protector-wrapped 32-byte guard key; required for locked writes after restart. */
+    guard?: CipherJson
+    /** HMAC-SHA256(guard, public || mac), binding the public key to the guard. */
+    guard_mac?: string
+  }
 }
 
 /** A parsed, format-validated key file with its ciphertexts decoded. */
@@ -303,6 +375,14 @@ interface ParsedKeyFile {
   recoveryCipher: Buffer
   /** AES-256-GCM blob that wraps `MK` under `KW`. */
   masterCipher: SealedBlob
+  /** Ready-write public key, when the file carries a well-formed block. */
+  writePublic?: Buffer
+  /** MAC binding {@link ParsedKeyFile.writePublic} to `MK`. */
+  writeMac?: Buffer
+  /** Protector-wrapped 32-byte write-key guard, when the file carries one. */
+  writeGuard?: Buffer
+  /** HMAC(guard, public || mac), binding the public key to the guard. */
+  writeGuardMac?: Buffer
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -402,6 +482,46 @@ function parseScryptParams(value: unknown): ScryptParams {
   return { N: N as number, r: r as number, p: p as number, salt }
 }
 
+/**
+ * Rebuild a key file from its parsed form plus a freshly derived write key.
+ *
+ * Used when unlocking a pre-v0.8.1 file: every stored field is reproduced
+ * byte-for-byte (the protector blob is re-encoded in its own wire layout) and
+ * only `write_key` is added.
+ */
+function keyFileJsonFromParsed(
+  file: ParsedKeyFile,
+  writePublicRaw: Buffer,
+  writeMacBytes: Buffer,
+  writeGuardBlob?: Buffer,
+  writeGuardMacBytes?: Buffer,
+): KeyFileJson {
+  return {
+    version: KEY_FILE_VERSION,
+    kdf: KDF_NAME,
+    kdf_params: {
+      N: file.params.N,
+      r: file.params.r,
+      p: file.params.p,
+      salt: base64(file.params.salt),
+    },
+    R_cipher: encodeProtected(file.bindingKind, file.recoveryCipher),
+    MK_cipher: encodeSealed(file.masterCipher),
+    device_binding: { kind: file.bindingKind, source: file.bindingSource, id: file.bindingId },
+    write_key: {
+      alg: WRITE_KEY_ALG,
+      public: base64(writePublicRaw),
+      mac: base64(writeMacBytes),
+      ...(writeGuardBlob === undefined || writeGuardMacBytes === undefined
+        ? {}
+        : {
+            guard: encodeProtected(file.bindingKind, writeGuardBlob),
+            guard_mac: base64(writeGuardMacBytes),
+          }),
+    },
+  }
+}
+
 function parseKeyFile(raw: string): ParsedKeyFile {
   let parsed: unknown
   try {
@@ -423,6 +543,23 @@ function parseKeyFile(raw: string): ParsedKeyFile {
     throw corruptKeyFile()
   }
 
+  let writePublic: Buffer | undefined
+  let writeMac: Buffer | undefined
+  let writeGuard: Buffer | undefined
+  let writeGuardMac: Buffer | undefined
+  if (parsed.write_key !== undefined) {
+    const writeKey = parsed.write_key
+    if (!isRecord(writeKey) || writeKey.alg !== WRITE_KEY_ALG) throw corruptKeyFile()
+    writePublic = decodeBase64(writeKey.public)
+    writeMac = decodeBase64(writeKey.mac)
+    if (writePublic.length !== 32 || writeMac.length !== 32) throw corruptKeyFile()
+    if (writeKey.guard !== undefined) {
+      writeGuard = decodeProtected(kind, writeKey.guard)
+      writeGuardMac = decodeBase64(writeKey.guard_mac)
+      if (writeGuardMac.length !== 32) throw corruptKeyFile()
+    }
+  }
+
   return {
     params: parseScryptParams(parsed.kdf_params),
     bindingKind: kind,
@@ -430,6 +567,8 @@ function parseKeyFile(raw: string): ParsedKeyFile {
     bindingId: binding.id,
     recoveryCipher: decodeProtected(kind, parsed.R_cipher),
     masterCipher: parseSealed(parsed.MK_cipher),
+    ...(writePublic === undefined ? {} : { writePublic, writeMac }),
+    ...(writeGuard === undefined ? {} : { writeGuard, writeGuardMac }),
   }
 }
 
@@ -507,7 +646,7 @@ function bindingBytes(source: DeviceBindingSource, id: string): Buffer {
  * Wrap the master key under the wrapping key (internal use only).
  *
  * Thin, named wrapper around the AEAD call so the key-file formula is readable
- * and reviewable. The vault needs only `Vault.sealEntry/openEntry`; this export exists
+ * and reviewable. T15 needs only `Vault.sealEntry/openEntry`; this export exists
  * to match the task interface and to make the wrapping step testable.
  *
  * @param wrappingKey 32-byte `KW` derived from the passphrase, `R` and binding.
@@ -576,7 +715,7 @@ export function openEntry(mk: Buffer, blob: SealedBlob, aad: Buffer): string {
 /**
  * Validate one secret against the configured size ceiling.
  *
- * The vault calls this before `sealEntry` so an oversized `vault_add` fails with a
+ * T15 calls this before `sealEntry` so an oversized `vault_add` fails with a
  * readable error instead of filling a row with an unbounded blob.
  *
  * @param secret Secret text or bytes about to be sealed.
@@ -599,6 +738,35 @@ export function assertEntrySize(secret: string | Buffer, maxEntryBytes: number):
     )
   }
   return bytes
+}
+
+/**
+ * Cheap synchronous probe of a key file for the first status render.
+ *
+ * Before the asynchronous protector unwrap finishes, a vault instance has no
+ * write public key in memory; the guarded blocks on disk are what make a
+ * locked write possible. The guard MAC is not verified here (that needs the
+ * protector), so this answers "a locked write may work", not "it is ready".
+ * A corrupt guard is reported by the write path and by `writeKeyAvailable`
+ * once `writeKeyFailed` is set.
+ *
+ * @param dataDir Directory holding `vault-key.json`.
+ * @returns `true` when the file carries a non-passphrase guarded write key.
+ */
+export function writeKeyAvailableInKeyFile(dataDir: string): boolean {
+  try {
+    const file = readKeyFile(join(dataDir, VAULT_KEY_FILE))
+    return (
+      file !== undefined &&
+      file.bindingKind !== 'passphrase' &&
+      file.writePublic !== undefined &&
+      file.writeMac !== undefined &&
+      file.writeGuard !== undefined &&
+      file.writeGuardMac !== undefined
+    )
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -645,6 +813,30 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
       ? cfg.keyProtector
       : undefined
   let degradation: VaultDegradation | undefined
+  /**
+   * Write public key of this vault, once the key file carries one.
+   *
+   * Not secret and deliberately retained across lock(): locked writes need it,
+   * and dropping it would make `writeKeyAvailable()` flap for no security gain.
+   */
+  let writePublic: Buffer | undefined
+  /**
+   * One-shot load of the protector-wrapped write key while locked (v0.8.1 audit fix).
+   *
+   * The OS protector (DPAPI) unwraps without the master key, which is what makes
+   * locked writes survive a restart. A passphrase-protected file cannot be
+   * unwrapped while locked, so it stays `write-unavailable` until an unlock.
+   */
+  let writeKeyReady: Promise<void> | undefined
+  /**
+   * Whether the latest prime attempt failed rather than merely finding no key.
+   *
+   * Kept apart from `writeKeyReady` so the status probe can answer `false`
+   * after a failed unwrap instead of trusting the guarded file on disk; the
+   * next locked write clears both and retries, because the OS protector may
+   * have been transiently unavailable (v0.8.1 re-audit).
+   */
+  let writeKeyFailed = false
 
   function warn(message: string): void {
     try {
@@ -855,6 +1047,31 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
         ikm = Buffer.concat([recovery, pKey])
         wrappingKey = hkdf(ikm, bindingBytes(identity.source, id), KDF_INFO)
         const masterCipher = encryptMK(wrappingKey, mk)
+        // v0.8.1: derive the ready-write public key now so a fresh vault can
+        // accept locked writes from its first lock.
+        const writePair = deriveWriteKeyPair(mk)
+        let writeMacBytes: Buffer
+        try {
+          writeMacBytes = writeKeyMac(mk, writePair.publicRaw)
+        } finally {
+          zeroize(writePair.privateRaw)
+        }
+        // The guard is a random 32-byte key wrapped by the KeyProtector. Locked
+        // code unwraps it through the OS protector, then verifies guard_mac
+        // before trusting the public key (the MK MAC cannot be checked while
+        // locked). This is what makes locked writes survive a restart safely.
+        let writeGuard: Buffer | undefined
+        let writeGuardMacBytes: Buffer | undefined
+        const guardKey = randomBytes(32)
+        try {
+          writeGuard = await protector.protect(guardKey)
+          writeGuardMacBytes = writeKeyGuardMac(guardKey, writePair.publicRaw, writeMacBytes)
+        } catch {
+          // Without it the vault still unlocks; locked writes are then only
+          // available in the process that performed the unlock.
+        } finally {
+          zeroize(guardKey)
+        }
         const file: KeyFileJson = {
           version: KEY_FILE_VERSION,
           kdf: KDF_NAME,
@@ -867,8 +1084,20 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
           R_cipher: encodeProtected(protectorKind, recoveryCipher),
           MK_cipher: encodeSealed(masterCipher),
           device_binding: { kind: protectorKind, source: identity.source, id },
+          write_key: {
+            alg: WRITE_KEY_ALG,
+            public: base64(writePair.publicRaw),
+            mac: base64(writeMacBytes),
+            ...(writeGuard === undefined || writeGuardMacBytes === undefined
+              ? {}
+              : {
+                  guard: encodeProtected(protectorKind, writeGuard),
+                  guard_mac: base64(writeGuardMacBytes),
+                }),
+          },
         }
         writeKeyFile(keyPath, file)
+        writePublic = writePair.publicRaw
       } catch (error) {
         if (error instanceof VaultError) throw error
         if (error instanceof VaultCryptoError && error.code === 'invalid-params') {
@@ -924,6 +1153,177 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
     })
   }
 
+  /**
+   * Adopt the write key of a just-unlocked key file.
+   *
+   * A key file written before v0.8.1 has none: derive it now and persist it, so
+   * the next lock still accepts new entries. A persistence failure does not
+   * fail the unlock; it only leaves locked writes unavailable until a later
+   * unlock can write the file. A MAC that does not match the master key means
+   * the public key was replaced: refuse the unlock rather than trust it.
+   */
+  async function applyWriteKey(
+    file: ParsedKeyFile,
+    mk: Buffer,
+    protector: KeyProtector,
+  ): Promise<void> {
+    if (file.writePublic !== undefined && file.writeMac !== undefined) {
+      if (!verifyWriteKeyMac(mk, file.writePublic, file.writeMac)) {
+        masterKey = undefined
+        zeroize(mk)
+        throw new VaultError(
+          'corrupt-keyfile',
+          'the vault write key is not bound to this master key',
+        )
+      }
+      writePublic = file.writePublic
+      writeKeyFailed = false
+      if (file.writeGuard !== undefined && file.writeGuardMac !== undefined) {
+        try {
+          const guard = await protector.unprotect(file.writeGuard)
+          try {
+            if (
+              guard.length === 32 &&
+              verifyWriteKeyGuardMac(guard, file.writePublic, file.writeMac, file.writeGuardMac)
+            ) {
+              return
+            }
+          } finally {
+            zeroize(guard)
+          }
+        } catch {
+          // Fall through and rewrite a usable guarded copy.
+        }
+      }
+      await persistWriteKey(file, file.writePublic, file.writeMac, protector)
+      return
+    }
+    const pair = deriveWriteKeyPair(mk)
+    let mac: Buffer
+    try {
+      mac = writeKeyMac(mk, pair.publicRaw)
+    } finally {
+      zeroize(pair.privateRaw)
+    }
+    writePublic = pair.publicRaw
+    await persistWriteKey(file, pair.publicRaw, mac, protector)
+  }
+
+  /**
+   * Load the write public key from the protected copy.
+   *
+   * One attempt is memoized while it runs, but a failure is not permanent:
+   * {@link ensureWriteKey} drops the memo so the next write retries. A
+   * transient DPAPI timeout, a key file another process just repaired, or a
+   * helper that was briefly unavailable must not disable locked writes for the
+   * lifetime of this process (v0.8.1 re-audit).
+   */
+  function primeWriteKey(): Promise<void> {
+    if (writeKeyReady !== undefined) return writeKeyReady
+    writeKeyFailed = false
+    writeKeyReady = (async () => {
+      if (writePublic !== undefined || masterKey !== undefined) return
+      let file: ParsedKeyFile | undefined
+      try {
+        file = readKeyFile(keyPath)
+      } catch {
+        writeKeyFailed = true
+        return
+      }
+      if (
+        file === undefined ||
+        file.writeGuard === undefined ||
+        file.writeGuardMac === undefined ||
+        file.writePublic === undefined ||
+        file.writeMac === undefined
+      ) {
+        return
+      }
+      // The passphrase protector needs the passphrase, which by definition is
+      // absent while locked. Only OS-bound protectors can prime.
+      if (file.bindingKind === 'passphrase') return
+      try {
+        const protector = protectorForUnlock(file.bindingKind, '', file.params)
+        const guard = await protector.unprotect(file.writeGuard)
+        try {
+          if (
+            guard.length !== 32 ||
+            !verifyWriteKeyGuardMac(guard, file.writePublic, file.writeMac, file.writeGuardMac)
+          ) {
+            // A swapped or corrupt guard is unusable until an unlock rewrites
+            // it; report unavailable rather than trusting the file on disk.
+            writeKeyFailed = true
+            return
+          }
+          // The MK-bound MAC is verified at the next unlock; here the guard MAC
+          // proves the public key was not swapped (see `KeyFileJson.write_key`).
+          writePublic = Buffer.from(file.writePublic)
+        } finally {
+          zeroize(guard)
+        }
+      } catch {
+        // Stay unavailable for this attempt; `ensureWriteKey` retries later.
+        writeKeyFailed = true
+      }
+    })()
+    return writeKeyReady
+  }
+
+  /**
+   * Await the protected write key, retrying an attempt that already failed.
+   *
+   * The memoized promise is kept on success and on the two permanent-while-
+   * locked cases (a passphrase-protected file and a file without a guarded
+   * write key). A failed unwrap is cleared so the next write tries again.
+   */
+  async function ensureWriteKey(): Promise<void> {
+    if (writePublic !== undefined || masterKey !== undefined) return
+    if (writeKeyFailed) {
+      writeKeyReady = undefined
+      writeKeyFailed = false
+    }
+    await primeWriteKey()
+    if (writePublic === undefined) {
+      // No key was found, or the attempt failed. Do not memoize the failure:
+      // the key file may gain a guard (another process unlocked), or the OS
+      // protector may recover.
+      writeKeyReady = undefined
+    }
+  }
+
+  /**
+   * Persist the write key block, including its protector-wrapped copy.
+   *
+   * Best effort: a failed write never fails the unlock. Without the protected
+   * copy locked writes work only in this process; the next unlock retries.
+   */
+  async function persistWriteKey(
+    file: ParsedKeyFile,
+    publicRaw: Buffer,
+    mac: Buffer,
+    protector: KeyProtector,
+  ): Promise<void> {
+    let guardBlob: Buffer | undefined
+    let guardMacBytes: Buffer | undefined
+    const guardKey = randomBytes(32)
+    try {
+      guardBlob = await protector.protect(guardKey)
+      guardMacBytes = writeKeyGuardMac(guardKey, publicRaw, mac)
+    } catch {
+      // Locked writes stay unavailable after a restart until a later unlock.
+    } finally {
+      zeroize(guardKey)
+    }
+    try {
+      writeKeyFile(
+        keyPath,
+        keyFileJsonFromParsed(file, publicRaw, mac, guardBlob, guardMacBytes),
+      )
+    } catch {
+      // Unlock stays valid; locked writes report write-unavailable instead.
+    }
+  }
+
   /** Unlock from an already parsed key file; the in-memory state is replaced. */
   async function unlockFile(file: ParsedKeyFile, passphrase: string): Promise<void> {
     const identity = unlockIdentity(file)
@@ -975,6 +1375,7 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
 
     masterKey = mk
     effectiveKind = file.bindingKind
+    await applyWriteKey(file, mk, protector)
     armAutoLock()
   }
 
@@ -1029,6 +1430,17 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
     get degradation() {
       return degradation
     },
+    writeKeyAvailable: () => {
+      if (writePublic !== undefined) return true
+      // A failed unwrap is a definite no until the next write retries it; a
+      // guarded file that has not been unwrapped yet is a "yes, in a moment".
+      if (writeKeyFailed) return false
+      void primeWriteKey()
+      return writeKeyAvailableInKeyFile(dataDir)
+    },
+    async prepareLockedWrite(): Promise<void> {
+      await ensureWriteKey()
+    },
     sealEntry(secret: string, aad: Buffer): SealedBlob {
       const blob = sealEntry(requireMasterKey(), secret, aad)
       touch()
@@ -1041,6 +1453,36 @@ export function createVault(dataDir: string, cfg: VaultConfig, deps: CreateVault
     },
     fingerprint(secret: string): string {
       return fingerprintOf(requireMasterKey(), secret)
+    },
+    async sealEntryWhileLocked(secret: string, aad: Buffer): Promise<WriteSealedBlob> {
+      if (writePublic === undefined) await ensureWriteKey()
+      if (writePublic === undefined && masterKey !== undefined) {
+        // An unlocked vault can always derive the public half; a key file from
+        // an older build may not have persisted it yet.
+        const pair = deriveWriteKeyPair(masterKey)
+        zeroize(pair.privateRaw)
+        writePublic = pair.publicRaw
+      }
+      if (writePublic === undefined) throw new VaultError('write-unavailable')
+      const plaintext = Buffer.from(secret, 'utf8')
+      try {
+        return sealToPublicKey(writePublic, plaintext, aad)
+      } finally {
+        zeroize(plaintext)
+      }
+    },
+    openWriteSealedEntry(blob: SealedBlob, epk: Buffer, aad: Buffer): string {
+      const pair = deriveWriteKeyPair(requireMasterKey())
+      try {
+        const plaintext = openWithWriteKey(pair.privateRaw, blob, epk, aad)
+        try {
+          return plaintext.toString('utf8')
+        } finally {
+          zeroize(plaintext)
+        }
+      } finally {
+        zeroize(pair.privateRaw)
+      }
     },
   }
 }

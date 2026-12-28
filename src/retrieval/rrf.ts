@@ -1,5 +1,6 @@
 /**
  * Reciprocal-rank fusion (RRF) and score normalization for hybrid retrieval
+ * (design §9/§19.1-3).
  *
  * FTS BM25 scores (about `1e-6` in magnitude) and cosine similarities (`[-1,
  * 1]`) live on different scales, so the two candidate lists are fused by
@@ -133,9 +134,9 @@ export function normalizeScores(rows: { id: string; score: number }[]): { id: st
 /**
  * Decide whether a score clears the relevance threshold.
  *
- * The score is always normalized onto `[0, 1]`. With rerank enabled, the
- * blended fusion/rerank score is passed in; without it, the normalized
- * fusion score. Both are on the same scale, so this test is the
+ * The score is always normalized onto `[0, 1]` (design §19.1-3). With rerank
+ * enabled, T6 passes the blended fusion/rerank score; without it, the
+ * normalized fusion score. Both are on the same scale, so this test is the
  * same either way; `rerankEnabled` documents which score the caller supplied
  * and keeps the call sites self-describing.
  *

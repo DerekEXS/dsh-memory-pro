@@ -3,7 +3,7 @@
  *
  * Two needs make this necessary rather than convenient:
  *
- * 1. The extractor can be wrong about `kind`. A session produced many `decision` rows,
+ * 1. The extractor can be wrong about `kind`. A session measured 60 `decision` rows,
  *    most of them the assistant's own technical choices; once the extraction rule
  *    narrows, the existing rows still need correcting, and `delete` + re-save would
  *    break `memory_links` and lose `created_at` and hit history.
